@@ -3,40 +3,46 @@
     {
       "name": "pve",
       "os": "pve",
+      "role": "master",
       "tailscale_ip": "100.64.0.5",
       "vxlan_ip": "10.20.20.1",
-      "description": "Proxmox Host - Federation Peer"
+      "description": "Proxmox Host - Federation Master"
     },
     {
       "name": "ubuntu",
       "os": "ubuntu",
+      "role": "master",
       "tailscale_ip": "100.64.0.2",
       "vxlan_ip": "10.20.20.2",
-      "description": "Ubuntu Workstation - Federation Peer"
+      "description": "Ubuntu Workstation - Federation Master"
     },
     {
       "name": "s25",
       "os": "android",
+      "role": "master",
       "tailscale_ip": "100.64.0.3",
       "vxlan_ip": "10.20.20.5",
-      "description": "S25 Ultra (16GB RAM) - Mobile Federation Peer"
+      "description": "S25 Ultra - Federation Master"
     },
     {
       "name": "tablet",
       "os": "android",
+      "role": "master",
       "tailscale_ip": "100.64.0.4",
       "vxlan_ip": "10.20.20.6",
-      "description": "Tablet - Mobile Witness Peer"
+      "description": "Tablet - Federation Master"
     },
     {
       "name": "mac",
       "os": "mac",
+      "role": "master",
       "tailscale_ip": "100.x.x.x",
       "vxlan_ip": "10.20.20.4"
     },
     {
       "name": "windows",
       "os": "wsl",
+      "role": "master",
       "tailscale_ip": "100.x.x.x",
       "vxlan_ip": "10.20.20.3"
     }
