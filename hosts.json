@@ -1,0 +1,44 @@
+{
+  "nodes": [
+    {
+      "name": "pve",
+      "os": "pve",
+      "tailscale_ip": "100.64.0.5",
+      "vxlan_ip": "10.20.20.1",
+      "description": "Proxmox Host - Federation Peer"
+    },
+    {
+      "name": "ubuntu",
+      "os": "ubuntu",
+      "tailscale_ip": "100.64.0.2",
+      "vxlan_ip": "10.20.20.2",
+      "description": "Ubuntu Workstation - Federation Peer"
+    },
+    {
+      "name": "s25",
+      "os": "android",
+      "tailscale_ip": "100.64.0.3",
+      "vxlan_ip": "10.20.20.5",
+      "description": "S25 Ultra (16GB RAM) - Mobile Federation Peer"
+    },
+    {
+      "name": "tablet",
+      "os": "android",
+      "tailscale_ip": "100.64.0.4",
+      "vxlan_ip": "10.20.20.6",
+      "description": "Tablet - Mobile Witness Peer"
+    },
+    {
+      "name": "windows",
+      "os": "windows",
+      "tailscale_ip": "100.x.x.x",
+      "vxlan_ip": "10.20.20.3"
+    },
+    {
+      "name": "mac",
+      "os": "mac",
+      "tailscale_ip": "100.x.x.x",
+      "vxlan_ip": "10.20.20.4"
+    }
+  ]
+}
