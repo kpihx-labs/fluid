@@ -108,7 +108,7 @@ tailscale connected
 docker installed
 docker daemon running
 current user in docker group
-this repo cloned at $HOME/KpihX-Labs/Fluid/fluid
+this repo cloned at $HOME/Labs/KpihX-Labs/Fluid/fluid
 ```
 
 Fluid checks these prerequisites.
