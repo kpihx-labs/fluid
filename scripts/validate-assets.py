@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Validate Fluid asset manifests parse."""
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def load_jsonc(path: pathlib.Path) -> dict:
+    text = re.sub(r"(?m)^[ \t]*//.*\n", "", path.read_text(encoding="utf-8"))
+    return json.loads(text)
+
+
+def main() -> int:
+    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
+    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    infra = json.loads((ROOT / "assets" / "infra.json").read_text(encoding="utf-8"))
+    assert "fluid" in stacks.get("stacks", {}), "missing stack fluid"
+    assert stacks["order"][0] == "fluid", "fluid must be first in order"
+    assert cfg.get("ui", {}).get("enabled") is True, "ui.enabled should be true"
+    assert "node-b" in (infra.get("infras") or {}), "infra.json incomplete"
+    for name, st in stacks["stacks"].items():
+        assert st.get("placement") in ("single-writer", "replicated"), name
+        assert st.get("carriers"), name
+    print("stacks.jsonc + fluid.jsonc + infra.json OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

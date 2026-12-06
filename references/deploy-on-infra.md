@@ -2,24 +2,29 @@
 
 **Do not run on pve-debian until KπX says go.** LXC dockerhost stays up until cutover is proven.
 
-Carriers: only what each stack lists in `stacks.jsonc` (`carriers`). List order = try order. No device roles.
+Carriers: only what each stack lists in `stacks.jsonc` (`carriers`). List order = P2P upstream chain.  
+Discovery: `assets/infra.json` (MagicDNS / Tailscale IPs). Timings: `assets/fluid.jsonc`.
 
 Skill: `$HOME/.agents/skills/fluid`  
-CLI: `scripts/fluid.sh` (`status|check|carry|release`)  
-Priority: `assets/stacks.jsonc` → `order` (first = highest).
+CLI: `scripts/fluid.sh` (`status|check|carry|release|peers|watch|ready`)  
+Priority: `assets/stacks.jsonc` → `order` (first = highest). First stack = **`fluid`** (P2P API + UI).
 
 ---
 
-## 0. Verify before install
+## 0. Verify before install (Tailscale detectability)
+
+A node is deployable only if peers can reach its Fluid API over Tailscale.
 
 ```bash
 # Identity
 hostname -s
-tailscale status | head
+tailscale status
+tailscale status --json | python3 -c 'import json,sys; s=json.load(sys.stdin)["Self"]; print(s.get("DNSName"), s.get("TailscaleIPs"))'
 # Kernel
 test -d "$HOME/.agents/skills/fluid" || {
   cd "$HOME/.agents" && git pull && git submodule update --init skills/fluid
 }
+bash "$HOME/.agents/skills/fluid/scripts/fluid.sh" ready
 bash "$HOME/.agents/skills/fluid/scripts/fluid.sh" status
 # Disk / free space (PG + Nextcloud + images)
 df -h /
@@ -27,11 +32,12 @@ df -h /
 
 Checklist:
 
-- [ ] Tailscale up, name is an allowed carrier
+- [ ] Tailscale up; MagicDNS resolves this host
+- [ ] This infra exists in `assets/infra.json` (name + MagicDNS + IPs match `tailscale status`)
+- [ ] Port **7676** will be published (Fluid API) — open on Tailscale / no host firewall block
 - [ ] Skill submodule present @ expected tip
 - [ ] Enough disk (≥40G free recommended before data restore)
 - [ ] rclone + Telegram notify available if you want cloud backups
-
 ---
 
 ## 1. Install Docker (if absent)
@@ -115,23 +121,28 @@ PG16→17: **always dump/restore**, never copy data directory.
 
 ## 5. Carry stacks (priority order)
 
+Always carry **`fluid` first** (P2P API on :7676 + UI `fluid.kpihx-labs.com`).  
+`single-writer` stacks pull upstream peers before `compose up` (skip if held elsewhere).
+
 ```bash
 F="$HOME/.agents/skills/fluid/scripts/fluid.sh"
+$F ready
+$F carry fluid              # API :7676 + UI (assets/fluid.jsonc ui.enabled=true)
+$F peers
 $F carry traefik
-$F carry cloudflared      # leave STOPPED on LXC only at cutover moment
+$F carry cloudflared        # replicated — OK parallel
 $F carry adguard
 $F carry vaultwarden
 $F carry postgres
 $F carry nextcloud
-$F carry n8n              # URL: https://n8n.kpihx-labs.com
-$F carry kpihx-labs         # https://kpihx-labs.com  (compose dir: portal/)
-$F carry kpihx-labs-assets  # https://assets.kpihx-labs.com  (compose dir: assets/)
+$F carry n8n
+$F carry kpihx-labs         # compose dir: portal/
+$F carry kpihx-labs-assets  # compose dir: assets/
 $F carry stock-api
 $F carry sentinel
 $F carry portainer
-$F carry gitlab-runner      # then register runner (see §6)
+$F carry gitlab-runner      # replicated — then register (see §6)
 $F carry watchtower
-$F carry fluid-board      # https://fluid.kpihx-labs.com
 $F status
 ```
 

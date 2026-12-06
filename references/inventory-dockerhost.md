@@ -37,7 +37,7 @@ Live check: `homelab` 2026-12-06.
 | `wa-bot` | wa-bot | — | **PURGE** | out |
 | `polytask` | polytask | `task.kpihx-labs.com` | **PURGE** → Nextcloud `cloud.kpihx-labs.com` | out (+ **IN** nextcloud) |
 | *(host)* `gitlab-runner` | binary+systemd **active** | — | KEEP on carrier | **IN** (`gitlab-runner`; Termux OK on s25) |
-| *(new)* `fluid-board` | — | `fluid.kpihx-labs.com` | NEW | **IN** |
+| *(new)* `fluid` (+ `fluid-ui`) | fluid-api | API :7676 TS + `fluid.kpihx-labs.com` | NEW | **IN** (`fluid`, replicated) |
 | *(new)* `nextcloud` | — | `cloud.kpihx-labs.com` | NEW | **IN** |
 
 ## Counts
@@ -45,4 +45,4 @@ Live check: `homelab` 2026-12-06.
 - Live containers: **19** (+ gitlab-runner host)
 - Explicit PURGE: **5** (k-ai, linkedin-mcp, tick-mcp, wa-bot, polytask)
 - MERGE: **1** (stock-postgres → fluid postgres)
-- Must be on Fluid after rectification: infra stacks + portal + assets + stock-api + sentinel + nextcloud + fluid-board + runner
+- Must be on Fluid after rectification: infra stacks + portal + assets + stock-api + sentinel + nextcloud + fluid + runner

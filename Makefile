@@ -9,10 +9,11 @@ help: ## Show targets
 status: ## fluid.sh status
 	@bash scripts/fluid.sh status
 
-check: ## Validate stacks.jsonc parses + scripts executable
+check: ## Validate jsonc/json + scripts executable
 	@bash scripts/fluid.sh status >/dev/null
 	@test -x scripts/fluid.sh
-	@python3 -c 'import pathlib,re,json; p=pathlib.Path("assets/stacks.jsonc"); t=re.sub(r"(?m)^[ \t]*//.*\n","",p.read_text()); json.loads(t); print("stacks.jsonc OK")'
+	@chmod +x scripts/p2p.py
+	@python3 scripts/validate-assets.py
 
 stack-check: ## fluid.sh check STACK=…
 	@bash scripts/fluid.sh check "$(STACK)"

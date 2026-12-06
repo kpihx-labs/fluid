@@ -1,12 +1,11 @@
 ---
 name: fluid
 description: >
-  Fluid — meta placement des services critiques et apps conservées (Traefik,
-  cloudflared, AdGuard, Vaultwarden, Postgres 17, Nextcloud, n8n, portal/assets,
-  stock-api, sentinel, Portainer inspect-only, gitlab-runner, watchtower, fluid-board).
-  Bash-first docker compose. Exception naming: skill WITHOUT k- prefix. Placement =
-  per-stack carriers in stacks.jsonc (no device roles). Pas de Swarm. Homelab/dockerhost
-  LXC n'est PAS un carrier Fluid.
+  Fluid — P2P meta placement of critical stacks (Traefik, cloudflared, AdGuard,
+  Vaultwarden, Postgres 17, Nextcloud, n8n, kpihx-labs/assets, stock-api, sentinel,
+  Portainer inspect-only, gitlab-runner, watchtower) plus peer API `fluid` and UI
+  fluid.kpihx-labs.com. Bash-first compose. Skill WITHOUT k- prefix. Homelab LXC
+  is NOT a carrier.
 license: private
 metadata:
   author: KpihX
@@ -22,33 +21,36 @@ metadata:
 
 ## Contract
 
-- Tailscale underlay only.
-- `assets/stacks.jsonc` order = priority (first = highest).
-- `description` = sole human field (no separate notes).
-- Lifecycle: `scripts/fluid.sh` (`status|check|carry|release`).
+- Tailscale underlay for P2P; Cloudflare = public edge only.
+- `assets/stacks.jsonc` — `order`, `carriers`, `placement` (`single-writer`|`replicated`).
+- `assets/infra.json` — MagicDNS / Tailscale IPs (peer discovery).
+- `assets/fluid.jsonc` — API port, `heartbeat_sec` (15), `ttl_sec` (45), UI flag.
+- Lifecycle: `scripts/fluid.sh` (`status|check|carry|release|peers|watch|ready`).
+- Peer API stack name: **`fluid`** (replicated). UI on by default at `fluid.kpihx-labs.com`.
 - Portainer = visual inspection only.
-- Option A: no systemd entries for stacks (compose + `unless-stopped`).
-- Inventory vs LXC: `references/inventory-dockerhost.md`.
-- Deploy playbook: `references/deploy-on-infra.md`.
-- Multi-node failover design: `references/multi-node-failover.md` (no dual compose yet).
+- Inventory: `references/inventory-dockerhost.md`.
+- Deploy: `references/deploy-on-infra.md`.
+- P2P doctrine: `references/multi-node-failover.md`.
 
 ## Commands
 
 ```bash
-~/.agents/skills/fluid/scripts/fluid.sh status
+~/.agents/skills/fluid/scripts/fluid.sh ready
+~/.agents/skills/fluid/scripts/fluid.sh carry fluid
 ~/.agents/skills/fluid/scripts/fluid.sh carry vaultwarden
+~/.agents/skills/fluid/scripts/fluid.sh peers
 ~/.agents/skills/fluid/scripts/backup/backup-critical.sh all
 ```
 
-## Carriers
+## Carriers / placement
 
-No device roles. Each stack defines its own `carriers` in `stacks.jsonc` (list order = try order). `order` ranks stacks, not devices.
+No device roles. Each stack’s `carriers` is the P2P chain. `order` ranks stacks.
+`cloudflared` + `gitlab-runner` = `replicated` ; postgres/vault/traefik/n8n = `single-writer`.
 
 ## Insights Discipline (mandatory)
 
 - Read `$HOME/.agents/skills/fluid/references/insights.md` before non-trivial work.
 - Update it at task end with durable lessons.
-- Keep insights autonomous and evolutionary.
 
 ## Deploy later
 

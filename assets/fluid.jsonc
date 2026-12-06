@@ -1,0 +1,33 @@
+{
+  // Fluid P2P runtime config — all sync timings and API bind settings.
+  // Override per host with $FLUID_CONFIG or env FLUID_* (see server).
+  "version": 1,
+  "api": {
+    "listen_host": "0.0.0.0",
+    "listen_port": 7676,
+    // HTTP client timeout when pulling / pushing a peer
+    "http_timeout_sec": 2.0,
+    // Extra timeout for the single orphan-confirm pull
+    "pull_confirm_timeout_sec": 2.0
+  },
+  "sync": {
+    // Porteur → successeur direct only
+    "heartbeat_sec": 15,
+    // Silence beyond this ⇒ candidate orphan (then one pull confirm)
+    "ttl_sec": 45,
+    "orphan_pull_confirm": true,
+    // Re-evaluate successor watches on this interval
+    "watch_sec": 5
+  },
+  "ui": {
+    // Human UI behind Traefik (fluid.kpihx-labs.com) — on by default; disable to detach
+    "enabled": true,
+    "public_host": "fluid.kpihx-labs.com"
+  },
+  "paths": {
+    "state_dir": "/var/lib/fluid",
+    "stacks_file": "/config/stacks.jsonc",
+    "infra_file": "/config/infra.json",
+    "config_file": "/config/fluid.jsonc"
+  }
+}

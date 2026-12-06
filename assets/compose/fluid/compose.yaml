@@ -1,0 +1,49 @@
+# Fluid P2P peer API uses host network so Tailscale (:7676) is reachable.
+# UI stays on Docker `proxy` for Traefik (fluid.kpihx-labs.com) — on by default.
+services:
+  fluid:
+    build: .
+    image: fluid-api:local
+    container_name: fluid
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      FLUID_IDENTITY: ${FLUID_IDENTITY:-}
+      FLUID_LISTEN_HOST: 0.0.0.0
+      FLUID_LISTEN_PORT: ${FLUID_LISTEN_PORT:-7676}
+      FLUID_HEARTBEAT_SEC: ${FLUID_HEARTBEAT_SEC:-}
+      FLUID_TTL_SEC: ${FLUID_TTL_SEC:-}
+      FLUID_HTTP_TIMEOUT_SEC: ${FLUID_HTTP_TIMEOUT_SEC:-}
+      FLUID_CONFIG: /config/fluid.jsonc
+      FLUID_STACKS: /config/stacks.jsonc
+      FLUID_INFRA: /config/infra.json
+      FLUID_STATE_DIR: /var/lib/fluid
+      HOSTNAME: ${HOSTNAME:-}
+    volumes:
+      - ${FLUID_ASSETS_DIR:-../../}:/config:ro
+      - fluid_state:/var/lib/fluid
+
+  fluid-ui:
+    image: nginx:alpine
+    container_name: fluid-ui
+    restart: unless-stopped
+    volumes:
+      - ./www:/usr/share/nginx/html:ro
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.fluid-ui.rule=Host(`${FLUID_UI_HOST:-fluid.kpihx-labs.com}`)"
+      - "traefik.http.routers.fluid-ui.entrypoints=websecure"
+      - "traefik.http.routers.fluid-ui.tls=true"
+      - "traefik.http.routers.fluid-ui.tls.certresolver=myresolver"
+      - "traefik.http.services.fluid-ui.loadbalancer.server.port=80"
+    depends_on:
+      - fluid
+
+volumes:
+  fluid_state:
+
+networks:
+  proxy:
+    external: true
