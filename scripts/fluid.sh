@@ -35,6 +35,8 @@ case "$cmd" in
   carry-all)          fluid_carry_all "$@" ;;
   release-all)        fluid_release_all "$@" ;;
   watch)              fluid_watch "$@" ;;
+  reload)             fluid_reload "$@" ;;
+  deploy)             fluid_deploy "${1:-}" ;;
   *)
     echo "unknown command: $cmd" >&2
     usage

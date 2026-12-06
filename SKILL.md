@@ -39,11 +39,12 @@ F=~/.agents/skills/fluid/scripts/fluid.sh
 $F help
 $F ready
 $F carry fluid
-$F auto off                  # disable orphan auto-take — full manual
+$F auto off                  # disable orphan auto-take + remote deploy
 $F where postgres
 $F migrate postgres          # pull from holder → force-carry here
 $F force-carry vaultwarden   # bypass upstream skip
-$F force-release n8n
+$F reload                    # force config reload + notify successor
+$F deploy                    # git push + POST /deploy to peers (auto guard)
 $F peers; $F leases; $F sync
 ```
 

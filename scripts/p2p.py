@@ -328,6 +328,70 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reload(args: argparse.Namespace) -> int:
+    cfg = load_cfg()
+    local = f"http://127.0.0.1:{api_port(cfg)}"
+    body = {"notify": not args.no_notify}
+    try:
+        out = http_json(
+            f"{local}/reload", method="POST", body=body, timeout=http_timeout(cfg)
+        )
+        print(json.dumps(out, indent=2))
+        return 0 if out.get("ok", True) else 1
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        print(json.dumps({"error": str(e)}), file=sys.stderr)
+        return 1
+
+
+def cmd_deploy_broadcast(args: argparse.Namespace) -> int:
+    """POST /deploy to every peer in infra.json (and optionally self)."""
+    cfg, infra = load_cfg(), load_infra()
+    timeout = float(
+        os.environ.get("FLUID_DEPLOY_TIMEOUT_SEC")
+        or (cfg.get("deploy") or {}).get("timeout_sec")
+        or 180
+    )
+    stacks = [s for s in (args.stacks or "").split(",") if s] or list(
+        (cfg.get("deploy") or {}).get("default_stacks") or ["fluid"]
+    )
+    body = {
+        "stacks": stacks,
+        "git_sync": not args.no_git,
+        "carry": not args.no_carry,
+    }
+    results = []
+    peers = list((infra.get("infras") or {}).keys())
+    for name in peers:
+        if name == args.identity and args.skip_self:
+            continue
+        if name == args.identity:
+            base = f"http://127.0.0.1:{api_port(cfg)}"
+        else:
+            base = peer_base(infra, cfg, name)
+        if not base:
+            results.append({"peer": name, "ok": False, "error": "no_base"})
+            continue
+        try:
+            out = http_json(
+                f"{base}/deploy", method="POST", body=body, timeout=timeout
+            )
+            results.append({"peer": name, "ok": bool(out.get("ok", True)), "result": out})
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:500]
+            results.append(
+                {
+                    "peer": name,
+                    "ok": False,
+                    "error": detail or str(e),
+                    "http_code": e.code,
+                }
+            )
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+            results.append({"peer": name, "ok": False, "error": str(e)})
+    print(json.dumps({"stacks": stacks, "results": results}, indent=2))
+    return 0 if all(r.get("ok") for r in results) else 1
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="p2p.py")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -378,6 +442,18 @@ def main() -> None:
     s.add_argument("--service", required=True)
     s.add_argument("--identity", required=True)
     s.set_defaults(func=cmd_watch_successor)
+
+    s = sub.add_parser("reload")
+    s.add_argument("--no-notify", action="store_true")
+    s.set_defaults(func=cmd_reload)
+
+    s = sub.add_parser("deploy-broadcast")
+    s.add_argument("--identity", required=True)
+    s.add_argument("--stacks", default="")
+    s.add_argument("--skip-self", action="store_true")
+    s.add_argument("--no-git", action="store_true")
+    s.add_argument("--no-carry", action="store_true")
+    s.set_defaults(func=cmd_deploy_broadcast)
 
     args = p.parse_args()
     raise SystemExit(args.func(args))

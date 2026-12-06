@@ -47,8 +47,12 @@ When auto is off (or broken), the CLI still does everything:
 | `force-release` / `down` | Stop local + clear lease |
 | `adopt <stack>` | Confirm orphan then force-carry |
 | `hold` / `unhold` | Lease only (no compose) |
+| `reload` | Force in-process config reload + notify successor |
+| `deploy [stacks]` | git push + `POST /deploy` peers (refused if auto off) |
 | `carry-all` / `release-all` | Bulk |
 | `where` / `leases` / `peers` / `sync` | Observability |
+
+Hot reload: API polls mtime of `stacks.jsonc` / `infra.json` / `fluid.jsonc` (`reload_poll_sec`); on change reloads in-process and signals `__config__` down the `fluid` carrier chain.
 
 ```bash
 fluid.sh help
@@ -58,6 +62,7 @@ fluid.sh auto off
 fluid.sh where postgres
 fluid.sh migrate postgres
 fluid.sh force-carry vaultwarden
+fluid.sh deploy
 ```
 
 ## Out of scope

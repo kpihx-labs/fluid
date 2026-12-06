@@ -192,13 +192,15 @@ Bulk
   check <stack>                 Health (tcp|docker)
   check-all                     check every stack in order
   watch                         One-shot successor TTL scan (no-op if auto off)
+  reload                        Force API config reload + notify successor
+  deploy [stacks]               git push skill + POST /deploy to peers (auto guard)
   up <stack>                    alias force-carry
   down <stack>                  alias force-release
 
 Config files
   assets/stacks.jsonc   order + carriers + placement
   assets/infra.json     Tailscale MagicDNS / IPs
-  assets/fluid.jsonc    heartbeat_sec, ttl_sec, auto_enabled, ui
+  assets/fluid.jsonc    heartbeat_sec, ttl_sec, auto_enabled, reload_poll, deploy
 EOF
 }
 
@@ -522,4 +524,28 @@ fluid_watch() {
     [[ "$(fluid_stack_field "$s" placement)" == "single-writer" ]] || continue
     python3 "$P2P_PY" watch-successor --service "$s" --identity "$infra" || true
   done < <(fluid_order)
+}
+
+fluid_reload() {
+  fluid_ensure_api
+  python3 "$P2P_PY" reload
+}
+
+fluid_deploy() {
+  # fluid_deploy [comma-separated-stacks]  — default from fluid.jsonc deploy.default_stacks
+  local stacks="${1:-}"
+  local infra root branch
+  infra="$(fluid_current_infra | tail -1)"
+  root="$FLUID_ROOT"
+  branch="$(git -C "$root" branch --show-current 2>/dev/null || echo main)"
+
+  echo "── git push ($branch) → gitlab + github ──"
+  git -C "$root" push gitlab "$branch"
+  git -C "$root" push github "$branch"
+
+  fluid_ensure_api
+  echo "── broadcast POST /deploy (peers with auto_enabled only succeed) ──"
+  local args=(deploy-broadcast --identity "$infra")
+  [[ -n "$stacks" ]] && args+=(--stacks "$stacks")
+  python3 "$P2P_PY" "${args[@]}"
 }

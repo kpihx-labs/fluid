@@ -1,5 +1,5 @@
-# Fluid P2P peer API uses host network so Tailscale (:7676) is reachable.
-# UI stays on Docker `proxy` for Traefik (fluid.kpihx-labs.com) — on by default.
+# Fluid P2P peer API — host network for Tailscale :7676.
+# Mounts host ~/.agents for git pull on POST /deploy.
 services:
   fluid:
     build: .
@@ -14,13 +14,18 @@ services:
       FLUID_HEARTBEAT_SEC: ${FLUID_HEARTBEAT_SEC:-}
       FLUID_TTL_SEC: ${FLUID_TTL_SEC:-}
       FLUID_HTTP_TIMEOUT_SEC: ${FLUID_HTTP_TIMEOUT_SEC:-}
+      FLUID_RELOAD_POLL_SEC: ${FLUID_RELOAD_POLL_SEC:-}
+      FLUID_DEPLOY_TOKEN: ${FLUID_DEPLOY_TOKEN:-}
       FLUID_CONFIG: /config/fluid.jsonc
       FLUID_STACKS: /config/stacks.jsonc
       FLUID_INFRA: /config/infra.json
       FLUID_STATE_DIR: /var/lib/fluid
+      FLUID_AGENTS_DIR: /agents
+      FLUID_SKILL_DIR: /agents/skills/fluid
       HOSTNAME: ${HOSTNAME:-}
     volumes:
       - ${FLUID_ASSETS_DIR:-../../}:/config:ro
+      - ${FLUID_AGENTS_DIR:-${HOME}/.agents}:/agents
       - fluid_state:/var/lib/fluid
 
   fluid-ui:

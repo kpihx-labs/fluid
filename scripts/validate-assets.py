@@ -23,7 +23,9 @@ def main() -> int:
     assert "fluid" in stacks.get("stacks", {}), "missing stack fluid"
     assert stacks["order"][0] == "fluid", "fluid must be first in order"
     assert cfg.get("ui", {}).get("enabled") is True, "ui.enabled should be true"
-    assert "auto_enabled" in (cfg.get("sync") or {}), "sync.auto_enabled required"
+    sync = cfg.get("sync") or {}
+    assert "auto_enabled" in sync, "sync.auto_enabled required"
+    assert "reload_poll_sec" in sync, "sync.reload_poll_sec required"
     assert "node-b" in (infra.get("infras") or {}), "infra.json incomplete"
     for name, st in stacks["stacks"].items():
         assert st.get("placement") in ("single-writer", "replicated"), name

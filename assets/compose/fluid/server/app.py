@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
 """Fluid P2P peer API — stdlib only.
 
-Endpoints:
-  GET  /health
-  GET  /status/<service>
-  GET  /leases
-  POST /signal          {service, holder, epoch, timestamp, status}
-  POST /hold            {service, holder, epoch?, status}  — local acquire/announce
-  POST /release         {service, holder, epoch?}
-  GET  /sync            — auto_enabled + timings
-  POST /sync            {auto_enabled: bool}  — runtime override (manual vs auto)
-  GET  /peers
-  GET  /config
+Hot-reloads stacks/infra/fluid.jsonc via mtime poll; chains reload to successor.
+Deploy endpoint (auto_enabled guard) runs host git sync + optional carry.
 """
 
 from __future__ import annotations
@@ -19,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import urllib.error
@@ -30,6 +22,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
+CONFIG_RELOAD_SERVICE = "__config__"
+MAX_BODY = 1_000_000
 
 
 def utc_now() -> str:
@@ -42,6 +36,12 @@ def parse_jsonc(path: Path) -> dict[str, Any]:
     return json.loads("\n".join(lines))
 
 
+def load_json_file(path: Path) -> dict[str, Any]:
+    if path.suffix == ".jsonc":
+        return parse_jsonc(path)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def env_float(name: str, default: float) -> float:
     v = os.environ.get(name)
     return float(v) if v not in (None, "") else default
@@ -52,20 +52,40 @@ def env_int(name: str, default: int) -> int:
     return int(v) if v not in (None, "") else default
 
 
+def file_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 class FluidState:
     def __init__(
-        self, cfg: dict[str, Any], stacks: dict[str, Any], infra: dict[str, Any]
+        self,
+        cfg: dict[str, Any],
+        stacks: dict[str, Any],
+        infra: dict[str, Any],
+        *,
+        cfg_path: Path,
+        stacks_path: Path,
+        infra_path: Path,
     ):
         self.cfg = cfg
         self.stacks = stacks
         self.infra = infra
+        self.cfg_path = cfg_path
+        self.stacks_path = stacks_path
+        self.infra_path = infra_path
+        self._mtimes = {
+            "cfg": file_mtime(cfg_path),
+            "stacks": file_mtime(stacks_path),
+            "infra": file_mtime(infra_path),
+        }
         self.lock = threading.RLock()
-        # service -> record
         self.held: dict[str, dict[str, Any]] = {}
-        # service -> last push received from predecessor
         self.signals: dict[str, dict[str, Any]] = {}
-        # None = use fluid.jsonc; bool = runtime override (`fluid.sh auto`)
         self.auto_override: bool | None = None
+        self.reload_generation = 0
         state_dir = Path(
             os.environ.get("FLUID_STATE_DIR")
             or cfg.get("paths", {}).get("state_dir")
@@ -79,7 +99,6 @@ class FluidState:
         self._load()
 
     def _detect_identity(self) -> str:
-        # Prefer explicit infra match via hostname / env
         host = os.environ.get("HOSTNAME", "") or os.uname().nodename
         host_l = host.lower()
         for name, meta in (self.infra.get("infras") or {}).items():
@@ -103,6 +122,7 @@ class FluidState:
             self.signals = data.get("signals") or {}
             if "auto_enabled" in data:
                 self.auto_override = bool(data["auto_enabled"])
+            self.reload_generation = int(data.get("reload_generation") or 0)
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -112,6 +132,7 @@ class FluidState:
             "held": self.held,
             "signals": self.signals,
             "identity": self.identity,
+            "reload_generation": self.reload_generation,
         }
         if self.auto_override is not None:
             payload["auto_enabled"] = self.auto_override
@@ -142,6 +163,8 @@ class FluidState:
             ),
             "heartbeat_sec": self.heartbeat_sec(),
             "ttl_sec": self.ttl_sec(),
+            "reload_poll_sec": self.reload_poll_sec(),
+            "reload_generation": self.reload_generation,
             "identity": self.identity,
         }
 
@@ -161,12 +184,21 @@ class FluidState:
     def api_cfg(self) -> dict[str, Any]:
         return self.cfg.get("api") or {}
 
+    def deploy_cfg(self) -> dict[str, Any]:
+        return self.cfg.get("deploy") or {}
+
     def ttl_sec(self) -> float:
         return env_float("FLUID_TTL_SEC", float(self.sync_cfg().get("ttl_sec", 45)))
 
     def heartbeat_sec(self) -> float:
         return env_float(
             "FLUID_HEARTBEAT_SEC", float(self.sync_cfg().get("heartbeat_sec", 15))
+        )
+
+    def reload_poll_sec(self) -> float:
+        return env_float(
+            "FLUID_RELOAD_POLL_SEC",
+            float(self.sync_cfg().get("reload_poll_sec", 2)),
         )
 
     def http_timeout(self) -> float:
@@ -186,6 +218,9 @@ class FluidState:
             return None
         return f"http://{host}:{port}"
 
+    def all_peer_names(self) -> list[str]:
+        return list((self.infra.get("infras") or {}).keys())
+
     def carriers(self, service: str) -> list[str]:
         st = (self.stacks.get("stacks") or {}).get(service) or {}
         return list(st.get("carriers") or [])
@@ -194,7 +229,7 @@ class FluidState:
         st = (self.stacks.get("stacks") or {}).get(service) or {}
         return str(st.get("placement") or "single-writer")
 
-    def successor(self, service: str) -> str | None:
+    def successor(self, service: str = "fluid") -> str | None:
         carriers = self.carriers(service)
         try:
             i = carriers.index(self.identity)
@@ -203,6 +238,58 @@ class FluidState:
         if i + 1 < len(carriers):
             return carriers[i + 1]
         return None
+
+    def reload_from_disk(self, *, reason: str = "mtime") -> dict[str, Any]:
+        """Re-read config files under lock. Returns summary."""
+        with self.lock:
+            try:
+                cfg = (
+                    load_json_file(self.cfg_path) if self.cfg_path.exists() else self.cfg
+                )
+                stacks = (
+                    load_json_file(self.stacks_path)
+                    if self.stacks_path.exists()
+                    else self.stacks
+                )
+                infra = (
+                    load_json_file(self.infra_path)
+                    if self.infra_path.exists()
+                    else self.infra
+                )
+            except (OSError, json.JSONDecodeError) as e:
+                return {"ok": False, "error": str(e), "reason": reason}
+
+            self.cfg = cfg
+            self.stacks = stacks
+            self.infra = infra
+            self._mtimes = {
+                "cfg": file_mtime(self.cfg_path),
+                "stacks": file_mtime(self.stacks_path),
+                "infra": file_mtime(self.infra_path),
+            }
+            # Re-detect only if identity empty/unknown
+            if not self.identity or self.identity == "unknown":
+                self.identity = self._detect_identity()
+            self.reload_generation += 1
+            self._save()
+            gen = self.reload_generation
+        print(
+            f"fluid reload ok gen={gen} reason={reason} identity={self.identity}",
+            flush=True,
+        )
+        return {
+            "ok": True,
+            "reason": reason,
+            "reload_generation": gen,
+            "identity": self.identity,
+        }
+
+    def poll_disk_changed(self) -> bool:
+        return (
+            file_mtime(self.cfg_path) != self._mtimes["cfg"]
+            or file_mtime(self.stacks_path) != self._mtimes["stacks"]
+            or file_mtime(self.infra_path) != self._mtimes["infra"]
+        )
 
     def status_for(self, service: str) -> dict[str, Any]:
         with self.lock:
@@ -233,16 +320,34 @@ class FluidState:
         service = body.get("service") or body.get("stack")
         if not service:
             raise ValueError("service required")
+        status = body.get("status") or "running"
+
+        # Config reload chain (existing push channel)
+        if service == CONFIG_RELOAD_SERVICE or status == "config_reload":
+            incoming_gen = int(body.get("epoch") or 0)
+            with self.lock:
+                local_gen = self.reload_generation
+            if incoming_gen and incoming_gen <= local_gen:
+                return {
+                    "service": CONFIG_RELOAD_SERVICE,
+                    "status": "skip",
+                    "reload_generation": local_gen,
+                }
+            result = self.reload_from_disk(reason="peer_signal")
+            notify_successor_reload(origin=body.get("holder") or self.identity)
+            return {**result, "status": "reloaded"}
+
         with self.lock:
             rec = {
                 "service": service,
                 "holder": body.get("holder"),
                 "epoch": int(body.get("epoch") or 0),
                 "timestamp": body.get("timestamp") or utc_now(),
-                "status": body.get("status") or "running",
+                "status": status,
                 "_recv_mono": time.time(),
             }
             self.signals[service] = rec
+            # Persist leases only (signals are soft); keep signals in state for crash hint
             self._save()
             out = dict(rec)
             out.pop("_recv_mono", None)
@@ -254,17 +359,18 @@ class FluidState:
         with self.lock:
             current = self.held.get(service) or self.signals.get(service)
             cur_epoch = int((current or {}).get("epoch") or 0)
+            cur_holder = (current or {}).get("holder")
             if epoch is None:
-                new_epoch = cur_epoch + 1 if current else 1
+                # Same holder reclaim after crash: keep epoch; else bump
+                if current and cur_holder == holder:
+                    new_epoch = max(cur_epoch, 1)
+                else:
+                    new_epoch = cur_epoch + 1 if current else 1
             else:
                 new_epoch = int(epoch)
-                if (
-                    current
-                    and holder != (current.get("holder"))
-                    and new_epoch <= cur_epoch
-                ):
+                if current and holder != cur_holder and new_epoch <= cur_epoch:
                     raise PermissionError(
-                        f"stale epoch {new_epoch} <= {cur_epoch} held by {current.get('holder')}"
+                        f"stale epoch {new_epoch} <= {cur_epoch} held by {cur_holder}"
                     )
             rec = {
                 "service": service,
@@ -274,7 +380,6 @@ class FluidState:
                 "status": status,
             }
             self.held[service] = rec
-            # Clear conflicting signal from old holder if any
             self.signals.pop(service, None)
             self._save()
             return dict(rec)
@@ -297,6 +402,9 @@ def http_json(
 ) -> dict[str, Any]:
     data = None
     headers = {"Accept": "application/json"}
+    token = os.environ.get("FLUID_DEPLOY_TOKEN") or ""
+    if token:
+        headers["X-Fluid-Token"] = token
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -304,6 +412,34 @@ def http_json(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else {}
+
+
+def notify_successor_reload(*, origin: str) -> None:
+    """Push config-reload along fluid carriers chain via /signal."""
+    assert STATE is not None
+    succ = STATE.successor("fluid")
+    if not succ or succ == origin:
+        # also try any next peer in infra order if not in fluid carriers
+        return
+    base = STATE.peer_base(succ)
+    if not base:
+        return
+    payload = {
+        "service": CONFIG_RELOAD_SERVICE,
+        "holder": STATE.identity,
+        "epoch": STATE.reload_generation,
+        "timestamp": utc_now(),
+        "status": "config_reload",
+    }
+    try:
+        http_json(
+            f"{base}/signal",
+            method="POST",
+            body=payload,
+            timeout=STATE.http_timeout(),
+        )
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        print(f"fluid reload notify {succ} failed: {e}", flush=True)
 
 
 def push_loop() -> None:
@@ -314,6 +450,8 @@ def push_loop() -> None:
             with STATE.lock:
                 held_items = list(STATE.held.items())
             for service, rec in held_items:
+                if service == CONFIG_RELOAD_SERVICE:
+                    continue
                 succ = STATE.successor(service)
                 if not succ:
                     continue
@@ -348,6 +486,140 @@ def push_loop() -> None:
         time.sleep(max(1.0, STATE.heartbeat_sec()))
 
 
+def reload_watch_loop() -> None:
+    assert STATE is not None
+    while True:
+        try:
+            if STATE.poll_disk_changed():
+                STATE.reload_from_disk(reason="mtime")
+                notify_successor_reload(origin=STATE.identity)
+        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as e:
+            print(f"fluid reload watch error: {e}", flush=True)
+        time.sleep(max(0.5, STATE.reload_poll_sec()))
+
+
+def run_git_sync() -> dict[str, Any]:
+    agents = Path(
+        os.environ.get("FLUID_AGENTS_DIR")
+        or (STATE.deploy_cfg().get("agents_dir") if STATE else None)
+        or "/agents"
+    )
+    if not agents.is_dir():
+        return {"ok": False, "error": f"agents dir missing: {agents}"}
+    steps = []
+    try:
+        r1 = subprocess.run(
+            ["git", "-C", str(agents), "pull", "--ff-only"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        steps.append(
+            {
+                "cmd": "git pull",
+                "rc": r1.returncode,
+                "out": (r1.stdout or "")[-500:],
+                "err": (r1.stderr or "")[-500:],
+            }
+        )
+        r2 = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(agents),
+                "submodule",
+                "update",
+                "--init",
+                "skills/fluid",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        steps.append(
+            {
+                "cmd": "submodule update",
+                "rc": r2.returncode,
+                "out": (r2.stdout or "")[-500:],
+                "err": (r2.stderr or "")[-500:],
+            }
+        )
+        ok = r1.returncode == 0 and r2.returncode == 0
+        return {"ok": ok, "agents": str(agents), "steps": steps}
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": str(e), "steps": steps}
+
+
+def run_carry_stacks(stacks: list[str]) -> list[dict[str, Any]]:
+    skill = Path(
+        os.environ.get("FLUID_SKILL_DIR")
+        or (
+            Path(os.environ.get("FLUID_AGENTS_DIR", "/agents")) / "skills" / "fluid"
+        )
+    )
+    script = skill / "scripts" / "fluid.sh"
+    results = []
+    if not script.is_file():
+        # Fallback: only reload happened
+        return [{"stack": s, "ok": False, "error": f"missing {script}"} for s in stacks]
+    for stack in stacks:
+        try:
+            r = subprocess.run(
+                ["bash", str(script), "force-carry", stack],
+                capture_output=True,
+                text=True,
+                timeout=600,
+                check=False,
+                env={**os.environ},
+            )
+            results.append(
+                {
+                    "stack": stack,
+                    "ok": r.returncode == 0,
+                    "rc": r.returncode,
+                    "out": (r.stdout or "")[-800:],
+                    "err": (r.stderr or "")[-400:],
+                }
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            results.append({"stack": stack, "ok": False, "error": str(e)})
+    return results
+
+
+def handle_deploy(body: dict[str, Any]) -> dict[str, Any]:
+    assert STATE is not None
+    if not STATE.auto_enabled():
+        raise PermissionError("auto_enabled=false — refuse remote deploy (manual mode)")
+    stacks = body.get("stacks") or STATE.deploy_cfg().get("default_stacks") or ["fluid"]
+    if isinstance(stacks, str):
+        stacks = [stacks]
+    do_git = body.get("git_sync", True)
+    do_carry = body.get("carry", True)
+    out: dict[str, Any] = {"identity": STATE.identity, "auto_enabled": True}
+    if do_git:
+        out["git"] = run_git_sync()
+    out["reload"] = STATE.reload_from_disk(reason="deploy")
+    notify_successor_reload(origin=STATE.identity)
+    if do_carry:
+        out["carry"] = run_carry_stacks(list(stacks))
+    out["ok"] = bool(out.get("reload", {}).get("ok", True)) and (
+        not do_git or bool((out.get("git") or {}).get("ok", False))
+    )
+    return out
+
+
+def check_token(handler: BaseHTTPRequestHandler) -> bool:
+    expected = os.environ.get("FLUID_DEPLOY_TOKEN") or (
+        STATE.deploy_cfg().get("token") if STATE else None
+    )
+    if not expected:
+        return True
+    got = handler.headers.get("X-Fluid-Token") or ""
+    return got == expected
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -367,6 +639,8 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
             return {}
+        if length > MAX_BODY:
+            raise ValueError("body too large")
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
     def do_GET(self) -> None:
@@ -380,6 +654,8 @@ class Handler(BaseHTTPRequestHandler):
                     "identity": STATE.identity,
                     "heartbeat_sec": STATE.heartbeat_sec(),
                     "ttl_sec": STATE.ttl_sec(),
+                    "reload_generation": STATE.reload_generation,
+                    "auto_enabled": STATE.auto_enabled(),
                 },
             )
             return
@@ -391,6 +667,11 @@ class Handler(BaseHTTPRequestHandler):
                     "api": STATE.api_cfg(),
                     "sync": STATE.sync_view(),
                     "ui": STATE.cfg.get("ui"),
+                    "deploy": {
+                        k: v
+                        for k, v in (STATE.deploy_cfg() or {}).items()
+                        if k != "token"
+                    },
                 },
             )
             return
@@ -428,8 +709,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path.rstrip("/") or "/"
         try:
             body = self._read_json()
-        except json.JSONDecodeError:
-            self._send(400, {"error": "invalid json"})
+        except (json.JSONDecodeError, ValueError) as e:
+            self._send(400, {"error": str(e)})
             return
         try:
             if path == "/sync":
@@ -437,6 +718,18 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(400, {"error": "auto_enabled required"})
                     return
                 self._send(200, STATE.set_auto_enabled(bool(body["auto_enabled"])))
+                return
+            if path == "/reload":
+                result = STATE.reload_from_disk(reason="api")
+                if body.get("notify", True):
+                    notify_successor_reload(origin=STATE.identity)
+                self._send(200, result)
+                return
+            if path == "/deploy":
+                if not check_token(self):
+                    self._send(401, {"error": "invalid token"})
+                    return
+                self._send(200, handle_deploy(body))
                 return
             if path == "/signal":
                 self._send(200, STATE.apply_signal(body))
@@ -481,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, STATE.release(service, holder))
                 return
         except PermissionError as e:
-            self._send(409, {"error": str(e)})
+            self._send(403, {"error": str(e)})
             return
         except ValueError as e:
             self._send(400, {"error": str(e)})
@@ -494,18 +787,18 @@ def main() -> None:
     cfg_path = Path(os.environ.get("FLUID_CONFIG", "/config/fluid.jsonc"))
     stacks_path = Path(os.environ.get("FLUID_STACKS", "/config/stacks.jsonc"))
     infra_path = Path(os.environ.get("FLUID_INFRA", "/config/infra.json"))
-    cfg = parse_jsonc(cfg_path) if cfg_path.exists() else {}
-    stacks = parse_jsonc(stacks_path) if stacks_path.exists() else {"stacks": {}}
-    if infra_path.suffix == ".jsonc":
-        infra = parse_jsonc(infra_path)
-    else:
-        infra = (
-            json.loads(infra_path.read_text(encoding="utf-8"))
-            if infra_path.exists()
-            else {"infras": {}}
-        )
+    cfg = load_json_file(cfg_path) if cfg_path.exists() else {}
+    stacks = load_json_file(stacks_path) if stacks_path.exists() else {"stacks": {}}
+    infra = load_json_file(infra_path) if infra_path.exists() else {"infras": {}}
 
-    STATE = FluidState(cfg, stacks, infra)
+    STATE = FluidState(
+        cfg,
+        stacks,
+        infra,
+        cfg_path=cfg_path,
+        stacks_path=stacks_path,
+        infra_path=infra_path,
+    )
     host = (
         os.environ.get("FLUID_LISTEN_HOST")
         or (cfg.get("api") or {}).get("listen_host")
@@ -516,8 +809,13 @@ def main() -> None:
     )
 
     threading.Thread(target=push_loop, name="fluid-push", daemon=True).start()
+    threading.Thread(target=reload_watch_loop, name="fluid-reload", daemon=True).start()
     server = ThreadingHTTPServer((host, port), Handler)
-    print(f"fluid api identity={STATE.identity} listen={host}:{port}", flush=True)
+    print(
+        f"fluid api identity={STATE.identity} listen={host}:{port} "
+        f"reload_poll={STATE.reload_poll_sec()}s",
+        flush=True,
+    )
     server.serve_forever()
 
 

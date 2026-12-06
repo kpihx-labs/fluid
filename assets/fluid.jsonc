@@ -5,25 +5,27 @@
   "api": {
     "listen_host": "0.0.0.0",
     "listen_port": 7676,
-    // HTTP client timeout when pulling / pushing a peer
     "http_timeout_sec": 2.0,
-    // Extra timeout for the single orphan-confirm pull
     "pull_confirm_timeout_sec": 2.0
   },
   "sync": {
-    // Master switch (default). Runtime override via API / `fluid.sh auto`.
-    // When false: no orphan auto-take / watch adopt — manual CLI only.
+    // When false: no orphan auto-take / remote deploy — manual CLI only.
     "auto_enabled": true,
-    // Porteur → successeur direct only
     "heartbeat_sec": 15,
-    // Silence beyond this ⇒ candidate orphan (then one pull confirm)
     "ttl_sec": 45,
     "orphan_pull_confirm": true,
-    // Re-evaluate successor watches on this interval
-    "watch_sec": 5
+    "watch_sec": 5,
+    // mtime poll for stacks.jsonc / infra.json / fluid.jsonc
+    "reload_poll_sec": 2
+  },
+  "deploy": {
+    // Host path inside container (compose mounts ~/.agents → /agents)
+    "agents_dir": "/agents",
+    "default_stacks": ["fluid"],
+    // Optional shared secret; if set, require header X-Fluid-Token
+    "token": ""
   },
   "ui": {
-    // Human UI behind Traefik (fluid.kpihx-labs.com) — on by default; detachable
     "enabled": true,
     "public_host": "fluid.kpihx-labs.com"
   },
