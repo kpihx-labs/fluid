@@ -179,7 +179,12 @@ def cmd_hold(args: argparse.Namespace) -> int:
             out = http_json(
                 f"{base}/hold", method="POST", body=body, timeout=http_timeout(cfg)
             )
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e2:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            OSError,
+        ) as e2:
             print(json.dumps({"error": str(e), "fallback": str(e2)}), file=sys.stderr)
             return 1
     print(json.dumps(out))
@@ -242,7 +247,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_where(args: argparse.Namespace) -> int:
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
-    carriers = list(((stacks.get("stacks") or {}).get(args.service) or {}).get("carriers") or [])
+    carriers = list(
+        ((stacks.get("stacks") or {}).get(args.service) or {}).get("carriers") or []
+    )
     peers = carriers or list((infra.get("infras") or {}).keys())
     timeout = http_timeout(cfg)
     found: list[dict[str, Any]] = []
@@ -273,7 +280,11 @@ def cmd_where(args: argparse.Namespace) -> int:
     if args.holder_only:
         print(holder or "none")
         return 0 if holder else 1
-    print(json.dumps({"service": args.service, "holder": holder, "probes": found}, indent=2))
+    print(
+        json.dumps(
+            {"service": args.service, "holder": holder, "probes": found}, indent=2
+        )
+    )
     return 0
 
 
