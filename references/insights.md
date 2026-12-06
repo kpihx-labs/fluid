@@ -1,8 +1,10 @@
 # Fluid — insights
 
 - **Naming:** skill is `fluid` (no `k-` prefix) — deliberate exception; only `explore` shares that pattern.
-- **P2P:** each peer runs stack `fluid` (API :7676, `network_mode: host`). Heartbeat 15s → successor; TTL 45s; epoch fencing. Config: `fluid.jsonc` + `infra.json`.
-- **Hot reload:** mtime poll (`reload_poll_sec`) reloads stacks/infra/fluid.jsonc in-process; chains `__config__` signal to fluid successor. No container restart.
+- **P2P:** each peer runs stack `fluid` (API :7676, `network_mode: host`). Heartbeat 15s → **K successors** (`successor_window_k`, default 1); TTL 45s; epoch fencing. Config: `fluid.jsonc` + `infra.json`.
+- **K-window:** first living peer in the holder’s window relays; farther peers wait (`closer_successor_alive`). Logic: `scripts/window.py` + `test_k_window.py`.
+- **Replication:** per-stack `replication.mode` = `snapshot` (default, rsync to K successors, keep 3, 5 min) or `native`. Timer: `assets/systemd/fluid-snapshot@.timer`.
+- **Hot reload:** mtime poll (`reload_poll_sec`) reloads stacks/infra/fluid.jsonc in-process; chains `__config__` signal to fluid K-window. No container restart.
 - **Deploy:** `fluid.sh deploy` = git push remotes + `POST /deploy` to peers; target refuses if `auto_enabled=false`. Mounts `~/.agents` for git pull inside API.
 - **Manual-first CLI:** `migrate` / `force-carry` / `auto on|off` / `reload` / `where` / `leases`.
 - **UI:** `fluid.kpihx-labs.com` on by default (`ui.enabled: true`); detach by removing `fluid-ui` service.

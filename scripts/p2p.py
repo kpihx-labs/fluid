@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fluid P2P client helpers for bash (pull / hold / release / successor push)."""
+"""Fluid P2P client helpers for bash (pull / hold / release / K-window successor)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,15 @@ import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from window import (
+    closer_successors,
+    decide_relay,
+    in_successor_window,
+    replication_of,
+    successor_window_k,
+    successors_of,
+)
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
 ROOT = Path(__file__).resolve().parents[1]
@@ -289,43 +298,153 @@ def cmd_where(args: argparse.Namespace) -> int:
 
 
 def cmd_watch_successor(args: argparse.Namespace) -> int:
-    """If we are successor and push TTL expired → one confirm pull → print take|wait."""
-    cfg, stacks, _infra = load_cfg(), load_stacks(), load_infra()
+    """K-window: if holder silent and no closer living successor → take|wait."""
+    cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
     st = (stacks.get("stacks") or {}).get(args.service) or {}
     if (st.get("placement") or "single-writer") == "replicated":
         print(json.dumps({"action": "noop", "reason": "replicated"}))
         return 0
     carriers = list(st.get("carriers") or [])
-    try:
-        idx = carriers.index(args.identity)
-    except ValueError:
+    if args.identity not in carriers:
         print(json.dumps({"action": "noop", "reason": "not_carrier"}))
         return 0
-    if idx == 0:
-        print(json.dumps({"action": "noop", "reason": "no_predecessor"}))
-        return 0
-    pred = carriers[idx - 1]
+
+    k = successor_window_k(cfg)
+    timeout = http_timeout(cfg)
     local = f"http://127.0.0.1:{api_port(cfg)}"
-    sig = try_get(f"{local}/status/{args.service}", http_timeout(cfg))
-    if not sig:
-        args.holder = pred
-        rc = cmd_confirm_orphan(args)
-        if rc == 0:
-            print(json.dumps({"action": "take", "from": pred, "reason": "unreachable"}))
+    sig = try_get(f"{local}/status/{args.service}", timeout) or {}
+    holder = sig.get("holder")
+    if not holder:
+        # No local signal — assume preferred upstream (first carrier before us)
+        try:
+            idx = carriers.index(args.identity)
+        except ValueError:
+            print(json.dumps({"action": "noop", "reason": "not_carrier"}))
             return 0
-        print(json.dumps({"action": "wait", "holder": pred}))
+        if idx == 0:
+            print(json.dumps({"action": "noop", "reason": "no_predecessor"}))
+            return 0
+        # Prefer last known window: any prior carrier that should have been signaling us
+        holder = carriers[max(0, idx - k)]
+
+    if holder == args.identity:
+        print(json.dumps({"action": "noop", "reason": "am_holder", "k": k}))
         return 0
 
-    if sig.get("holder") == pred and sig.get("fresh") is True:
-        print(json.dumps({"action": "wait", "holder": pred, "epoch": sig.get("epoch")}))
+    if not in_successor_window(carriers, holder, args.identity, k):
+        print(
+            json.dumps(
+                {
+                    "action": "noop",
+                    "reason": "outside_window",
+                    "holder": holder,
+                    "k": k,
+                    "window": successors_of(carriers, holder, k),
+                }
+            )
+        )
         return 0
-    args.holder = pred
+
+    # Probe holder
+    holder_alive = False
+    base = peer_base(infra, cfg, holder)
+    if base:
+        remote = try_get(f"{base}/status/{args.service}", timeout)
+        if (
+            remote
+            and remote.get("holder") == holder
+            and remote.get("source") == "local"
+        ):
+            holder_alive = True
+        elif remote and remote.get("holder") == holder and remote.get("fresh") is True:
+            holder_alive = True
+
+    # Fresh local signal from holder also means alive path recently
+    if (
+        not holder_alive
+        and sig.get("holder") == holder
+        and sig.get("fresh") is True
+        and sig.get("source") == "signal"
+    ):
+        holder_alive = True
+
+    alive_between: dict[str, bool] = {}
+    for peer in closer_successors(carriers, holder, args.identity):
+        pbase = peer_base(infra, cfg, peer)
+        alive = False
+        if pbase:
+            rem = try_get(f"{pbase}/status/{args.service}", timeout)
+            if rem and rem.get("source") == "local" and rem.get("holder") == peer:
+                alive = True
+            elif rem and rem.get("holder") == peer and rem.get("fresh") is True:
+                alive = True
+        alive_between[peer] = alive
+
+    decision = decide_relay(
+        carriers=carriers,
+        identity=args.identity,
+        holder=holder,
+        k=k,
+        holder_alive=holder_alive,
+        alive_between=alive_between,
+    )
+    decision["replication"] = replication_of(st)
+
+    if decision.get("action") != "take":
+        print(json.dumps(decision))
+        return 0
+
+    # Confirm orphan across peers before take
+    args.holder = holder
     rc = cmd_confirm_orphan(args)
     if rc == 0:
-        print(json.dumps({"action": "take", "from": pred}))
+        # Also ensure closer successors still look dead
+        for peer, is_alive in alive_between.items():
+            if is_alive:
+                print(
+                    json.dumps(
+                        {
+                            "action": "wait",
+                            "holder": peer,
+                            "reason": "closer_successor_alive",
+                        }
+                    )
+                )
+                return 0
+        print(json.dumps({**decision, "confirmed": True}))
         return 0
-    print(json.dumps({"action": "wait", "holder": pred}))
+    print(json.dumps({"action": "wait", "holder": holder, "reason": "confirm_failed"}))
     return 0
+
+
+def cmd_signal_push(args: argparse.Namespace) -> int:
+    """Push heartbeat to K successors (or explicit --to list) via local /signal fanout."""
+    cfg, stacks, _infra = load_cfg(), load_stacks(), load_infra()
+    st = (stacks.get("stacks") or {}).get(args.service) or {}
+    carriers = list(st.get("carriers") or [])
+    k = successor_window_k(cfg)
+    recipients = [x for x in (args.to or "").split(",") if x] or successors_of(
+        carriers, args.identity, k
+    )
+    local = f"http://127.0.0.1:{api_port(cfg)}"
+    body = {
+        "service": args.service,
+        "holder": args.identity,
+        "epoch": args.epoch,
+        "timestamp": utc_now(),
+        "status": args.status,
+        "recipients": recipients,
+        "fanout": True,
+    }
+    try:
+        out = http_json(
+            f"{local}/signal", method="POST", body=body, timeout=http_timeout(cfg)
+        )
+        print(json.dumps({"recipients": recipients, "k": k, "result": out}, indent=2))
+        return 0
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        print(json.dumps({"error": str(e)}), file=sys.stderr)
+        return 1
 
 
 def cmd_reload(args: argparse.Namespace) -> int:
@@ -447,6 +566,14 @@ def main() -> None:
     s.add_argument("--service", required=True)
     s.add_argument("--identity", required=True)
     s.set_defaults(func=cmd_watch_successor)
+
+    s = sub.add_parser("signal-push")
+    s.add_argument("--service", required=True)
+    s.add_argument("--identity", required=True)
+    s.add_argument("--to", default="", help="comma peers (default: K successors)")
+    s.add_argument("--epoch", type=int, default=1)
+    s.add_argument("--status", default="running")
+    s.set_defaults(func=cmd_signal_push)
 
     s = sub.add_parser("reload")
     s.add_argument("--no-notify", action="store_true")

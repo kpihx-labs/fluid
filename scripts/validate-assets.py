@@ -26,10 +26,15 @@ def main() -> int:
     sync = cfg.get("sync") or {}
     assert "auto_enabled" in sync, "sync.auto_enabled required"
     assert "reload_poll_sec" in sync, "sync.reload_poll_sec required"
+    assert int(sync.get("successor_window_k", 1)) >= 1, "successor_window_k >= 1"
+    assert (cfg.get("snapshot") or {}).get("keep", 3) >= 1, "snapshot.keep"
     assert "node-b" in (infra.get("infras") or {}), "infra.json incomplete"
     for name, st in stacks["stacks"].items():
         assert st.get("placement") in ("single-writer", "replicated"), name
         assert st.get("carriers"), name
+        if st.get("placement") == "single-writer":
+            rep = st.get("replication") or {"mode": "snapshot"}
+            assert rep.get("mode") in ("native", "snapshot"), name
     print("stacks.jsonc + fluid.jsonc + infra.json OK")
     return 0
 

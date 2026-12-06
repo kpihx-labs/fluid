@@ -1,0 +1,13 @@
+[Unit]
+Description=Timer: Fluid snapshot push for stack %i (default 5 min)
+
+[Timer]
+# Override with systemctl edit fluid-snapshot@postgres.timer if stack interval differs
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=fluid-snapshot@%i.service
+
+[Install]
+WantedBy=timers.target

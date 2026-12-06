@@ -35,6 +35,7 @@ case "$cmd" in
   carry-all)          fluid_carry_all "$@" ;;
   release-all)        fluid_release_all "$@" ;;
   watch)              fluid_watch "$@" ;;
+  snapshot)           fluid_snapshot "${1:?stack required}" ;;
   reload)             fluid_reload "$@" ;;
   deploy)             fluid_deploy "${1:-}" ;;
   *)

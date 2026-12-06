@@ -1,19 +1,18 @@
-# Fluid multi-device — P2P sync
+# Fluid multi-device — P2P sync (K-successor window)
 
 ## Model
 
 Every peer runs its own **`fluid`** HTTP API (Tailscale). No central board.
-Stack name is **`fluid`** (former `fluid-board` removed). Human UI at
-`fluid.kpihx-labs.com` is **on by default** (`assets/fluid.jsonc` → `ui.enabled`)
-and detachable (drop `fluid-ui` service).
+Stack name is **`fluid`**. Human UI at `fluid.kpihx-labs.com` is **on by default**
+(`assets/fluid.jsonc` → `ui.enabled`).
 
 Source of truth:
 
 | File | Role |
 |------|------|
-| `assets/stacks.jsonc` | `order`, per-stack `carriers`, `placement` |
+| `assets/stacks.jsonc` | `order`, per-stack `carriers`, `placement`, `replication` |
 | `assets/infra.json` | Tailscale MagicDNS / IPs per infra |
-| `assets/fluid.jsonc` | timings & API bind (`heartbeat_sec`, `ttl_sec`, …) |
+| `assets/fluid.jsonc` | timings, **`sync.successor_window_k`**, snapshot defaults |
 
 Underlay = **Tailscale**. Cloudflare = public edge only.
 
@@ -24,48 +23,83 @@ Underlay = **Tailscale**. Cloudflare = public edge only.
 
 `carriers` list order = P2P chain (upstream preference).
 
-## Protocol
+## K-successor window
 
-1. **Pull** before `compose up` (`fluid_carry`): query upstream carriers’
-   `GET /status/{service}` ; if one holds → **skip** ; if none → **start**.
-2. **Push** every `sync.heartbeat_sec` (default **15s**) from holder to **direct
-   successor only** (`POST /signal`).
-3. **TTL** `sync.ttl_sec` (default **45s**): silence ⇒ **one** confirm pull, then relay.
-4. **Epoch** increments on each take-over ; returning node must not overwrite a higher epoch.
+`sync.successor_window_k` (default **1**, env `FLUID_SUCCESSOR_WINDOW_K`) is how many
+peers **after** the holder receive heartbeats and may take over.
 
-Stack `fluid` itself is always started locally (mesh bootstrap) — replicated.
+| K | Heartbeat targets | Who may relay on silence |
+|---|-------------------|--------------------------|
+| 1 | next carrier only | successor #1 only (classic) |
+| 2 | next two carriers | #1 if alive; else #2 |
+| 3 | next three | first living peer in the window |
 
-## Manual control (always available)
+Rules:
 
-Auto orphan-take is **optional** (`fluid.jsonc` → `sync.auto_enabled`, runtime `fluid.sh auto on|off`).
-When auto is off (or broken), the CLI still does everything:
+1. Holder **pushes** `POST /signal` every `heartbeat_sec` to **all K** successors
+   (`recipients` list on the payload; optional `fanout: true` on local API).
+2. **TTL** `ttl_sec`: if the window stops receiving fresh signals, peers probe.
+3. **Closest living successor wins** — a farther peer waits while a closer one in
+   the window is alive (`closer_successor_alive`).
+4. Each take-over **bumps epoch**. Returning nodes must not overwrite a higher epoch.
+5. Peers **outside** the holder’s K window never auto-take (use `migrate` / `force-carry`).
+
+Example carriers `[pve-debian, ubuntu, s25]` with **K=2**:
+
+- Holder = pve-debian → signals ubuntu **and** s25.
+- Kill pve-debian only → ubuntu takes; s25 waits.
+- Kill pve-debian **and** ubuntu → s25 takes.
+
+## Replication (per stack)
+
+Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **3**.
+
+```jsonc
+"replication": {
+  "mode": "snapshot",   // or "native"
+  "interval_sec": 300,
+  "keep": 3
+}
+```
+
+| mode | Meaning |
+|------|---------|
+| `snapshot` | Holder timer runs `scripts/snapshot-push.sh` → rsync volumes to K successors over Tailscale; rotate keep N |
+| `native` | Service-owned HA (Postgres streaming, etc.) — Fluid does not push rsync |
+
+Systemd templates: `assets/systemd/fluid-snapshot@.service` + `.timer`
+(`systemctl enable --user fluid-snapshot@postgres.timer`).
+
+CLI: `fluid.sh snapshot <stack>`.
+
+## Protocol (summary)
+
+1. **Pull** before `compose up` (`fluid_carry`): query upstream; skip if held.
+2. **Push** heartbeat to **K successors**.
+3. **Watch** (`watch-successor` / `fluid.sh watch`): decide relay via window logic.
+4. **Manual** always available (`migrate`, `force-carry`, `auto off`, …).
+
+Hot reload: API polls mtime; on change signals `__config__` to the fluid stack’s K window.
+
+## Manual control
 
 | Command | Effect |
 |---------|--------|
-| `migrate <stack> [from]` | Remote force-release holder → `force-carry` here |
-| `force-carry` / `up` | Bypass upstream pull; start here now |
-| `force-release` / `down` | Stop local + clear lease |
-| `adopt <stack>` | Confirm orphan then force-carry |
-| `hold` / `unhold` | Lease only (no compose) |
-| `reload` | Force in-process config reload + notify successor |
-| `deploy [stacks]` | git push + `POST /deploy` peers (refused if auto off) |
-| `carry-all` / `release-all` | Bulk |
-| `where` / `leases` / `peers` / `sync` | Observability |
-
-Hot reload: API polls mtime of `stacks.jsonc` / `infra.json` / `fluid.jsonc` (`reload_poll_sec`); on change reloads in-process and signals `__config__` down the `fluid` carrier chain.
+| `migrate <stack> [from]` | Remote force-release → `force-carry` |
+| `force-carry` / `up` | Bypass upstream pull |
+| `adopt <stack>` | Confirm orphan in K-window then force-carry |
+| `snapshot <stack>` | Push volumes to K successors |
+| `reload` | Config reload + notify K successors |
+| `deploy [stacks]` | git + `POST /deploy` (auto guard) |
 
 ```bash
-fluid.sh help
 fluid.sh ready
-fluid.sh carry fluid
-fluid.sh auto off
 fluid.sh where postgres
+fluid.sh snapshot vaultwarden
 fluid.sh migrate postgres
-fluid.sh force-carry vaultwarden
-fluid.sh deploy
 ```
 
 ## Out of scope
 
 - Swarm / etcd / Redis bus
-- Auto data restore (still backup runbook before orphan start)
+- Auto data restore beyond snapshot presence (still verify before orphan start)

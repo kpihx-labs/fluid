@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fluid P2P peer API — stdlib only.
 
-Hot-reloads stacks/infra/fluid.jsonc via mtime poll; chains reload to successor.
+Hot-reloads stacks/infra/fluid.jsonc via mtime poll; chains reload to K successors.
 Deploy endpoint (auto_enabled guard) runs host git sync + optional carry.
 """
 
@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from window import successor_window_k, successors_of
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
 CONFIG_RELOAD_SERVICE = "__config__"
@@ -153,6 +155,12 @@ class FluidState:
             self._save()
             return self.sync_view()
 
+    def window_k(self) -> int:
+        return env_int(
+            "FLUID_SUCCESSOR_WINDOW_K",
+            successor_window_k(self.cfg),
+        )
+
     def sync_view(self) -> dict[str, Any]:
         return {
             "auto_enabled": self.auto_enabled(),
@@ -165,6 +173,7 @@ class FluidState:
             "ttl_sec": self.ttl_sec(),
             "reload_poll_sec": self.reload_poll_sec(),
             "reload_generation": self.reload_generation,
+            "successor_window_k": self.window_k(),
             "identity": self.identity,
         }
 
@@ -229,15 +238,15 @@ class FluidState:
         st = (self.stacks.get("stacks") or {}).get(service) or {}
         return str(st.get("placement") or "single-writer")
 
+    def successors(self, service: str = "fluid", *, of: str | None = None) -> list[str]:
+        """Next K carriers after `of` (default: self.identity)."""
+        return successors_of(
+            self.carriers(service), of or self.identity, self.window_k()
+        )
+
     def successor(self, service: str = "fluid") -> str | None:
-        carriers = self.carriers(service)
-        try:
-            i = carriers.index(self.identity)
-        except ValueError:
-            return None
-        if i + 1 < len(carriers):
-            return carriers[i + 1]
-        return None
+        succs = self.successors(service)
+        return succs[0] if succs else None
 
     def reload_from_disk(self, *, reason: str = "mtime") -> dict[str, Any]:
         """Re-read config files under lock. Returns summary."""
@@ -294,10 +303,14 @@ class FluidState:
         )
 
     def status_for(self, service: str) -> dict[str, Any]:
+        k = self.window_k()
         with self.lock:
             if service in self.held:
                 rec = dict(self.held[service])
                 rec["source"] = "local"
+                holder = rec.get("holder") or self.identity
+                rec["successor_window_k"] = k
+                rec["successors"] = successors_of(self.carriers(service), holder, k)
                 return rec
             sig = self.signals.get(service)
             if sig:
@@ -308,6 +321,11 @@ class FluidState:
                 out["source"] = "signal"
                 out["fresh"] = fresh
                 out["age_sec"] = round(age, 1)
+                holder = out.get("holder")
+                out["successor_window_k"] = k
+                out["successors"] = (
+                    successors_of(self.carriers(service), holder, k) if holder else []
+                )
                 return out
             return {
                 "service": service,
@@ -316,6 +334,8 @@ class FluidState:
                 "timestamp": None,
                 "status": "absent",
                 "source": "none",
+                "successor_window_k": k,
+                "successors": [],
             }
 
     def apply_signal(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -323,6 +343,11 @@ class FluidState:
         if not service:
             raise ValueError("service required")
         status = body.get("status") or "running"
+        recipients = body.get("recipients") or body.get("to")
+        if isinstance(recipients, str):
+            recipients = [recipients]
+        if recipients is not None and not isinstance(recipients, list):
+            raise ValueError("recipients must be a list")
 
         # Config reload chain (existing push channel)
         if service == CONFIG_RELOAD_SERVICE or status == "config_reload":
@@ -346,14 +371,29 @@ class FluidState:
                 "epoch": int(body.get("epoch") or 0),
                 "timestamp": body.get("timestamp") or utc_now(),
                 "status": status,
+                "recipients": list(recipients) if recipients else None,
                 "_recv_mono": time.time(),
             }
+            if not rec["recipients"]:
+                rec.pop("recipients")
             self.signals[service] = rec
-            # Persist leases only (signals are soft); keep signals in state for crash hint
             self._save()
             out = dict(rec)
             out.pop("_recv_mono", None)
-            return out
+
+        fanout = []
+        # Fan-out when caller asks us to deliver to a recipient list (holder API).
+        if recipients and body.get("fanout", False):
+            fanout = signal_fanout(
+                service=service,
+                holder=body.get("holder") or self.identity,
+                epoch=int(body.get("epoch") or 0),
+                status=status,
+                recipients=[r for r in recipients if r != self.identity],
+                origin=self.identity,
+            )
+            out["fanout"] = fanout
+        return out
 
     def hold(
         self, service: str, holder: str, epoch: int | None, status: str
@@ -416,68 +456,103 @@ def http_json(
         return json.loads(raw) if raw else {}
 
 
-def notify_successor_reload(*, origin: str) -> None:
-    """Push config-reload along fluid carriers chain via /signal."""
+def signal_fanout(
+    *,
+    service: str,
+    holder: str,
+    epoch: int,
+    status: str,
+    recipients: list[str],
+    origin: str,
+) -> list[dict[str, Any]]:
+    """POST /signal to each recipient (no nested fanout)."""
     assert STATE is not None
-    succ = STATE.successor("fluid")
-    if not succ or succ == origin:
-        # also try any next peer in infra order if not in fluid carriers
-        return
-    base = STATE.peer_base(succ)
-    if not base:
-        return
+    timeout = STATE.http_timeout()
+    results: list[dict[str, Any]] = []
     payload = {
+        "service": service,
+        "holder": holder,
+        "epoch": epoch,
+        "timestamp": utc_now(),
+        "status": status,
+        "recipients": list(recipients),
+        "fanout": False,
+    }
+    for peer in recipients:
+        if peer == origin:
+            continue
+        base = STATE.peer_base(peer)
+        if not base:
+            results.append({"peer": peer, "ok": False, "error": "no_base"})
+            continue
+        try:
+            http_json(f"{base}/signal", method="POST", body=payload, timeout=timeout)
+            results.append({"peer": peer, "ok": True})
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            OSError,
+        ) as e:
+            results.append({"peer": peer, "ok": False, "error": str(e)})
+    return results
+
+
+def notify_successor_reload(*, origin: str) -> None:
+    """Push config-reload to the K-window of fluid carriers."""
+    assert STATE is not None
+    succs = [s for s in STATE.successors("fluid") if s != origin]
+    if not succs:
+        return
+    payload_base = {
         "service": CONFIG_RELOAD_SERVICE,
         "holder": STATE.identity,
         "epoch": STATE.reload_generation,
         "timestamp": utc_now(),
         "status": "config_reload",
+        "recipients": succs,
     }
-    try:
-        http_json(
-            f"{base}/signal",
-            method="POST",
-            body=payload,
-            timeout=STATE.http_timeout(),
-        )
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
-        print(f"fluid reload notify {succ} failed: {e}", flush=True)
+    for succ in succs:
+        base = STATE.peer_base(succ)
+        if not base:
+            continue
+        try:
+            http_json(
+                f"{base}/signal",
+                method="POST",
+                body=payload_base,
+                timeout=STATE.http_timeout(),
+            )
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            OSError,
+        ) as e:
+            print(f"fluid reload notify {succ} failed: {e}", flush=True)
 
 
 def push_loop() -> None:
     assert STATE is not None
     while True:
         try:
-            timeout = STATE.http_timeout()
             with STATE.lock:
                 held_items = list(STATE.held.items())
             for service, rec in held_items:
                 if service == CONFIG_RELOAD_SERVICE:
                     continue
-                succ = STATE.successor(service)
-                if not succ:
+                holder = rec.get("holder") or STATE.identity
+                succs = STATE.successors(service, of=holder)
+                if not succs:
                     continue
-                base = STATE.peer_base(succ)
-                if not base:
-                    continue
-                payload = {
-                    "service": service,
-                    "holder": rec.get("holder"),
-                    "epoch": rec.get("epoch"),
-                    "timestamp": utc_now(),
-                    "status": rec.get("status") or "running",
-                }
-                try:
-                    http_json(
-                        f"{base}/signal", method="POST", body=payload, timeout=timeout
-                    )
-                except (
-                    urllib.error.URLError,
-                    TimeoutError,
-                    json.JSONDecodeError,
-                    OSError,
-                ):
-                    pass
+                signal_fanout(
+                    service=service,
+                    holder=holder,
+                    epoch=int(rec.get("epoch") or 0),
+                    status=rec.get("status") or "running",
+                    recipients=succs,
+                    origin=STATE.identity,
+                )
             with STATE.lock:
                 for rec in STATE.held.values():
                     if rec.get("holder") == STATE.identity:
@@ -656,6 +731,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ttl_sec": STATE.ttl_sec(),
                     "reload_generation": STATE.reload_generation,
                     "auto_enabled": STATE.auto_enabled(),
+                    "successor_window_k": STATE.window_k(),
                 },
             )
             return
@@ -666,6 +742,7 @@ class Handler(BaseHTTPRequestHandler):
                     "identity": STATE.identity,
                     "api": STATE.api_cfg(),
                     "sync": STATE.sync_view(),
+                    "snapshot": STATE.cfg.get("snapshot"),
                     "ui": STATE.cfg.get("ui"),
                     "deploy": {
                         k: v

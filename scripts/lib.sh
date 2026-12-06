@@ -145,7 +145,7 @@ fluid_status() {
   infra="$(fluid_current_infra | tail -1)"
   echo "Fluid root: $FLUID_ROOT"
   echo "Infra: $infra"
-  echo "Config: heartbeat=$(fluid_config_get sync.heartbeat_sec)s ttl=$(fluid_config_get sync.ttl_sec)s port=$(fluid_api_port)"
+  echo "Config: heartbeat=$(fluid_config_get sync.heartbeat_sec)s ttl=$(fluid_config_get sync.ttl_sec)s K=$(fluid_config_get sync.successor_window_k) port=$(fluid_api_port)"
   if fluid_check fluid >/dev/null 2>&1; then
     auto_line="$(fluid_api GET /sync 2>/dev/null || true)"
     if [[ -n "$auto_line" ]]; then
@@ -191,17 +191,24 @@ Bulk
   release-all                   release every non-fluid stack locally
   check <stack>                 Health (tcp|docker)
   check-all                     check every stack in order
-  watch                         One-shot successor TTL scan (no-op if auto off)
-  reload                        Force API config reload + notify successor
+  watch                         One-shot K-window TTL scan (no-op if auto off)
+  snapshot <stack>              rsync volume snapshot to K successors
+  reload                        Force API config reload + notify K successors
   deploy [stacks]               git push skill + POST /deploy to peers (auto guard)
   up <stack>                    alias force-carry
   down <stack>                  alias force-release
 
 Config files
-  assets/stacks.jsonc   order + carriers + placement
+  assets/stacks.jsonc   order + carriers + placement + replication
   assets/infra.json     Tailscale MagicDNS / IPs
-  assets/fluid.jsonc    heartbeat_sec, ttl_sec, auto_enabled, reload_poll, deploy
+  assets/fluid.jsonc    heartbeat, ttl, successor_window_k (default 1), snapshot.*
 EOF
+}
+
+fluid_snapshot() {
+  local stack="$1"
+  [[ -n "$stack" ]] || { echo "usage: fluid.sh snapshot <stack>" >&2; return 2; }
+  bash "$FLUID_ROOT/scripts/snapshot-push.sh" "$stack"
 }
 
 fluid_check() {

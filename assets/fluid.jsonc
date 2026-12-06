@@ -15,14 +15,19 @@
     "ttl_sec": 45,
     "orphan_pull_confirm": true,
     "watch_sec": 5,
-    // mtime poll for stacks.jsonc / infra.json / fluid.jsonc
-    "reload_poll_sec": 2
+    "reload_poll_sec": 2,
+    // Heartbeat + failover window: holder signals the next K carriers
+    "successor_window_k": 1
+  },
+  "snapshot": {
+    // Defaults for stacks with replication.mode=snapshot
+    "interval_sec": 300,
+    "keep": 3,
+    "root": "$HOME/.local/share/fluid/snapshots"
   },
   "deploy": {
-    // Host path inside container (compose mounts ~/.agents → /agents)
     "agents_dir": "/agents",
     "default_stacks": ["fluid"],
-    // Optional shared secret; if set, require header X-Fluid-Token
     "token": ""
   },
   "ui": {
