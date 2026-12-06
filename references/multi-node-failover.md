@@ -41,11 +41,11 @@ Rules:
 2. **TTL** `ttl_sec`: if the window stops receiving fresh signals, peers probe.
 3. **Closest living successor wins** — a farther peer waits while a closer one in
    the window is alive (`closer_successor_alive`).
-4. Each take-over **bumps epoch** (fencing). `GET /leases/{stack}` then
-   `POST /hold` with `epoch = server_epoch + 1`. Server returns **409** if
-   `epoch <= current` (except same-holder status refresh at equal epoch).
-   Stale signals with lower epoch are rejected. Pull probes **all** carriers for
-   any `source=local` holder (preferred node included).
+4. Each take-over **bumps epoch** (fencing). Server persists `max_epoch[stack]`
+   (never decreases). Client `GET /leases/{stack}` (+ mesh probe) then
+   `POST /hold` with **`epoch = max_epoch + 1`** exactly. Server **409** otherwise
+   (except same-holder status refresh at equal held epoch). `apply_signal`
+   rejects `epoch < max_epoch`. Pull probes **all** carriers for `source=local`.
 5. Peers **outside** the holder’s K window never auto-take (use `migrate` / `force-carry`).
 
 ### Auto-adopt (opt-in)

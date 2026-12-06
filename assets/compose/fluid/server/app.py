@@ -96,6 +96,8 @@ class FluidState:
         self.held: dict[str, dict[str, Any]] = {}
         self._held_mono: dict[str, float] = {}
         self.signals: dict[str, dict[str, Any]] = {}
+        # Monotonic fencing high-water per stack (never decreases)
+        self.max_epoch: dict[str, int] = {}
         self.auto_override: bool | None = None
         self.reload_generation = 0
         state_dir = Path(
@@ -132,6 +134,13 @@ class FluidState:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.held = data.get("held") or {}
             self.signals = data.get("signals") or {}
+            raw_max = data.get("max_epoch") or {}
+            self.max_epoch = {str(k): int(v) for k, v in raw_max.items()}
+            # Raise max_epoch to at least any persisted held/signal epoch
+            for k, rec in {**self.signals, **self.held}.items():
+                ev = int((rec or {}).get("epoch") or 0)
+                if ev > self.max_epoch.get(k, 0):
+                    self.max_epoch[k] = ev
             now = time.time()
             self._held_mono = {k: now for k in self.held}
             if "auto_enabled" in data:
@@ -145,6 +154,7 @@ class FluidState:
         payload: dict[str, Any] = {
             "held": self.held,
             "signals": self.signals,
+            "max_epoch": self.max_epoch,
             "identity": self.identity,
             "reload_generation": self.reload_generation,
         }
@@ -152,6 +162,13 @@ class FluidState:
             payload["auto_enabled"] = self.auto_override
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.state_path)
+
+    def _bump_max_epoch(self, service: str, epoch: int) -> int:
+        cur = int(self.max_epoch.get(service) or 0)
+        if epoch > cur:
+            self.max_epoch[service] = int(epoch)
+            return int(epoch)
+        return cur
 
     def auto_enabled(self) -> bool:
         if self.auto_override is not None:
@@ -204,7 +221,13 @@ class FluidState:
                 rec = dict(v)
                 rec.pop("_recv_mono", None)
                 signals[k] = rec
-        return {"identity": self.identity, "held": held, "signals": signals}
+            max_epoch = dict(self.max_epoch)
+        return {
+            "identity": self.identity,
+            "held": held,
+            "signals": signals,
+            "max_epoch": max_epoch,
+        }
 
     def sync_cfg(self) -> dict[str, Any]:
         return self.cfg.get("sync") or {}
@@ -407,11 +430,11 @@ class FluidState:
             }
 
     def lease_for(self, service: str) -> dict[str, Any]:
-        """Authoritative lease view for fencing (held preferred, else signal)."""
+        """Authoritative lease view for fencing (includes persisted max_epoch)."""
         with self.lock:
+            max_ep = int(self.max_epoch.get(service) or 0)
             if service in self.held:
                 rec = dict(self.held[service])
-                # Expire stale starting leases
                 if rec.get("status") == "starting":
                     age = time.time() - self._held_mono.get(service, time.time())
                     if age > STARTING_TTL_SEC:
@@ -421,11 +444,13 @@ class FluidState:
                             "service": service,
                             "holder": None,
                             "epoch": int(rec.get("epoch") or 0),
+                            "max_epoch": max_ep,
                             "status": "absent",
                             "source": "expired_starting",
                             "stale_starting": True,
                         }
                 rec["source"] = "local"
+                rec["max_epoch"] = max(max_ep, int(rec.get("epoch") or 0))
                 return rec
             sig = self.signals.get(service)
             if sig:
@@ -435,11 +460,13 @@ class FluidState:
                 out["source"] = "signal"
                 out["fresh"] = age <= self.ttl_sec()
                 out["age_sec"] = round(age, 1)
+                out["max_epoch"] = max(max_ep, int(out.get("epoch") or 0))
                 return out
             return {
                 "service": service,
                 "holder": None,
                 "epoch": 0,
+                "max_epoch": max_ep,
                 "status": "absent",
                 "source": "none",
             }
@@ -471,30 +498,33 @@ class FluidState:
             return {**result, "status": "reloaded"}
 
         with self.lock:
-            # High-water: ignore stale heartbeats (do not refresh TTL)
-            known = self.held.get(service) or self.signals.get(service)
-            known_epoch = int((known or {}).get("epoch") or 0)
-            if known and incoming_epoch < known_epoch:
+            max_ep = int(self.max_epoch.get(service) or 0)
+            # Refuse any heartbeat strictly below fencing high-water
+            if incoming_epoch < max_ep:
                 raise ConflictError(
-                    f"stale signal epoch {incoming_epoch} < {known_epoch}",
-                    current_epoch=known_epoch,
+                    f"stale signal epoch {incoming_epoch} < max_epoch {max_ep}",
+                    current_epoch=max_ep,
                 )
-            # If we hold locally with higher/equal epoch from ourselves, keep held
             if service in self.held:
                 local = self.held[service]
-                if int(local.get("epoch") or 0) > incoming_epoch:
+                local_ep = int(local.get("epoch") or 0)
+                if incoming_epoch < local_ep:
                     raise ConflictError(
-                        f"local hold epoch {local.get('epoch')} > signal {incoming_epoch}",
-                        current_epoch=int(local.get("epoch") or 0),
+                        f"local hold epoch {local_ep} > signal {incoming_epoch}",
+                        current_epoch=local_ep,
                     )
-                # Equal epoch from other holder → conflict; from same → refresh ok below via signal only if not held
-                if local.get("holder") != body.get("holder") and incoming_epoch <= int(
-                    local.get("epoch") or 0
+                if (
+                    local.get("holder") != body.get("holder")
+                    and incoming_epoch <= local_ep
                 ):
                     raise ConflictError(
                         "signal rejected: local hold active",
-                        current_epoch=int(local.get("epoch") or 0),
+                        current_epoch=local_ep,
                     )
+                # Higher epoch from peer → we are fenced out (lease drop; compose step-down is ops)
+                if incoming_epoch > local_ep:
+                    self.held.pop(service, None)
+                    self._held_mono.pop(service, None)
 
             rec = {
                 "service": service,
@@ -507,15 +537,12 @@ class FluidState:
             }
             if not rec["recipients"]:
                 rec.pop("recipients")
-            # Peer with higher epoch: drop our held if we were fenced out
-            if service in self.held:
-                local = self.held[service]
-                if incoming_epoch > int(local.get("epoch") or 0):
-                    self.held.pop(service, None)
+            self._bump_max_epoch(service, incoming_epoch)
             self.signals[service] = rec
             self._save()
             out = dict(rec)
             out.pop("_recv_mono", None)
+            out["max_epoch"] = int(self.max_epoch.get(service) or 0)
 
         fanout = []
         if recipients and body.get("fanout", False):
@@ -533,33 +560,38 @@ class FluidState:
     def hold(
         self, service: str, holder: str, epoch: int | None, status: str
     ) -> dict[str, Any]:
-        with self.lock:
-            current = self.held.get(service) or self.signals.get(service)
-            cur_epoch = int((current or {}).get("epoch") or 0)
-            cur_holder = (current or {}).get("holder")
+        """Acquire/refresh lease against persisted max_epoch (fencing).
 
-            if epoch is not None:
-                new_epoch = int(epoch)
-                # Fencing: epoch must be strictly > current, except same-holder
-                # refresh at identical epoch (starting → running).
-                if not current:
-                    if new_epoch < 1:
-                        raise ConflictError("epoch must be >= 1", current_epoch=0)
-                elif new_epoch < cur_epoch:
-                    raise ConflictError(
-                        f"stale epoch {new_epoch} < {cur_epoch}",
-                        current_epoch=cur_epoch,
-                    )
-                elif new_epoch == cur_epoch and holder != cur_holder:
-                    raise ConflictError(
-                        f"epoch {new_epoch} <= {cur_epoch} held by {cur_holder}",
-                        current_epoch=cur_epoch,
-                    )
-            else:
-                if current and cur_holder == holder:
-                    new_epoch = max(cur_epoch, 1)
+        - Same-holder refresh: epoch == current held epoch (starting→running).
+        - Acquire/takeover: epoch must equal max_epoch + 1 exactly (409 otherwise).
+        """
+        with self.lock:
+            max_ep = int(self.max_epoch.get(service) or 0)
+            held = self.held.get(service)
+            cur_holder = (held or {}).get("holder")
+            cur_epoch = int((held or {}).get("epoch") or 0)
+
+            if epoch is None:
+                if held and cur_holder == holder and cur_epoch > 0:
+                    new_epoch = cur_epoch  # refresh
                 else:
-                    new_epoch = cur_epoch + 1 if current else 1
+                    new_epoch = max_ep + 1
+            else:
+                new_epoch = int(epoch)
+
+            is_refresh = (
+                held is not None
+                and cur_holder == holder
+                and new_epoch == cur_epoch
+                and cur_epoch > 0
+            )
+            if not is_refresh:
+                if new_epoch != max_ep + 1:
+                    raise ConflictError(
+                        f"fencing: epoch must be max_epoch+1 "
+                        f"(got {new_epoch}, max_epoch={max_ep})",
+                        current_epoch=max_ep,
+                    )
 
             rec = {
                 "service": service,
@@ -570,9 +602,12 @@ class FluidState:
             }
             self.held[service] = rec
             self._held_mono[service] = time.time()
+            self._bump_max_epoch(service, new_epoch)
             self.signals.pop(service, None)
             self._save()
-            return dict(rec)
+            out = dict(rec)
+            out["max_epoch"] = int(self.max_epoch.get(service) or 0)
+            return out
 
     def release(self, service: str, holder: str) -> dict[str, Any]:
         with self.lock:

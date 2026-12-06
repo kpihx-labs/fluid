@@ -116,19 +116,61 @@ def try_get(url: str, timeout: float) -> dict[str, Any] | None:
 
 
 def fetch_lease(service: str, cfg: dict[str, Any]) -> dict[str, Any]:
-    """GET /leases/{service} for fencing (falls back to /status)."""
+    """GET /leases/{service} from local Fluid API (authoritative for this node)."""
     local = f"http://127.0.0.1:{api_port(cfg)}"
     timeout = http_timeout(cfg)
     lease = try_get(f"{local}/leases/{service}", timeout)
     if lease:
         return lease
     st = try_get(f"{local}/status/{service}", timeout)
-    return st or {"service": service, "holder": None, "epoch": 0}
+    return st or {"service": service, "holder": None, "epoch": 0, "max_epoch": 0}
 
 
-def next_fence_epoch(lease: dict[str, Any]) -> int:
-    """Strictly greater than server epoch → server_epoch + 1."""
-    return int(lease.get("epoch") or 0) + 1
+def mesh_max_epoch(
+    service: str,
+    identity: str,
+    cfg: dict[str, Any],
+    infra: dict[str, Any],
+    stacks: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """High-water epoch across local API + all carriers (for fencing)."""
+    local = fetch_lease(service, cfg)
+    max_ep = int(local.get("max_epoch") or local.get("epoch") or 0)
+    st = (stacks.get("stacks") or {}).get(service) or {}
+    carriers = list(st.get("carriers") or [])
+    timeout = http_timeout(cfg)
+    probes = {"local": local}
+    for peer in carriers:
+        if peer == identity:
+            continue
+        base = peer_base(infra, cfg, peer)
+        if not base:
+            continue
+        rem = try_get(f"{base}/leases/{service}", timeout) or try_get(
+            f"{base}/status/{service}", timeout
+        )
+        if not rem:
+            continue
+        probes[peer] = rem
+        ep = int(rem.get("max_epoch") or rem.get("epoch") or 0)
+        max_ep = max(max_ep, ep)
+    return max_ep, {
+        "max_epoch": max_ep,
+        "probes": {
+            k: {
+                "epoch": v.get("epoch"),
+                "max_epoch": v.get("max_epoch"),
+                "holder": v.get("holder"),
+                "source": v.get("source"),
+            }
+            for k, v in probes.items()
+        },
+    }
+
+
+def next_fence_epoch(max_ep: int) -> int:
+    """Acquire epoch must be exactly server/mesh max_epoch + 1."""
+    return int(max_ep) + 1
 
 
 def cmd_pull_upstream(args: argparse.Namespace) -> int:
@@ -202,30 +244,43 @@ def cmd_confirm_orphan(args: argparse.Namespace) -> int:
 
 
 def cmd_hold(args: argparse.Namespace) -> int:
-    cfg, infra = load_cfg(), load_infra()
+    """Acquire via Fluid API only — fencing epoch = mesh max_epoch + 1."""
+    cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
     base = peer_base(infra, cfg, args.identity) or f"http://127.0.0.1:{api_port(cfg)}"
     local = f"http://127.0.0.1:{api_port(cfg)}"
+    # Always ask the API (never invent epoch from a client-side state file)
     lease = fetch_lease(args.service, cfg)
-    server_epoch = int(lease.get("epoch") or 0)
+    max_ep, mesh_meta = mesh_max_epoch(args.service, args.identity, cfg, infra, stacks)
     server_holder = lease.get("holder")
+    server_epoch = int(lease.get("epoch") or 0)
 
     if args.epoch is not None:
         fence_epoch = int(args.epoch)
-    elif server_holder == args.identity and server_epoch > 0:
-        # Same-holder status refresh (starting→running): keep epoch
+    elif (
+        server_holder == args.identity
+        and lease.get("source") == "local"
+        and server_epoch > 0
+    ):
+        # Same-holder status refresh (starting→running)
         fence_epoch = server_epoch
     else:
-        fence_epoch = next_fence_epoch(lease)
+        fence_epoch = next_fence_epoch(max_ep)
 
-    if server_holder and server_holder != args.identity and fence_epoch <= server_epoch:
+    is_refresh = (
+        server_holder == args.identity
+        and lease.get("source") == "local"
+        and fence_epoch == server_epoch
+        and server_epoch > 0
+    )
+    if not is_refresh and fence_epoch != max_ep + 1:
         print(
             json.dumps(
                 {
                     "error": "fencing_refused",
-                    "reason": "epoch must be > server epoch",
-                    "server_epoch": server_epoch,
+                    "reason": "epoch must equal mesh max_epoch+1",
+                    "max_epoch": max_ep,
                     "proposed": fence_epoch,
-                    "holder": server_holder,
+                    "mesh": mesh_meta,
                 }
             ),
             file=sys.stderr,

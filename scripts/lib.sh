@@ -558,9 +558,11 @@ fluid_watch() {
     set -e
     echo "$s: $out"
     if [[ "$adopt" -eq 1 ]] && echo "$out" | grep -q '"action": "take"'; then
-      # First eligible living carrier in order (K-window take) adopts with epoch++
-      echo "auto_adopt: taking orphan $s on $infra (epoch++)"
-      fluid_carry "$s" || fluid_force_carry "$s" || true
+      # Orphan confirmed by watch → real force-carry (hold with max_epoch+1)
+      echo "auto_adopt: force-carry orphan $s on $infra (epoch++)"
+      if ! fluid_force_carry "$s"; then
+        echo "auto_adopt: force-carry FAILED for $s" >&2
+      fi
     fi
   done < <(fluid_order)
 }
