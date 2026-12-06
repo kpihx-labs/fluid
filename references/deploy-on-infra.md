@@ -2,7 +2,7 @@
 
 **Do not run on pve-debian until KπX says go.** LXC dockerhost stays up until cutover is proven.
 
-Target carrier preferred: `node-a`. Standby: `node-b`. Observer: `kpihx-s25` (board only).
+Carriers: whatever `stacks.jsonc` lists per stack (typically pve-debian → ubuntu → s25). All equal; list order = preference only.
 
 Skill: `$HOME/.agents/skills/fluid`  
 CLI: `scripts/fluid.sh` (`status|check|carry|release`)  

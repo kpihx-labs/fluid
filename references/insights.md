@@ -1,7 +1,7 @@
 # Fluid — insights
 
 - **Naming:** skill is `fluid` (no `k-` prefix) — deliberate exception; only `explore` shares that pattern.
-- **Carriers:** `node-a` preferred; `node-b` standby; `kpihx-s25` observer. Never `kpihx-dockerhost` (LXC legacy).
+- **Carriers:** all devices equal; only `stacks.jsonc` `carriers` lists who may run a stack (preference order only). Never `kpihx-dockerhost`. s25 = Termux carrier (incl. cloudflared + gitlab-runner).
 - **Source of truth:** Portainer `/data/compose/{1,3,4,6,10}` + `/root/{dns,n8n,traefik}`. Stacks 2 (whoami) and 7 (ollama/imhotep) are not Fluid critical — left out.
 - **Postgres:** live was 16-alpine (+ separate stock-postgres 17); Fluid consolidates to single `postgres:17-alpine` with initdb for n8n/stock_ai/nextcloud.
 - **Purge on cutover:** k-ai, wa-bot, polytask (→ Nextcloud at cloud.kpihx-labs.com), MCP bots, sentinel/portal/stock as non-Fluid unless re-declared.
