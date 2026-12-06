@@ -42,10 +42,11 @@ Rules:
 3. **Closest living successor wins** — a farther peer waits while a closer one in
    the window is alive (`closer_successor_alive`).
 4. Each take-over **bumps epoch** (fencing). Server persists `max_epoch[stack]`
-   (never decreases). Client `GET /leases/{stack}` (+ mesh probe) then
-   `POST /hold` with **`epoch = max_epoch + 1`** exactly. Server **409** otherwise
-   (except same-holder status refresh at equal held epoch). `apply_signal`
-   rejects `epoch < max_epoch`. Pull probes **all** carriers for `source=local`.
+   (never decreases). Client probes mesh + `GET /leases/{stack}` then
+   `POST /hold` with **`epoch > max_epoch`** (normally `max+1`). Server **409**
+   if `epoch <= max_epoch` (except same-holder refresh). `apply_signal` rejects
+   `epoch < max_epoch`. `force-carry` soft-quorum refuses another `source=local`
+   unless `FLUID_FORCE_UNSAFE=1`. Pull probes **all** carriers.
 5. Peers **outside** the holder’s K window never auto-take (use `migrate` / `force-carry`).
 
 ### Auto-adopt (opt-in)

@@ -563,7 +563,8 @@ class FluidState:
         """Acquire/refresh lease against persisted max_epoch (fencing).
 
         - Same-holder refresh: epoch == current held epoch (starting→running).
-        - Acquire/takeover: epoch must equal max_epoch + 1 exactly (409 otherwise).
+        - Acquire/takeover: epoch must be strictly > max_epoch (normally max+1;
+          higher allowed when client observed a greater mesh max_epoch).
         """
         with self.lock:
             max_ep = int(self.max_epoch.get(service) or 0)
@@ -586,9 +587,9 @@ class FluidState:
                 and cur_epoch > 0
             )
             if not is_refresh:
-                if new_epoch != max_ep + 1:
+                if new_epoch <= max_ep:
                     raise ConflictError(
-                        f"fencing: epoch must be max_epoch+1 "
+                        f"fencing: epoch must be > max_epoch "
                         f"(got {new_epoch}, max_epoch={max_ep})",
                         current_epoch=max_ep,
                     )

@@ -272,12 +272,12 @@ def cmd_hold(args: argparse.Namespace) -> int:
         and fence_epoch == server_epoch
         and server_epoch > 0
     )
-    if not is_refresh and fence_epoch != max_ep + 1:
+    if not is_refresh and fence_epoch <= max_ep:
         print(
             json.dumps(
                 {
                     "error": "fencing_refused",
-                    "reason": "epoch must equal mesh max_epoch+1",
+                    "reason": "epoch must be > mesh max_epoch",
                     "max_epoch": max_ep,
                     "proposed": fence_epoch,
                     "mesh": mesh_meta,

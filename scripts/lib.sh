@@ -407,7 +407,7 @@ fluid_carry() {
 
 fluid_force_carry() {
   local stack="$1"
-  local infra
+  local infra decision rc
   infra="$(fluid_current_infra | tail -1)"
   fluid_require_carrier "$stack" "$infra"
   if [[ "$stack" == "fluid" ]]; then
@@ -415,8 +415,19 @@ fluid_force_carry() {
     fluid_check fluid || true
     return 0
   fi
+  # Soft quorum: refuse if another carrier already holds locally (unless UNSAFE)
+  if [[ "${FLUID_FORCE_UNSAFE:-0}" != "1" ]]; then
+    set +e
+    decision="$(python3 "$P2P_PY" pull-upstream --service "$stack" --identity "$infra" 2>/dev/null)"
+    rc=$?
+    set -e
+    if [[ "$rc" -eq 10 ]]; then
+      echo "force-carry refused: $decision (set FLUID_FORCE_UNSAFE=1 to override)" >&2
+      return 10
+    fi
+  fi
   fluid_ensure_api
-  echo "force-carry $stack on $infra (bypass upstream pull)"
+  echo "force-carry $stack on $infra (fencing hold max_epoch+1)"
   python3 "$P2P_PY" hold --service "$stack" --identity "$infra" --status starting >/dev/null
   fluid_compose_up "$stack"
   fluid_check "$stack" || true
@@ -484,11 +495,12 @@ fluid_migrate() {
   if [[ -n "$holder" && "$holder" != "$infra" && "$holder" != "none" ]]; then
     echo "migrate: asking $holder to release $stack"
     python3 "$P2P_PY" remote-release --service "$stack" --peer "$holder" --identity "$infra" || \
-      echo "warn: remote release failed — continuing with force-carry (ensure old node is stopped)" >&2
+      echo "warn: remote release failed — forcing carry (operator must ensure old node stopped)" >&2
   else
     echo "migrate: no remote holder detected (or already local)"
   fi
-  fluid_force_carry "$stack"
+  # Intentional takeover after (attempted) remote release
+  FLUID_FORCE_UNSAFE=1 fluid_force_carry "$stack"
 }
 
 fluid_adopt() {
