@@ -29,6 +29,12 @@ services:
       - ${FLUID_AGENTS_DIR:-${HOME}/.agents}:/agents
       - fluid_state:/var/lib/fluid
       - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7676/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
 
   fluid-ui:
     image: nginx:alpine

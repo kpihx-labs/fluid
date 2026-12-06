@@ -25,9 +25,13 @@ def main() -> int:
     assert cfg.get("ui", {}).get("enabled") is True, "ui.enabled should be true"
     sync = cfg.get("sync") or {}
     assert "auto_enabled" in sync, "sync.auto_enabled required"
+    assert "auto_adopt" in sync, "sync.auto_adopt required"
+    assert sync.get("auto_adopt") in (True, False), "auto_adopt bool"
     assert "reload_poll_sec" in sync, "sync.reload_poll_sec required"
     assert int(sync.get("successor_window_k", 1)) >= 1, "successor_window_k >= 1"
     assert (cfg.get("snapshot") or {}).get("keep", 3) >= 1, "snapshot.keep"
+    token = str((cfg.get("deploy") or {}).get("token") or "").strip()
+    assert token, "deploy.token must be non-empty (shared mutation secret)"
     assert "node-b" in (infra.get("infras") or {}), "infra.json incomplete"
     for name, st in stacks["stacks"].items():
         assert st.get("placement") in ("single-writer", "replicated"), name

@@ -84,11 +84,21 @@ def peer_base(infra: dict[str, Any], cfg: dict[str, Any], name: str) -> str | No
     return f"http://{host}:{api_port(cfg)}"
 
 
+def api_token() -> str:
+    env = os.environ.get("FLUID_DEPLOY_TOKEN")
+    if env is not None and env.strip() != "":
+        return env.strip()
+    return str((load_cfg().get("deploy") or {}).get("token") or "").strip()
+
+
 def http_json(
     url: str, method: str = "GET", body: dict | None = None, timeout: float = 2.0
 ) -> dict[str, Any]:
     data = None
     headers = {"Accept": "application/json"}
+    token = api_token()
+    if token:
+        headers["X-Fluid-Token"] = token
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -105,6 +115,22 @@ def try_get(url: str, timeout: float) -> dict[str, Any] | None:
         return None
 
 
+def fetch_lease(service: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """GET /leases/{service} for fencing (falls back to /status)."""
+    local = f"http://127.0.0.1:{api_port(cfg)}"
+    timeout = http_timeout(cfg)
+    lease = try_get(f"{local}/leases/{service}", timeout)
+    if lease:
+        return lease
+    st = try_get(f"{local}/status/{service}", timeout)
+    return st or {"service": service, "holder": None, "epoch": 0}
+
+
+def next_fence_epoch(lease: dict[str, Any]) -> int:
+    """Strictly greater than server epoch → server_epoch + 1."""
+    return int(lease.get("epoch") or 0) + 1
+
+
 def cmd_pull_upstream(args: argparse.Namespace) -> int:
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
     st = (stacks.get("stacks") or {}).get(args.service) or {}
@@ -113,14 +139,15 @@ def cmd_pull_upstream(args: argparse.Namespace) -> int:
     if placement == "replicated":
         print(json.dumps({"action": "allow", "reason": "replicated"}))
         return 0
-    try:
-        idx = carriers.index(args.identity)
-    except ValueError:
+    if args.identity not in carriers:
         print(json.dumps({"action": "refuse", "reason": "not_in_carriers"}))
         return 2
     timeout = http_timeout(cfg)
-    for pred in carriers[:idx]:
-        base = peer_base(infra, cfg, pred)
+    # Probe ALL carriers (not only upstream) — preferred node must see a live successor
+    for peer in carriers:
+        if peer == args.identity:
+            continue
+        base = peer_base(infra, cfg, peer)
         if not base:
             continue
         st_resp = try_get(f"{base}/status/{args.service}", timeout)
@@ -128,19 +155,25 @@ def cmd_pull_upstream(args: argparse.Namespace) -> int:
             continue
         holder = st_resp.get("holder")
         status = st_resp.get("status")
-        if holder and status in ("running", "starting") and holder != args.identity:
+        source = st_resp.get("source")
+        if (
+            holder
+            and holder != args.identity
+            and status in ("running", "starting")
+            and source == "local"
+        ):
             print(
                 json.dumps(
                     {
                         "action": "skip",
                         "holder": holder,
                         "epoch": st_resp.get("epoch"),
-                        "peer": pred,
+                        "peer": peer,
                     }
                 )
             )
             return 10
-    print(json.dumps({"action": "start", "reason": "no_upstream_holder"}))
+    print(json.dumps({"action": "start", "reason": "no_remote_local_holder"}))
     return 0
 
 
@@ -172,22 +205,56 @@ def cmd_hold(args: argparse.Namespace) -> int:
     cfg, infra = load_cfg(), load_infra()
     base = peer_base(infra, cfg, args.identity) or f"http://127.0.0.1:{api_port(cfg)}"
     local = f"http://127.0.0.1:{api_port(cfg)}"
+    lease = fetch_lease(args.service, cfg)
+    server_epoch = int(lease.get("epoch") or 0)
+    server_holder = lease.get("holder")
+
+    if args.epoch is not None:
+        fence_epoch = int(args.epoch)
+    elif server_holder == args.identity and server_epoch > 0:
+        # Same-holder status refresh (starting→running): keep epoch
+        fence_epoch = server_epoch
+    else:
+        fence_epoch = next_fence_epoch(lease)
+
+    if server_holder and server_holder != args.identity and fence_epoch <= server_epoch:
+        print(
+            json.dumps(
+                {
+                    "error": "fencing_refused",
+                    "reason": "epoch must be > server epoch",
+                    "server_epoch": server_epoch,
+                    "proposed": fence_epoch,
+                    "holder": server_holder,
+                }
+            ),
+            file=sys.stderr,
+        )
+        return 409
+
     body: dict[str, Any] = {
         "service": args.service,
         "holder": args.identity,
         "status": args.status,
+        "epoch": fence_epoch,
     }
-    if args.epoch is not None:
-        body["epoch"] = args.epoch
     try:
         out = http_json(
             f"{local}/hold", method="POST", body=body, timeout=http_timeout(cfg)
         )
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:500]
+        print(json.dumps({"error": detail, "http_code": e.code}), file=sys.stderr)
+        return e.code if e.code else 1
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
         try:
             out = http_json(
                 f"{base}/hold", method="POST", body=body, timeout=http_timeout(cfg)
             )
+        except urllib.error.HTTPError as e2:
+            detail = e2.read().decode("utf-8", errors="replace")[:500]
+            print(json.dumps({"error": detail, "http_code": e2.code}), file=sys.stderr)
+            return e2.code if e2.code else 1
         except (
             urllib.error.URLError,
             TimeoutError,

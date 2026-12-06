@@ -41,8 +41,26 @@ Rules:
 2. **TTL** `ttl_sec`: if the window stops receiving fresh signals, peers probe.
 3. **Closest living successor wins** — a farther peer waits while a closer one in
    the window is alive (`closer_successor_alive`).
-4. Each take-over **bumps epoch**. Returning nodes must not overwrite a higher epoch.
+4. Each take-over **bumps epoch** (fencing). `GET /leases/{stack}` then
+   `POST /hold` with `epoch = server_epoch + 1`. Server returns **409** if
+   `epoch <= current` (except same-holder status refresh at equal epoch).
+   Stale signals with lower epoch are rejected. Pull probes **all** carriers for
+   any `source=local` holder (preferred node included).
 5. Peers **outside** the holder’s K window never auto-take (use `migrate` / `force-carry`).
+
+### Auto-adopt (opt-in)
+
+`sync.auto_adopt` default **`false`**. When **`true`** (and `auto_enabled`):
+`fluid.sh watch` runs `watch-successor`; on `"action":"take"` the local peer
+(the first eligible living carrier in the K-window decision) calls `fluid_carry`
+with epoch++. Keep **false** until fencing + token are trusted in the fleet.
+
+### API auth
+
+All mutations (`/hold`, `/release`, `/signal`, `/sync`, `/reload`, `/deploy`)
+require header `X-Fluid-Token` matching `deploy.token` / `FLUID_DEPLOY_TOKEN`
+(**non-empty**, sample value in `fluid.jsonc` must be rotated). Missing/wrong → **401**.
+`force` release is admin-only via the same token.
 
 Example carriers `[pve-debian, ubuntu, s25]` with **K=2**:
 

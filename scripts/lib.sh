@@ -15,6 +15,12 @@ fluid_jsonc_strip() {
   sed -E '/^[[:space:]]*\/\//d' "$1" | tr -d '\r'
 }
 
+# Shared API token for mutations (env wins; else fluid.jsonc deploy.token)
+if [[ -z "${FLUID_DEPLOY_TOKEN:-}" ]]; then
+  FLUID_DEPLOY_TOKEN="$(fluid_jsonc_strip "$CONFIG_FILE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("deploy",{}).get("token") or "")' 2>/dev/null || true)"
+  export FLUID_DEPLOY_TOKEN
+fi
+
 fluid_order() {
   fluid_jsonc_strip "$STACKS_FILE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(d.get("order",[])))'
 }
@@ -52,16 +58,19 @@ fluid_api_port() {
 fluid_api() {
   # fluid_api GET|POST path [json-body]
   local method="$1" path="$2" body="${3-}"
-  local port url
+  local port url hdrs=(-H 'Content-Type: application/json')
   port="$(fluid_api_port)"
   url="http://127.0.0.1:${port}${path}"
+  if [[ -n "${FLUID_DEPLOY_TOKEN:-}" ]]; then
+    hdrs+=(-H "X-Fluid-Token: ${FLUID_DEPLOY_TOKEN}")
+  fi
   if [[ -z "$body" ]]; then
     body='{}'
   fi
   if [[ "$method" == "GET" ]]; then
     curl -fsS --max-time 3 "$url"
   else
-    curl -fsS --max-time 3 -X POST -H 'Content-Type: application/json' -d "$body" "$url"
+    curl -fsS --max-time 3 -X POST "${hdrs[@]}" -d "$body" "$url"
   fi
 }
 
@@ -526,17 +535,33 @@ fluid_release_all() {
   done < <(fluid_order)
 }
 
+fluid_auto_adopt_is_on() {
+  local v
+  v="$(fluid_config_get sync.auto_adopt 2>/dev/null || echo false)"
+  [[ "${FLUID_AUTO_ADOPT:-$v}" =~ ^(1|true|True|yes|on)$ ]]
+}
+
 fluid_watch() {
   if fluid_check fluid >/dev/null 2>&1 && ! fluid_auto_is_on; then
     echo "auto disabled — watch is a no-op (enable with: fluid.sh auto on)"
     return 0
   fi
-  local infra s
+  local infra s out adopt
   infra="$(fluid_current_infra | tail -1)"
+  adopt=0
+  fluid_auto_adopt_is_on && adopt=1
   while IFS= read -r s; do
     [[ -z "$s" || "$s" == "fluid" ]] && continue
     [[ "$(fluid_stack_field "$s" placement)" == "single-writer" ]] || continue
-    python3 "$P2P_PY" watch-successor --service "$s" --identity "$infra" || true
+    set +e
+    out="$(python3 "$P2P_PY" watch-successor --service "$s" --identity "$infra" 2>/dev/null)"
+    set -e
+    echo "$s: $out"
+    if [[ "$adopt" -eq 1 ]] && echo "$out" | grep -q '"action": "take"'; then
+      # First eligible living carrier in order (K-window take) adopts with epoch++
+      echo "auto_adopt: taking orphan $s on $infra (epoch++)"
+      fluid_carry "$s" || fluid_force_carry "$s" || true
+    fi
   done < <(fluid_order)
 }
 

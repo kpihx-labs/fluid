@@ -24,7 +24,7 @@ metadata:
 - Tailscale underlay for P2P; Cloudflare = public edge only.
 - `assets/stacks.jsonc` — `order`, `carriers`, `placement`, **`replication`** (`native`|`snapshot`|`continuous`).
 - `assets/infra.json` — MagicDNS / Tailscale IPs (peer discovery).
-- `assets/fluid.jsonc` — API, `heartbeat_sec` (15), `ttl_sec` (45), **`successor_window_k` (1)**, snapshot + continuous defaults.
+- `assets/fluid.jsonc` — API, timings, **`successor_window_k` (1)**, **`auto_adopt` (false)**, **`deploy.token` (required)**, snapshot + continuous.
 - Lifecycle: `scripts/fluid.sh` — **manual-first** (`migrate`, `force-carry`, `snapshot`, `continuous`, `auto on|off`, …).
 - Peer API stack name: **`fluid`** (replicated). UI on by default at `fluid.kpihx-labs.com`.
 - Failover: heartbeat to **K** successors; first living peer in the window relays (epoch bump).

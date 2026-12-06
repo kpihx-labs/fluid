@@ -26,6 +26,15 @@ from window import replication_of, successor_window_k, successors_of
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
 CONFIG_RELOAD_SERVICE = "__config__"
 MAX_BODY = 1_000_000
+STARTING_TTL_SEC = 180  # lease status=starting older than this → treat as stale
+
+
+class ConflictError(PermissionError):
+    """HTTP 409 — fencing / epoch conflict."""
+
+    def __init__(self, message: str, *, current_epoch: int = 0):
+        super().__init__(message)
+        self.current_epoch = current_epoch
 
 
 def utc_now() -> str:
@@ -85,6 +94,7 @@ class FluidState:
         }
         self.lock = threading.RLock()
         self.held: dict[str, dict[str, Any]] = {}
+        self._held_mono: dict[str, float] = {}
         self.signals: dict[str, dict[str, Any]] = {}
         self.auto_override: bool | None = None
         self.reload_generation = 0
@@ -122,6 +132,8 @@ class FluidState:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.held = data.get("held") or {}
             self.signals = data.get("signals") or {}
+            now = time.time()
+            self._held_mono = {k: now for k in self.held}
             if "auto_enabled" in data:
                 self.auto_override = bool(data["auto_enabled"])
             self.reload_generation = int(data.get("reload_generation") or 0)
@@ -174,8 +186,15 @@ class FluidState:
             "reload_poll_sec": self.reload_poll_sec(),
             "reload_generation": self.reload_generation,
             "successor_window_k": self.window_k(),
+            "auto_adopt": self.auto_adopt(),
             "identity": self.identity,
         }
+
+    def auto_adopt(self) -> bool:
+        env = os.environ.get("FLUID_AUTO_ADOPT")
+        if env is not None and env != "":
+            return env.strip().lower() in ("1", "true", "yes", "on")
+        return bool(self.sync_cfg().get("auto_adopt", False))
 
     def leases_view(self) -> dict[str, Any]:
         with self.lock:
@@ -387,6 +406,44 @@ class FluidState:
                 "successors": [],
             }
 
+    def lease_for(self, service: str) -> dict[str, Any]:
+        """Authoritative lease view for fencing (held preferred, else signal)."""
+        with self.lock:
+            if service in self.held:
+                rec = dict(self.held[service])
+                # Expire stale starting leases
+                if rec.get("status") == "starting":
+                    age = time.time() - self._held_mono.get(service, time.time())
+                    if age > STARTING_TTL_SEC:
+                        self.held.pop(service, None)
+                        self._save()
+                        return {
+                            "service": service,
+                            "holder": None,
+                            "epoch": int(rec.get("epoch") or 0),
+                            "status": "absent",
+                            "source": "expired_starting",
+                            "stale_starting": True,
+                        }
+                rec["source"] = "local"
+                return rec
+            sig = self.signals.get(service)
+            if sig:
+                age = time.time() - float(sig.get("_recv_mono", time.time()))
+                out = dict(sig)
+                out.pop("_recv_mono", None)
+                out["source"] = "signal"
+                out["fresh"] = age <= self.ttl_sec()
+                out["age_sec"] = round(age, 1)
+                return out
+            return {
+                "service": service,
+                "holder": None,
+                "epoch": 0,
+                "status": "absent",
+                "source": "none",
+            }
+
     def apply_signal(self, body: dict[str, Any]) -> dict[str, Any]:
         service = body.get("service") or body.get("stack")
         if not service:
@@ -397,13 +454,13 @@ class FluidState:
             recipients = [recipients]
         if recipients is not None and not isinstance(recipients, list):
             raise ValueError("recipients must be a list")
+        incoming_epoch = int(body.get("epoch") or 0)
 
         # Config reload chain (existing push channel)
         if service == CONFIG_RELOAD_SERVICE or status == "config_reload":
-            incoming_gen = int(body.get("epoch") or 0)
             with self.lock:
                 local_gen = self.reload_generation
-            if incoming_gen and incoming_gen <= local_gen:
+            if incoming_epoch and incoming_epoch <= local_gen:
                 return {
                     "service": CONFIG_RELOAD_SERVICE,
                     "status": "skip",
@@ -414,10 +471,35 @@ class FluidState:
             return {**result, "status": "reloaded"}
 
         with self.lock:
+            # High-water: ignore stale heartbeats (do not refresh TTL)
+            known = self.held.get(service) or self.signals.get(service)
+            known_epoch = int((known or {}).get("epoch") or 0)
+            if known and incoming_epoch < known_epoch:
+                raise ConflictError(
+                    f"stale signal epoch {incoming_epoch} < {known_epoch}",
+                    current_epoch=known_epoch,
+                )
+            # If we hold locally with higher/equal epoch from ourselves, keep held
+            if service in self.held:
+                local = self.held[service]
+                if int(local.get("epoch") or 0) > incoming_epoch:
+                    raise ConflictError(
+                        f"local hold epoch {local.get('epoch')} > signal {incoming_epoch}",
+                        current_epoch=int(local.get("epoch") or 0),
+                    )
+                # Equal epoch from other holder → conflict; from same → refresh ok below via signal only if not held
+                if local.get("holder") != body.get("holder") and incoming_epoch <= int(
+                    local.get("epoch") or 0
+                ):
+                    raise ConflictError(
+                        "signal rejected: local hold active",
+                        current_epoch=int(local.get("epoch") or 0),
+                    )
+
             rec = {
                 "service": service,
                 "holder": body.get("holder"),
-                "epoch": int(body.get("epoch") or 0),
+                "epoch": incoming_epoch,
                 "timestamp": body.get("timestamp") or utc_now(),
                 "status": status,
                 "recipients": list(recipients) if recipients else None,
@@ -425,18 +507,22 @@ class FluidState:
             }
             if not rec["recipients"]:
                 rec.pop("recipients")
+            # Peer with higher epoch: drop our held if we were fenced out
+            if service in self.held:
+                local = self.held[service]
+                if incoming_epoch > int(local.get("epoch") or 0):
+                    self.held.pop(service, None)
             self.signals[service] = rec
             self._save()
             out = dict(rec)
             out.pop("_recv_mono", None)
 
         fanout = []
-        # Fan-out when caller asks us to deliver to a recipient list (holder API).
         if recipients and body.get("fanout", False):
             fanout = signal_fanout(
                 service=service,
                 holder=body.get("holder") or self.identity,
-                epoch=int(body.get("epoch") or 0),
+                epoch=incoming_epoch,
                 status=status,
                 recipients=[r for r in recipients if r != self.identity],
                 origin=self.identity,
@@ -451,18 +537,30 @@ class FluidState:
             current = self.held.get(service) or self.signals.get(service)
             cur_epoch = int((current or {}).get("epoch") or 0)
             cur_holder = (current or {}).get("holder")
-            if epoch is None:
-                # Same holder reclaim after crash: keep epoch; else bump
+
+            if epoch is not None:
+                new_epoch = int(epoch)
+                # Fencing: epoch must be strictly > current, except same-holder
+                # refresh at identical epoch (starting → running).
+                if not current:
+                    if new_epoch < 1:
+                        raise ConflictError("epoch must be >= 1", current_epoch=0)
+                elif new_epoch < cur_epoch:
+                    raise ConflictError(
+                        f"stale epoch {new_epoch} < {cur_epoch}",
+                        current_epoch=cur_epoch,
+                    )
+                elif new_epoch == cur_epoch and holder != cur_holder:
+                    raise ConflictError(
+                        f"epoch {new_epoch} <= {cur_epoch} held by {cur_holder}",
+                        current_epoch=cur_epoch,
+                    )
+            else:
                 if current and cur_holder == holder:
                     new_epoch = max(cur_epoch, 1)
                 else:
                     new_epoch = cur_epoch + 1 if current else 1
-            else:
-                new_epoch = int(epoch)
-                if current and holder != cur_holder and new_epoch <= cur_epoch:
-                    raise PermissionError(
-                        f"stale epoch {new_epoch} <= {cur_epoch} held by {cur_holder}"
-                    )
+
             rec = {
                 "service": service,
                 "holder": holder,
@@ -471,6 +569,7 @@ class FluidState:
                 "status": status,
             }
             self.held[service] = rec
+            self._held_mono[service] = time.time()
             self.signals.pop(service, None)
             self._save()
             return dict(rec)
@@ -481,6 +580,7 @@ class FluidState:
             if cur and cur.get("holder") not in (None, holder):
                 raise PermissionError(f"not holder (is {cur.get('holder')})")
             self.held.pop(service, None)
+            self._held_mono.pop(service, None)
             self._save()
             return {"service": service, "status": "released", "holder": holder}
 
@@ -493,7 +593,11 @@ def http_json(
 ) -> dict[str, Any]:
     data = None
     headers = {"Accept": "application/json"}
-    token = os.environ.get("FLUID_DEPLOY_TOKEN") or ""
+    token = ""
+    if STATE is not None:
+        token = expected_api_token()
+    else:
+        token = (os.environ.get("FLUID_DEPLOY_TOKEN") or "").strip()
     if token:
         headers["X-Fluid-Token"] = token
     if body is not None:
@@ -724,24 +828,47 @@ def handle_deploy(body: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"identity": STATE.identity, "auto_enabled": True}
     if do_git:
         out["git"] = run_git_sync()
+    git_ok = (not do_git) or bool((out.get("git") or {}).get("ok", False))
+    if do_git and not git_ok:
+        print(
+            f"fluid deploy REFUSED carry: git_sync failed identity={STATE.identity} "
+            f"detail={out.get('git')}",
+            flush=True,
+        )
     out["reload"] = STATE.reload_from_disk(reason="deploy")
     notify_successor_reload(origin=STATE.identity)
-    if do_carry:
+    if do_carry and git_ok:
         out["carry"] = run_carry_stacks(list(stacks))
-    out["ok"] = bool(out.get("reload", {}).get("ok", True)) and (
-        not do_git or bool((out.get("git") or {}).get("ok", False))
-    )
+    elif do_carry and not git_ok:
+        out["carry"] = {
+            "skipped": True,
+            "reason": "git_sync_failed — force-carry not run",
+        }
+        out["error"] = "git_sync_failed"
+    out["ok"] = bool(out.get("reload", {}).get("ok", True)) and git_ok
     return out
 
 
+def expected_api_token() -> str:
+    """Shared secret — must be non-empty (env overrides fluid.jsonc deploy.token)."""
+    env = os.environ.get("FLUID_DEPLOY_TOKEN")
+    if env is not None and env.strip() != "":
+        return env.strip()
+    tok = (STATE.deploy_cfg().get("token") if STATE else None) or ""
+    return str(tok).strip()
+
+
 def check_token(handler: BaseHTTPRequestHandler) -> bool:
-    expected = os.environ.get("FLUID_DEPLOY_TOKEN") or (
-        STATE.deploy_cfg().get("token") if STATE else None
-    )
+    expected = expected_api_token()
     if not expected:
-        return True
+        return False  # refuse mutations until token is configured
     got = handler.headers.get("X-Fluid-Token") or ""
-    return got == expected
+    return got == expected and got != ""
+
+
+def require_mutation_auth(handler: BaseHTTPRequestHandler) -> bool:
+    """All mutating endpoints require a valid shared token (401 if missing/wrong)."""
+    return check_token(handler)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -807,6 +934,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/leases":
             self._send(200, STATE.leases_view())
             return
+        if path.startswith("/leases/"):
+            service = path[len("/leases/") :]
+            if not service:
+                self._send(400, {"error": "service required"})
+                return
+            self._send(200, STATE.lease_for(service))
+            return
         if path == "/peers":
             peers = []
             for name, meta in (STATE.infra.get("infras") or {}).items():
@@ -861,12 +995,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if path == "/sync":
+                if not require_mutation_auth(self):
+                    self._send(401, {"error": "invalid token"})
+                    return
                 if "auto_enabled" not in body:
                     self._send(400, {"error": "auto_enabled required"})
                     return
                 self._send(200, STATE.set_auto_enabled(bool(body["auto_enabled"])))
                 return
             if path == "/reload":
+                if not require_mutation_auth(self):
+                    self._send(401, {"error": "invalid token"})
+                    return
                 result = STATE.reload_from_disk(reason="api")
                 if body.get("notify", True):
                     notify_successor_reload(origin=STATE.identity)
@@ -879,9 +1019,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_deploy(body))
                 return
             if path == "/signal":
+                if not require_mutation_auth(self):
+                    self._send(401, {"error": "invalid token"})
+                    return
                 self._send(200, STATE.apply_signal(body))
                 return
             if path == "/hold":
+                if not require_mutation_auth(self):
+                    self._send(401, {"error": "invalid token"})
+                    return
                 service = body.get("service") or body.get("stack")
                 holder = body.get("holder") or STATE.identity
                 epoch = body.get("epoch")
@@ -897,6 +1043,9 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/release":
+                if not require_mutation_auth(self):
+                    self._send(401, {"error": "invalid token"})
+                    return
                 service = body.get("service") or body.get("stack")
                 holder = body.get("holder") or STATE.identity
                 force = bool(body.get("force"))
@@ -907,6 +1056,7 @@ class Handler(BaseHTTPRequestHandler):
                     with STATE.lock:
                         STATE.held.pop(service, None)
                         STATE.signals.pop(service, None)
+                        STATE._held_mono.pop(service, None)
                         STATE._save()
                     self._send(
                         200,
@@ -920,6 +1070,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._send(200, STATE.release(service, holder))
                 return
+        except ConflictError as e:
+            self._send(
+                409,
+                {
+                    "error": str(e),
+                    "current_epoch": getattr(e, "current_epoch", 0),
+                },
+            )
+            return
         except PermissionError as e:
             self._send(403, {"error": str(e)})
             return

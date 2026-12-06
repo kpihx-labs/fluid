@@ -258,7 +258,10 @@ def build_config_xml(
         ET.SubElement(folder, "ignoreDelete").text = "false"
         ET.SubElement(folder, "scanProgressIntervalS").text = "0"
         ET.SubElement(folder, "pullerPauseS").text = "0"
-        ET.SubElement(folder, "maxConflicts").text = "10"
+        # 0 on mirrors: do not keep .sync-conflict copies (cluster/sendonly wins)
+        ET.SubElement(folder, "maxConflicts").text = (
+            "0" if ftype == "receiveonly" else "10"
+        )
         ET.SubElement(folder, "disableSparseFiles").text = "false"
         ET.SubElement(folder, "disableTempIndexes").text = "false"
         ET.SubElement(folder, "paused").text = "false"

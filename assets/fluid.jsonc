@@ -11,6 +11,8 @@
   "sync": {
     // When false: no orphan auto-take / remote deploy — manual CLI only.
     "auto_enabled": true,
+    // When true: fluid_watch adopts orphans (watch→take → fluid_carry + epoch++)
+    "auto_adopt": false,
     "heartbeat_sec": 15,
     "ttl_sec": 45,
     "orphan_pull_confirm": true,
@@ -36,7 +38,9 @@
   "deploy": {
     "agents_dir": "/agents",
     "default_stacks": ["fluid"],
-    "token": ""
+    // REQUIRED shared secret for ALL mutating API calls (hold/release/signal/sync/reload/deploy).
+    // Override via FLUID_DEPLOY_TOKEN env. Rotate per fleet — do not leave the sample value in prod.
+    "token": "fluid-change-me-rotate-in-vault"
   },
   "ui": {
     "enabled": true,
