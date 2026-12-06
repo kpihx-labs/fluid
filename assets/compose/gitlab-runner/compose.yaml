@@ -1,0 +1,16 @@
+# GitLab Runner — Docker executor on the Fluid carrier (replaces LXC host binary).
+# After first carry: register once with a project/group runner token (glab / GitLab UI).
+# Alternative: host install (gitlab-runner package) — see references/deploy-on-infra.md.
+services:
+  gitlab-runner:
+    image: gitlab/gitlab-runner:latest
+    container_name: gitlab-runner
+    restart: unless-stopped
+    volumes:
+      - gitlab_runner_config:/etc/gitlab-runner
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - TZ=${TZ:-Europe/Paris}
+
+volumes:
+  gitlab_runner_config:

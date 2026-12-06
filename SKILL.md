@@ -1,8 +1,9 @@
 ---
 name: fluid
 description: >
-  Fluid — meta placement des services critiques et stacks conservées (Vaultwarden,
-  AdGuard, Postgres 17, Traefik, cloudflared, Nextcloud, n8n, Portainer inspect-only).
+  Fluid — meta placement des services critiques et apps conservées (Traefik,
+  cloudflared, AdGuard, Vaultwarden, Postgres 17, Nextcloud, n8n, portal/assets,
+  stock-api, sentinel, Portainer inspect-only, gitlab-runner, watchtower, fluid-board).
   Bash-first docker compose. Exception naming: skill WITHOUT k- prefix. Carrier cible:
   node-a. Pas de Swarm. Homelab/dockerhost LXC n'est PAS un carrier Fluid.
 license: private
@@ -14,59 +15,43 @@ metadata:
 
 # Fluid
 
-> **Related:** `k-pve-debian` (carrier VM 101) · `k-ubuntu` · `k-phones` (kpihx-s25 observer) ·
-> `k-tailscale` · `k-infras` · `k-cloudflare`
-> **NOT a carrier:** `kpihx-dockerhost` / homelab LXC — legacy only, to be decommissioned after cutover.
+> **Related:** `k-pve-debian` · `k-ubuntu` · `k-phones` (kpihx-s25) · `k-tailscale` ·
+> `k-infras` · `k-cloudflare` · `k-dockerhost` (legacy LXC only)
+> **NOT a carrier:** `kpihx-dockerhost` / homelab LXC — decommission after cutover.
 
 ## Contract
 
 - Tailscale underlay only.
-- Stacks ordered in `assets/stacks.jsonc` — **first = highest priority**.
-- `description` field = sole human note (no separate notes).
+- `assets/stacks.jsonc` order = priority (first = highest).
+- `description` = sole human field (no separate notes).
 - Lifecycle: `scripts/fluid.sh` (`status|check|carry|release`).
-- Portainer = visual inspection only, never deploy path.
-- Option A: no systemd entries in `assets/services.jsonc` for stacks (compose + `unless-stopped`).
+- Portainer = visual inspection only.
+- Option A: no systemd entries for stacks (compose + `unless-stopped`).
+- Inventory vs LXC: `references/inventory-dockerhost.md`.
+- Deploy playbook: `references/deploy-on-infra.md`.
 
 ## Commands
 
 ```bash
 ~/.agents/skills/fluid/scripts/fluid.sh status
-~/.agents/skills/fluid/scripts/fluid.sh check vaultwarden
 ~/.agents/skills/fluid/scripts/fluid.sh carry vaultwarden
-~/.agents/skills/fluid/scripts/fluid.sh release vaultwarden
+~/.agents/skills/fluid/scripts/backup/backup-critical.sh all
 ```
 
 ## Carriers
 
 | Infra | Role |
 |-------|------|
-| `node-a` | Preferred carrier (all critical stacks) |
-| `node-b` | Standby / vote / light |
-| `kpihx-s25` | Observer / truth lite (no heavy DB) |
-
-## Portainer → Fluid map
-
-| Live source | Fluid stack |
-|-------------|-------------|
-| `/data/compose/1` traefik | `traefik` |
-| `/data/compose/6` cloudflared | `cloudflared` |
-| `/root/dns` AdGuard | `adguard` |
-| `/data/compose/10` vaultwarden | `vaultwarden` |
-| `/data/compose/3` postgres16 | `postgres` (→17 + adminer) |
-| new | `nextcloud` (replaces polytask) |
-| `/root/n8n` | `n8n` |
-| bare `portainer` container | `portainer` (inspect-only) |
-| `/data/compose/4` watchtower | `watchtower` |
-| new | `fluid-board` |
-| `/data/compose/2` whoami | **out** (test) |
-| `/data/compose/7` ollama | **out** (not Fluid critical) |
+| `node-a` | Preferred carrier |
+| `node-b` | Standby |
+| `kpihx-s25` | Observer / fluid-board |
 
 ## Insights Discipline (mandatory)
 
-- Read `$HOME/.agents/skills/fluid/references/insights.md` before non-trivial work in this skill domain.
-- Update `$HOME/.agents/skills/fluid/references/insights.md` at the end of the task with durable lessons (mistakes to avoid, validated fixes, and anti-repeat guidance).
-- Keep insights autonomous and evolutionary: add/refine/restructure entries proactively to prevent repeated errors.
+- Read `$HOME/.agents/skills/fluid/references/insights.md` before non-trivial work.
+- Update it at task end with durable lessons.
+- Keep insights autonomous and evolutionary.
 
 ## Deploy later
 
-See `references/deploy-pve-debian.md`. Do **not** auto-deploy on pve-debian until explicit green light.
+See `references/deploy-on-infra.md`. Do **not** auto-deploy on pve-debian until explicit green light.

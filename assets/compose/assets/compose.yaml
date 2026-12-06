@@ -1,0 +1,20 @@
+# Static assets — sourced from assets/docker-compose.yml (CI-built image).
+services:
+  assets:
+    image: ${ASSETS_IMAGE:-assets-assets}
+    container_name: kpihx-labs-assets
+    restart: unless-stopped
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.assets.rule=Host(`assets.kpihx-labs.com`)"
+      - "traefik.http.routers.assets.entrypoints=websecure"
+      - "traefik.http.routers.assets.tls=true"
+      - "traefik.http.routers.assets.tls.certresolver=myresolver"
+      - "traefik.http.routers.assets.service=assets"
+      - "traefik.http.services.assets.loadbalancer.server.port=80"
+
+networks:
+  proxy:
+    external: true

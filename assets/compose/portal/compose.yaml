@@ -1,0 +1,29 @@
+# Site public kpihx-labs.com — sourced from kpihx-labs/docker-compose.yml (CI-built image).
+# Prefer prebuilt image from LXC (`docker save kpihx-labs-web`) or rebuild from ~/Labs/KpihX-Labs/kpihx-labs.
+services:
+  web:
+    image: ${PORTAL_IMAGE:-kpihx-labs-web}
+    container_name: kpihx-portal
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - portal_static:/app/static
+      - portal_media:/app/media
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.portal.rule=Host(`kpihx-labs.com`) || Host(`www.kpihx-labs.com`)"
+      - "traefik.http.routers.portal.entrypoints=websecure"
+      - "traefik.http.routers.portal.tls=true"
+      - "traefik.http.routers.portal.tls.certresolver=myresolver"
+      - "traefik.http.services.portal.loadbalancer.server.port=8000"
+
+volumes:
+  portal_static:
+  portal_media:
+
+networks:
+  proxy:
+    external: true

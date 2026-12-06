@@ -8,3 +8,9 @@
 - **Portainer:** inspect-only; never deploy path. Live Portainer was a bare container, not a stack.
 - **Secrets:** never commit `stack.env` / `.env`; only `.env.example` with keys.
 - **Remotes (2026-12-06):** GitHub `kpihx-labs/fluid` + GitLab `kpihx-labs/skills/fluid`. Archaeology Swarm history lives on branch `old` (both remotes). Root GitLab `kpihx-labs/fluid` and interim `fluid-skill` removed.
+
+- **Apps forgotten then added (2026-12-06):** portal, assets, stock-api, sentinel, gitlab-runner — see inventory-dockerhost.md. PURGE only: k-ai, linkedin-mcp, tick-mcp, wa-bot, polytask.
+- **n8n public host:** always `n8n.kpihx-labs.com` (webhooks remain `ops-hooks.kpihx-labs.com`).
+- **Backup:** `scripts/backup/backup-critical.sh` adapts k-dockerhost vault pattern (sqlite/GPG/rclone) for Fluid volumes.
+- **Deploy playbook:** `references/deploy-on-infra.md`.
+
