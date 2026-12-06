@@ -1,0 +1,26 @@
+# Sourced from /root/dns/docker-compose.yml — campus http_proxy stripped for Fluid.
+services:
+  adguard:
+    image: adguard/adguardhome:latest
+    container_name: adguard
+    restart: unless-stopped
+    networks:
+      - proxy
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+    volumes:
+      - ./work:/opt/adguardhome/work
+      - ./conf:/opt/adguardhome/conf
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.adguard-trusted.rule=Host(`dns.kpihx-labs.com`)"
+      - "traefik.http.routers.adguard-trusted.entrypoints=websecure"
+      - "traefik.http.routers.adguard-trusted.tls=true"
+      - "traefik.http.routers.adguard-trusted.tls.certresolver=myresolver"
+      - "traefik.http.routers.adguard-trusted.middlewares=auth"
+      - "traefik.http.services.adguard.loadbalancer.server.port=3000"
+
+networks:
+  proxy:
+    external: true

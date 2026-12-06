@@ -1,0 +1,33 @@
+# New Fluid stack — replaces polytask. Public URL: cloud.kpihx-labs.com
+services:
+  nextcloud:
+    image: nextcloud:stable
+    container_name: nextcloud
+    restart: unless-stopped
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_DB=${POSTGRES_DB:-nextcloud}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - NEXTCLOUD_TRUSTED_DOMAINS=cloud.kpihx-labs.com
+      - OVERWRITEPROTOCOL=https
+    volumes:
+      - nextcloud_data:/var/www/html
+    networks:
+      - proxy
+    depends_on: []
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.nextcloud.rule=Host(`cloud.kpihx-labs.com`)"
+      - "traefik.http.routers.nextcloud.entrypoints=websecure"
+      - "traefik.http.routers.nextcloud.tls=true"
+      - "traefik.http.routers.nextcloud.tls.certresolver=myresolver"
+      - "traefik.http.services.nextcloud.loadbalancer.server.port=80"
+      - "com.centurylinklabs.watchtower.enable=false"
+
+volumes:
+  nextcloud_data:
+
+networks:
+  proxy:
+    external: true

@@ -1,0 +1,17 @@
+# From /root/traefik/dynamic/portainer-proxy.yml
+http:
+  services:
+    portainer-service:
+      loadBalancer:
+        servers:
+          - url: "https://portainer:9443"
+        serversTransport: "pveTransport"
+
+  routers:
+    portainer-router:
+      rule: "Host(`portainer.kpihx-labs.com`)"
+      service: "portainer-service"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: "myresolver"

@@ -1,0 +1,6 @@
+**/.env
+**/letsencrypt/acme.json
+**/work/
+**/conf/AdGuardHome.yaml
+**/n8n_data/
+*.gpg

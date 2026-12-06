@@ -1,0 +1,31 @@
+# Portainer CE — live was docker run (not a Portainer stack). Fluid owns compose.
+# Inspect-only GUI; deploy path remains fluid.sh + compose.
+services:
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+    networks:
+      - proxy
+    ports:
+      - "9443:9443"
+    # Traefik routing also via assets/traefik-dynamic/portainer-proxy.yml (file provider).
+    # Labels kept as alternate path if dynamic file is disabled.
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.portainer.rule=Host(`portainer.kpihx-labs.com`)"
+      - "traefik.http.routers.portainer.entrypoints=websecure"
+      - "traefik.http.routers.portainer.tls=true"
+      - "traefik.http.routers.portainer.tls.certresolver=myresolver"
+      - "traefik.http.services.portainer.loadbalancer.server.port=9443"
+      - "traefik.http.services.portainer.loadbalancer.server.scheme=https"
+
+volumes:
+  portainer_data:
+
+networks:
+  proxy:
+    external: true
