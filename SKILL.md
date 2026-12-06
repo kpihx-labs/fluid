@@ -25,7 +25,7 @@ metadata:
 - `assets/stacks.jsonc` — `order`, `carriers`, `placement` (`single-writer`|`replicated`).
 - `assets/infra.json` — MagicDNS / Tailscale IPs (peer discovery).
 - `assets/fluid.jsonc` — API port, `heartbeat_sec` (15), `ttl_sec` (45), UI flag.
-- Lifecycle: `scripts/fluid.sh` (`status|check|carry|release|peers|watch|ready`).
+- Lifecycle: `scripts/fluid.sh` — **manual-first** (`migrate`, `force-carry`, `auto on|off`, …).
 - Peer API stack name: **`fluid`** (replicated). UI on by default at `fluid.kpihx-labs.com`.
 - Portainer = visual inspection only.
 - Inventory: `references/inventory-dockerhost.md`.
@@ -35,18 +35,23 @@ metadata:
 ## Commands
 
 ```bash
-~/.agents/skills/fluid/scripts/fluid.sh ready
-~/.agents/skills/fluid/scripts/fluid.sh carry fluid
-~/.agents/skills/fluid/scripts/fluid.sh carry vaultwarden
-~/.agents/skills/fluid/scripts/fluid.sh peers
-~/.agents/skills/fluid/scripts/backup/backup-critical.sh all
+F=~/.agents/skills/fluid/scripts/fluid.sh
+$F help
+$F ready
+$F carry fluid
+$F auto off                  # disable orphan auto-take — full manual
+$F where postgres
+$F migrate postgres          # pull from holder → force-carry here
+$F force-carry vaultwarden   # bypass upstream skip
+$F force-release n8n
+$F peers; $F leases; $F sync
 ```
 
 ## Carriers / placement
 
 No device roles. Each stack’s `carriers` is the P2P chain. `order` ranks stacks.
 `cloudflared` + `gitlab-runner` = `replicated` ; postgres/vault/traefik/n8n = `single-writer`.
-
+Auto sync (`sync.auto_enabled`) is optional — CLI always can override.
 ## Insights Discipline (mandatory)
 
 - Read `$HOME/.agents/skills/fluid/references/insights.md` before non-trivial work.

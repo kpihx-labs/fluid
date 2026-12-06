@@ -1,6 +1,6 @@
 {
   // Fluid P2P runtime config — all sync timings and API bind settings.
-  // Override per host with $FLUID_CONFIG or env FLUID_* (see server).
+  // Override per host with env FLUID_* or runtime: `fluid.sh auto off|on`.
   "version": 1,
   "api": {
     "listen_host": "0.0.0.0",
@@ -11,6 +11,9 @@
     "pull_confirm_timeout_sec": 2.0
   },
   "sync": {
+    // Master switch (default). Runtime override via API / `fluid.sh auto`.
+    // When false: no orphan auto-take / watch adopt — manual CLI only.
+    "auto_enabled": true,
     // Porteur → successeur direct only
     "heartbeat_sec": 15,
     // Silence beyond this ⇒ candidate orphan (then one pull confirm)
@@ -20,7 +23,7 @@
     "watch_sec": 5
   },
   "ui": {
-    // Human UI behind Traefik (fluid.kpihx-labs.com) — on by default; disable to detach
+    // Human UI behind Traefik (fluid.kpihx-labs.com) — on by default; detachable
     "enabled": true,
     "public_host": "fluid.kpihx-labs.com"
   },

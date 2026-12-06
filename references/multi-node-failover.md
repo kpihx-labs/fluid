@@ -35,14 +35,29 @@ Underlay = **Tailscale**. Cloudflare = public edge only.
 
 Stack `fluid` itself is always started locally (mesh bootstrap) — replicated.
 
-## Commands
+## Manual control (always available)
+
+Auto orphan-take is **optional** (`fluid.jsonc` → `sync.auto_enabled`, runtime `fluid.sh auto on|off`).
+When auto is off (or broken), the CLI still does everything:
+
+| Command | Effect |
+|---------|--------|
+| `migrate <stack> [from]` | Remote force-release holder → `force-carry` here |
+| `force-carry` / `up` | Bypass upstream pull; start here now |
+| `force-release` / `down` | Stop local + clear lease |
+| `adopt <stack>` | Confirm orphan then force-carry |
+| `hold` / `unhold` | Lease only (no compose) |
+| `carry-all` / `release-all` | Bulk |
+| `where` / `leases` / `peers` / `sync` | Observability |
 
 ```bash
-fluid.sh ready          # Tailscale + infra.json identity
-fluid.sh carry fluid    # API (+ UI) on this peer
-fluid.sh carry postgres # P2P-gated
-fluid.sh peers
-fluid.sh watch          # successor TTL scan (one-shot)
+fluid.sh help
+fluid.sh ready
+fluid.sh carry fluid
+fluid.sh auto off
+fluid.sh where postgres
+fluid.sh migrate postgres
+fluid.sh force-carry vaultwarden
 ```
 
 ## Out of scope

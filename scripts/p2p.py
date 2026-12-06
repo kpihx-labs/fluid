@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fluid P2P client helpers for bash (pull / hold / release / successor push)."""
+
 from __future__ import annotations
 
 import argparse
@@ -9,7 +10,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_jsonc(path: Path) -> dict[str, Any]:
@@ -45,7 +46,11 @@ def load_infra() -> dict[str, Any]:
 
 
 def api_port(cfg: dict[str, Any]) -> int:
-    return int(os.environ.get("FLUID_LISTEN_PORT") or (cfg.get("api") or {}).get("listen_port") or 7676)
+    return int(
+        os.environ.get("FLUID_LISTEN_PORT")
+        or (cfg.get("api") or {}).get("listen_port")
+        or 7676
+    )
 
 
 def http_timeout(cfg: dict[str, Any]) -> float:
@@ -57,7 +62,9 @@ def http_timeout(cfg: dict[str, Any]) -> float:
 
 
 def ttl_sec(cfg: dict[str, Any]) -> float:
-    return float(os.environ.get("FLUID_TTL_SEC") or (cfg.get("sync") or {}).get("ttl_sec") or 45)
+    return float(
+        os.environ.get("FLUID_TTL_SEC") or (cfg.get("sync") or {}).get("ttl_sec") or 45
+    )
 
 
 def peer_base(infra: dict[str, Any], cfg: dict[str, Any], name: str) -> str | None:
@@ -68,7 +75,9 @@ def peer_base(infra: dict[str, Any], cfg: dict[str, Any], name: str) -> str | No
     return f"http://{host}:{api_port(cfg)}"
 
 
-def http_json(url: str, method: str = "GET", body: dict | None = None, timeout: float = 2.0) -> dict[str, Any]:
+def http_json(
+    url: str, method: str = "GET", body: dict | None = None, timeout: float = 2.0
+) -> dict[str, Any]:
     data = None
     headers = {"Accept": "application/json"}
     if body is not None:
@@ -139,7 +148,11 @@ def cmd_confirm_orphan(args: argparse.Namespace) -> int:
         print(json.dumps({"orphan": True, "reason": "no_peer_base"}))
         return 0
     st = try_get(f"{base}/status/{args.service}", timeout)
-    if st and st.get("holder") == args.holder and st.get("status") in ("running", "starting"):
+    if (
+        st
+        and st.get("holder") == args.holder
+        and st.get("status") in ("running", "starting")
+    ):
         print(json.dumps({"orphan": False, "status": st}))
         return 1
     print(json.dumps({"orphan": True, "probe": st}))
@@ -149,9 +162,8 @@ def cmd_confirm_orphan(args: argparse.Namespace) -> int:
 def cmd_hold(args: argparse.Namespace) -> int:
     cfg, infra = load_cfg(), load_infra()
     base = peer_base(infra, cfg, args.identity) or f"http://127.0.0.1:{api_port(cfg)}"
-    # Prefer localhost for self
     local = f"http://127.0.0.1:{api_port(cfg)}"
-    body = {
+    body: dict[str, Any] = {
         "service": args.service,
         "holder": args.identity,
         "status": args.status,
@@ -159,12 +171,15 @@ def cmd_hold(args: argparse.Namespace) -> int:
     if args.epoch is not None:
         body["epoch"] = args.epoch
     try:
-        out = http_json(f"{local}/hold", method="POST", body=body, timeout=http_timeout(cfg))
+        out = http_json(
+            f"{local}/hold", method="POST", body=body, timeout=http_timeout(cfg)
+        )
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
-        # fallback magicdns self
         try:
-            out = http_json(f"{base}/hold", method="POST", body=body, timeout=http_timeout(cfg))
-        except Exception as e2:
+            out = http_json(
+                f"{base}/hold", method="POST", body=body, timeout=http_timeout(cfg)
+            )
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e2:
             print(json.dumps({"error": str(e), "fallback": str(e2)}), file=sys.stderr)
             return 1
     print(json.dumps(out))
@@ -174,13 +189,39 @@ def cmd_hold(args: argparse.Namespace) -> int:
 def cmd_release(args: argparse.Namespace) -> int:
     cfg = load_cfg()
     local = f"http://127.0.0.1:{api_port(cfg)}"
-    body = {"service": args.service, "holder": args.identity}
+    body: dict[str, Any] = {"service": args.service, "holder": args.identity}
+    if getattr(args, "force", False):
+        body["force"] = True
     try:
-        out = http_json(f"{local}/release", method="POST", body=body, timeout=http_timeout(cfg))
+        out = http_json(
+            f"{local}/release", method="POST", body=body, timeout=http_timeout(cfg)
+        )
         print(json.dumps(out))
         return 0
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
         print(json.dumps({"error": str(e)}), file=sys.stderr)
+        return 1
+
+
+def cmd_remote_release(args: argparse.Namespace) -> int:
+    cfg, infra = load_cfg(), load_infra()
+    base = peer_base(infra, cfg, args.peer)
+    if not base:
+        print(json.dumps({"error": "no_peer_base", "peer": args.peer}), file=sys.stderr)
+        return 1
+    body = {
+        "service": args.service,
+        "holder": args.identity,
+        "force": True,
+    }
+    try:
+        out = http_json(
+            f"{base}/release", method="POST", body=body, timeout=http_timeout(cfg)
+        )
+        print(json.dumps(out))
+        return 0
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        print(json.dumps({"error": str(e), "peer": args.peer}), file=sys.stderr)
         return 1
 
 
@@ -199,9 +240,46 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if st else 1
 
 
+def cmd_where(args: argparse.Namespace) -> int:
+    cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
+    carriers = list(((stacks.get("stacks") or {}).get(args.service) or {}).get("carriers") or [])
+    peers = carriers or list((infra.get("infras") or {}).keys())
+    timeout = http_timeout(cfg)
+    found: list[dict[str, Any]] = []
+    for name in peers:
+        base = peer_base(infra, cfg, name)
+        if not base:
+            found.append({"peer": name, "error": "no_base"})
+            continue
+        st = try_get(f"{base}/status/{args.service}", timeout)
+        if not st:
+            found.append({"peer": name, "reachable": False})
+            continue
+        found.append(
+            {
+                "peer": name,
+                "reachable": True,
+                "holder": st.get("holder"),
+                "status": st.get("status"),
+                "epoch": st.get("epoch"),
+                "source": st.get("source"),
+            }
+        )
+    holder = None
+    for row in found:
+        if row.get("holder") and row.get("status") in ("running", "starting"):
+            holder = row["holder"]
+            break
+    if args.holder_only:
+        print(holder or "none")
+        return 0 if holder else 1
+    print(json.dumps({"service": args.service, "holder": holder, "probes": found}, indent=2))
+    return 0
+
+
 def cmd_watch_successor(args: argparse.Namespace) -> int:
     """If we are successor and push TTL expired → one confirm pull → print take|wait."""
-    cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
+    cfg, stacks, _infra = load_cfg(), load_stacks(), load_infra()
     st = (stacks.get("stacks") or {}).get(args.service) or {}
     if (st.get("placement") or "single-writer") == "replicated":
         print(json.dumps({"action": "noop", "reason": "replicated"}))
@@ -219,25 +297,17 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
     local = f"http://127.0.0.1:{api_port(cfg)}"
     sig = try_get(f"{local}/status/{args.service}", http_timeout(cfg))
     if not sig:
-        print(json.dumps({"action": "probe", "predecessor": pred}))
-        # treat as silence → confirm
-        args.holder = pred
-        return cmd_confirm_orphan(args)  # type: ignore[arg-type]
-
-    # If signal says predecessor holds and fresh → wait
-    if sig.get("holder") == pred and sig.get("fresh") is True:
-        print(json.dumps({"action": "wait", "holder": pred, "epoch": sig.get("epoch")}))
-        return 0
-    if sig.get("holder") == pred and sig.get("fresh") is False:
         args.holder = pred
         rc = cmd_confirm_orphan(args)
-        # remap: orphan True (rc0) → take
         if rc == 0:
-            print(json.dumps({"action": "take", "from": pred}))
+            print(json.dumps({"action": "take", "from": pred, "reason": "unreachable"}))
             return 0
         print(json.dumps({"action": "wait", "holder": pred}))
         return 0
-    # No useful signal: probe predecessor once
+
+    if sig.get("holder") == pred and sig.get("fresh") is True:
+        print(json.dumps({"action": "wait", "holder": pred, "epoch": sig.get("epoch")}))
+        return 0
     args.holder = pred
     rc = cmd_confirm_orphan(args)
     if rc == 0:
@@ -271,7 +341,14 @@ def main() -> None:
     s = sub.add_parser("release")
     s.add_argument("--service", required=True)
     s.add_argument("--identity", required=True)
+    s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_release)
+
+    s = sub.add_parser("remote-release")
+    s.add_argument("--service", required=True)
+    s.add_argument("--peer", required=True)
+    s.add_argument("--identity", required=True)
+    s.set_defaults(func=cmd_remote_release)
 
     s = sub.add_parser("status")
     s.add_argument("--service", required=True)
@@ -279,6 +356,12 @@ def main() -> None:
     s.add_argument("--peer", default=None)
     s.add_argument("--local", action="store_true")
     s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("where")
+    s.add_argument("--service", required=True)
+    s.add_argument("--identity", required=True)
+    s.add_argument("--holder-only", action="store_true")
+    s.set_defaults(func=cmd_where)
 
     s = sub.add_parser("watch-successor")
     s.add_argument("--service", required=True)
