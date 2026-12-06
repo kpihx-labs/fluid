@@ -41,11 +41,7 @@ metadata:
 
 ## Carriers
 
-| Infra | Role |
-|-------|------|
-| `node-a` | Preferred carrier |
-| `node-b` | Standby |
-| `kpihx-s25` | Observer / fluid-board |
+Same level for every device. Per stack, only `carriers` in `stacks.jsonc` matters (list order = preference: pve-debian, then ubuntu, then s25 when listed).
 
 ## Insights Discipline (mandatory)
 
