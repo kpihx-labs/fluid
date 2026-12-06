@@ -7,4 +7,4 @@
 - **Purge on cutover:** k-ai, wa-bot, polytask (→ Nextcloud at cloud.kpihx-labs.com), MCP bots, sentinel/portal/stock as non-Fluid unless re-declared.
 - **Portainer:** inspect-only; never deploy path. Live Portainer was a bare container, not a stack.
 - **Secrets:** never commit `stack.env` / `.env`; only `.env.example` with keys.
-- **GitHub collision:** Labs project `kpihx-labs/fluid` (Swarm archaeology) already occupies the flat GitHub name — skill GitHub remote is `kpihx-labs/fluid-skill`; GitLab stays `kpihx-labs/skills/fluid`.
+- **Remotes (2026-12-06):** GitHub `kpihx-labs/fluid` + GitLab `kpihx-labs/skills/fluid`. Archaeology Swarm history lives on branch `old` (both remotes). Root GitLab `kpihx-labs/fluid` and interim `fluid-skill` removed.
