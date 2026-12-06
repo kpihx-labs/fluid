@@ -372,10 +372,10 @@ def cmd_deploy_broadcast(args: argparse.Namespace) -> int:
             results.append({"peer": name, "ok": False, "error": "no_base"})
             continue
         try:
-            out = http_json(
-                f"{base}/deploy", method="POST", body=body, timeout=timeout
+            out = http_json(f"{base}/deploy", method="POST", body=body, timeout=timeout)
+            results.append(
+                {"peer": name, "ok": bool(out.get("ok", True)), "result": out}
             )
-            results.append({"peer": name, "ok": bool(out.get("ok", True)), "result": out})
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace")[:500]
             results.append(
@@ -386,7 +386,12 @@ def cmd_deploy_broadcast(args: argparse.Namespace) -> int:
                     "http_code": e.code,
                 }
             )
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            OSError,
+        ) as e:
             results.append({"peer": name, "ok": False, "error": str(e)})
     print(json.dumps({"stacks": stacks, "results": results}, indent=2))
     return 0 if all(r.get("ok") for r in results) else 1

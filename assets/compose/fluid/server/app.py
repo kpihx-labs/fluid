@@ -244,7 +244,9 @@ class FluidState:
         with self.lock:
             try:
                 cfg = (
-                    load_json_file(self.cfg_path) if self.cfg_path.exists() else self.cfg
+                    load_json_file(self.cfg_path)
+                    if self.cfg_path.exists()
+                    else self.cfg
                 )
                 stacks = (
                     load_json_file(self.stacks_path)
@@ -555,9 +557,7 @@ def run_git_sync() -> dict[str, Any]:
 def run_carry_stacks(stacks: list[str]) -> list[dict[str, Any]]:
     skill = Path(
         os.environ.get("FLUID_SKILL_DIR")
-        or (
-            Path(os.environ.get("FLUID_AGENTS_DIR", "/agents")) / "skills" / "fluid"
-        )
+        or (Path(os.environ.get("FLUID_AGENTS_DIR", "/agents")) / "skills" / "fluid")
     )
     script = skill / "scripts" / "fluid.sh"
     results = []
