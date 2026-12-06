@@ -12,7 +12,7 @@ Source of truth:
 |------|------|
 | `assets/stacks.jsonc` | `order`, per-stack `carriers`, `placement`, `replication` |
 | `assets/infra.json` | Tailscale MagicDNS / IPs per infra |
-| `assets/fluid.jsonc` | timings, **`sync.successor_window_k`**, snapshot defaults |
+| `assets/fluid.jsonc` | timings, **`sync.successor_window_k`**, snapshot + continuous defaults |
 
 Underlay = **Tailscale**. Cloudflare = public edge only.
 
@@ -56,7 +56,7 @@ Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **3**.
 
 ```jsonc
 "replication": {
-  "mode": "snapshot",   // or "native"
+  "mode": "snapshot",   // | "native" | "continuous"
   "interval_sec": 300,
   "keep": 3
 }
@@ -65,12 +65,46 @@ Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **3**.
 | mode | Meaning |
 |------|---------|
 | `snapshot` | Holder timer runs `scripts/snapshot-push.sh` → rsync volumes to K successors over Tailscale; rotate keep N |
-| `native` | Service-owned HA (Postgres streaming, etc.) — Fluid does not push rsync |
+| `native` | Service-owned HA (Postgres streaming, Vault raft, …) — Fluid does not push rsync |
+| `continuous` | Syncthing: holder **sendonly**, K successors **receiveonly**, on `data_path`; default resync **30s** |
 
-Systemd templates: `assets/systemd/fluid-snapshot@.service` + `.timer`
-(`systemctl enable --user fluid-snapshot@postgres.timer`).
+### Continuous mode (Syncthing)
 
-CLI: `fluid.sh snapshot <stack>`.
+Still **single-writer** for the app process. Failover stays P2P (heartbeat / epoch).
+Only the **declared data path** is mirrored continuously so a successor can start warm.
+
+```jsonc
+"replication": {
+  "mode": "continuous",
+  "data_path": "$HOME/.local/share/fluid/data/nextcloud",
+  "data_volume": "fluid-nextcloud_nextcloud_data",  // optional docker volume fallback
+  "interval_sec": 30
+}
+```
+
+- Live example: **`nextcloud`** in `stacks.jsonc`.
+- Generic template (commented in `stacks.jsonc` header): a `files` stack with only
+  `data_path` + `interval_sec`.
+- Good fits: Nextcloud data, Gitea/GitLab repos, n8n file assets, MinIO datadir.
+- Prefer **native** (+ optional snapshot backup) for Postgres / Vaultwarden DB.
+
+CLI / systemd:
+
+```bash
+fluid.sh continuous apply
+fluid.sh continuous status nextcloud
+# assets/systemd/fluid-continuous.timer  (30s reconcile)
+```
+
+`continuous-sync.sh` / `continuous.py`:
+
+1. Scan stacks with `mode=continuous`.
+2. Render/update one Syncthing `config.xml` (shared home).
+3. Share each folder with the current holder’s **K window** (add/remove peers automatically).
+4. Write status JSON → API `GET /continuous/{stack}` (latency / completion per successor).
+
+**Choice locked:** one Syncthing instance per peer (not per stack); folder types flip on
+failover when the new holder re-runs `continuous apply`.
 
 ## Protocol (summary)
 
@@ -88,13 +122,15 @@ Hot reload: API polls mtime; on change signals `__config__` to the fluid stack�
 | `migrate <stack> [from]` | Remote force-release → `force-carry` |
 | `force-carry` / `up` | Bypass upstream pull |
 | `adopt <stack>` | Confirm orphan in K-window then force-carry |
-| `snapshot <stack>` | Push volumes to K successors |
+| `snapshot <stack>` | Push volumes to K successors (snapshot mode) |
+| `continuous apply\|status` | Syncthing reconcile / latency view |
 | `reload` | Config reload + notify K successors |
 | `deploy [stacks]` | git + `POST /deploy` (auto guard) |
 
 ```bash
 fluid.sh ready
 fluid.sh where postgres
+fluid.sh continuous status nextcloud
 fluid.sh snapshot vaultwarden
 fluid.sh migrate postgres
 ```
@@ -102,4 +138,4 @@ fluid.sh migrate postgres
 ## Out of scope
 
 - Swarm / etcd / Redis bus
-- Auto data restore beyond snapshot presence (still verify before orphan start)
+- Auto data restore beyond snapshot/continuous presence (still verify before orphan start)

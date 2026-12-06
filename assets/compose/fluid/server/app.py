@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from window import successor_window_k, successors_of
+from window import replication_of, successor_window_k, successors_of
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
 CONFIG_RELOAD_SERVICE = "__config__"
@@ -301,6 +301,55 @@ class FluidState:
             or file_mtime(self.stacks_path) != self._mtimes["stacks"]
             or file_mtime(self.infra_path) != self._mtimes["infra"]
         )
+
+    def continuous_status_dir(self) -> Path:
+        c = self.cfg.get("continuous") or {}
+        raw = (
+            os.environ.get("FLUID_CONTINUOUS_STATUS_DIR")
+            or c.get("status_dir")
+            or str(self.state_path.parent / "continuous")
+        )
+        # Inside container, prefer bind at /var/lib/fluid/continuous
+        p = Path(
+            os.path.expandvars(raw.replace("$HOME", os.environ.get("HOME", "/root")))
+        )
+        alt = self.state_path.parent / "continuous"
+        if not p.exists() and alt.exists():
+            return alt
+        return p
+
+    def continuous_status(self, service: str) -> dict[str, Any]:
+        st = (self.stacks.get("stacks") or {}).get(service) or {}
+        rep = replication_of(st)
+        if rep["mode"] != "continuous":
+            return {
+                "stack": service,
+                "ok": False,
+                "error": "not_continuous",
+                "replication": rep,
+            }
+        path = self.continuous_status_dir() / f"{service}.json"
+        if not path.exists():
+            return {
+                "stack": service,
+                "ok": False,
+                "error": "no_status",
+                "mode": "continuous",
+                "data_path": rep.get("data_path"),
+                "interval_sec": rep.get("interval_sec"),
+                "successors": self.successors(service),
+                "latency_sec": {},
+                "hint": "run continuous-sync.sh apply|status on the holder",
+            }
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            return {"stack": service, "ok": False, "error": str(e)}
+        data["ok"] = True
+        data["stack"] = service
+        data.setdefault("latency_sec", {})
+        data.setdefault("successors", self.successors(service))
+        return data
 
     def status_for(self, service: str) -> dict[str, Any]:
         k = self.window_k()
@@ -778,6 +827,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "service required"})
                 return
             self._send(200, STATE.status_for(service))
+            return
+        if path.startswith("/continuous/"):
+            service = path[len("/continuous/") :]
+            if not service:
+                self._send(400, {"error": "service required"})
+                return
+            self._send(200, STATE.continuous_status(service))
+            return
+        if path == "/continuous":
+            stacks = STATE.stacks.get("stacks") or {}
+            items = []
+            for name, st in stacks.items():
+                if replication_of(st).get("mode") == "continuous":
+                    items.append(STATE.continuous_status(name))
+            self._send(
+                200,
+                {
+                    "identity": STATE.identity,
+                    "stacks": items,
+                },
+            )
             return
         self._send(404, {"error": "not found"})
 

@@ -25,6 +25,14 @@
     "keep": 3,
     "root": "$HOME/.local/share/fluid/snapshots"
   },
+  "continuous": {
+    // Defaults for stacks with replication.mode=continuous (Syncthing)
+    "resync_interval_sec": 30,
+    "config_dir": "$HOME/.local/share/fluid/syncthing",
+    "status_dir": "$HOME/.local/share/fluid/continuous",
+    "listen_addr": "tcp://0.0.0.0:22000",
+    "gui_addr": "127.0.0.1:8384"
+  },
   "deploy": {
     "agents_dir": "/agents",
     "default_stacks": ["fluid"],

@@ -90,11 +90,29 @@ def decide_relay(
 
 
 def replication_of(stack: dict[str, Any] | None) -> dict[str, Any]:
-    """Normalize replication block (default snapshot / 5 min)."""
+    """Normalize replication block (default snapshot / 5 min).
+
+    Modes:
+      snapshot   — periodic rsync to K successors (default if absent)
+      native     — service-owned HA (streaming, raft, …)
+      continuous — Syncthing sendonly→receiveonly on data_path to K successors
+    """
     r = (stack or {}).get("replication") or {}
     mode = str(r.get("mode") or "snapshot")
-    if mode not in ("native", "snapshot"):
+    if mode not in ("native", "snapshot", "continuous"):
         mode = "snapshot"
+    if mode == "continuous":
+        try:
+            interval = int(r.get("interval_sec") or r.get("interval") or 30)
+        except (TypeError, ValueError):
+            interval = 30
+        return {
+            "mode": "continuous",
+            "interval_sec": max(10, interval),
+            "data_path": r.get("data_path") or r.get("path") or "",
+            "data_volume": r.get("data_volume") or "",
+            "keep": int(r.get("keep") or 0) or None,
+        }
     try:
         interval = int(r.get("interval_sec") or r.get("interval") or 300)
     except (TypeError, ValueError):

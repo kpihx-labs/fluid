@@ -1,0 +1,13 @@
+[Unit]
+Description=Fluid continuous Syncthing reconcile (all continuous stacks)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=FLUID_ROOT=%h/.agents/skills/fluid
+ExecStart=%h/.agents/skills/fluid/scripts/continuous-sync.sh apply
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

@@ -48,6 +48,10 @@ if [[ "$MODE" == "native" ]]; then
   echo "skip $STACK: replication.mode=native (service-owned streaming/HA)"
   exit 0
 fi
+if [[ "$MODE" == "continuous" ]]; then
+  echo "skip $STACK: replication.mode=continuous (use continuous-sync.sh / Syncthing)"
+  exit 0
+fi
 
 mapfile -t DEST_ARR < <(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1])))' "$DEST_JSON")
 if ((${#DEST_ARR[@]} == 0)); then

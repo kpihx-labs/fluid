@@ -193,6 +193,7 @@ Bulk
   check-all                     check every stack in order
   watch                         One-shot K-window TTL scan (no-op if auto off)
   snapshot <stack>              rsync volume snapshot to K successors
+  continuous apply|status|list  Syncthing reconcile for continuous stacks
   reload                        Force API config reload + notify K successors
   deploy [stacks]               git push skill + POST /deploy to peers (auto guard)
   up <stack>                    alias force-carry
@@ -201,7 +202,7 @@ Bulk
 Config files
   assets/stacks.jsonc   order + carriers + placement + replication
   assets/infra.json     Tailscale MagicDNS / IPs
-  assets/fluid.jsonc    heartbeat, ttl, successor_window_k (default 1), snapshot.*
+  assets/fluid.jsonc    heartbeat, ttl, successor_window_k (default 1), snapshot.*, continuous.*
 EOF
 }
 
@@ -209,6 +210,12 @@ fluid_snapshot() {
   local stack="$1"
   [[ -n "$stack" ]] || { echo "usage: fluid.sh snapshot <stack>" >&2; return 2; }
   bash "$FLUID_ROOT/scripts/snapshot-push.sh" "$stack"
+}
+
+fluid_continuous() {
+  local sub="${1:-status}"
+  shift || true
+  bash "$FLUID_ROOT/scripts/continuous-sync.sh" "$sub" "$@"
 }
 
 fluid_check() {

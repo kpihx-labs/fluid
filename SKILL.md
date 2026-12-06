@@ -22,12 +22,13 @@ metadata:
 ## Contract
 
 - Tailscale underlay for P2P; Cloudflare = public edge only.
-- `assets/stacks.jsonc` — `order`, `carriers`, `placement`, **`replication`** (`native`|`snapshot`).
+- `assets/stacks.jsonc` — `order`, `carriers`, `placement`, **`replication`** (`native`|`snapshot`|`continuous`).
 - `assets/infra.json` — MagicDNS / Tailscale IPs (peer discovery).
-- `assets/fluid.jsonc` — API, `heartbeat_sec` (15), `ttl_sec` (45), **`successor_window_k` (1)**, snapshot defaults.
-- Lifecycle: `scripts/fluid.sh` — **manual-first** (`migrate`, `force-carry`, `snapshot`, `auto on|off`, …).
+- `assets/fluid.jsonc` — API, `heartbeat_sec` (15), `ttl_sec` (45), **`successor_window_k` (1)**, snapshot + continuous defaults.
+- Lifecycle: `scripts/fluid.sh` — **manual-first** (`migrate`, `force-carry`, `snapshot`, `continuous`, `auto on|off`, …).
 - Peer API stack name: **`fluid`** (replicated). UI on by default at `fluid.kpihx-labs.com`.
 - Failover: heartbeat to **K** successors; first living peer in the window relays (epoch bump).
+- Continuous: Syncthing sendonly→receiveonly on `data_path` (`GET /continuous/{stack}`).
 - Portainer = visual inspection only.
 - Inventory: `references/inventory-dockerhost.md`.
 - Deploy: `references/deploy-on-infra.md`.
@@ -46,6 +47,8 @@ $F migrate postgres          # pull from holder → force-carry here
 $F force-carry vaultwarden   # bypass upstream skip
 $F reload                    # force config reload + notify K successors
 $F snapshot vaultwarden      # rsync volumes to K successors
+$F continuous apply          # Syncthing reconcile for continuous stacks
+$F continuous status nextcloud
 $F deploy                    # git push + POST /deploy to peers (auto guard)
 $F peers; $F leases; $F sync
 ```

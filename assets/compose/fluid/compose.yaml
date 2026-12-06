@@ -20,6 +20,7 @@ services:
       FLUID_STACKS: /config/stacks.jsonc
       FLUID_INFRA: /config/infra.json
       FLUID_STATE_DIR: /var/lib/fluid
+      FLUID_CONTINUOUS_STATUS_DIR: /var/lib/fluid/continuous
       FLUID_AGENTS_DIR: /agents
       FLUID_SKILL_DIR: /agents/skills/fluid
       HOSTNAME: ${HOSTNAME:-}
@@ -27,6 +28,7 @@ services:
       - ${FLUID_ASSETS_DIR:-../../}:/config:ro
       - ${FLUID_AGENTS_DIR:-${HOME}/.agents}:/agents
       - fluid_state:/var/lib/fluid
+      - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro
 
   fluid-ui:
     image: nginx:alpine

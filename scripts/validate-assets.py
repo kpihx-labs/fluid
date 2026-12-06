@@ -34,7 +34,11 @@ def main() -> int:
         assert st.get("carriers"), name
         if st.get("placement") == "single-writer":
             rep = st.get("replication") or {"mode": "snapshot"}
-            assert rep.get("mode") in ("native", "snapshot"), name
+            assert rep.get("mode") in ("native", "snapshot", "continuous"), name
+            if rep.get("mode") == "continuous":
+                assert rep.get("data_path"), f"{name}: continuous requires data_path"
+    cont = cfg.get("continuous") or {}
+    assert int(cont.get("resync_interval_sec", 30)) >= 10
     print("stacks.jsonc + fluid.jsonc + infra.json OK")
     return 0
 

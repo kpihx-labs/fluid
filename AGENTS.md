@@ -10,9 +10,22 @@ Skill without `k-` prefix. P2P placement of critical stacks; carriers never incl
 - Holder heartbeats to the next **K** peers in `carriers` order.
 - On silence: **first living peer in the window** takes over; farther peers wait.
 - Each relay bumps **epoch**.
-- Per-stack `replication`: `native` | `snapshot` (default if absent). Snapshot:
-  interval **300s**, keep **3**, destination = K successors via Tailscale rsync
-  (`scripts/snapshot-push.sh`, systemd `fluid-snapshot@.timer`).
+- Per-stack `replication.mode`:
+  | mode | Role |
+  |------|------|
+  | `snapshot` (default if absent) | periodic rsync to K successors; keep 3; 300s |
+  | `native` | service-owned HA (streaming / raft / …) |
+  | `continuous` | Syncthing on `data_path` → K successors; resync default **30s** |
+
+### Continuous (Syncthing)
+
+- Process stays **single-writer** + classic P2P failover.
+- Holder folder = **sendonly**; window peers = **receiveonly**.
+- One shared Syncthing home (`continuous.config_dir`); reconcile via
+  `scripts/continuous-sync.sh` / `fluid.sh continuous apply`.
+- Window membership is reconciled on each apply (add/remove devices+shares).
+- API: `GET /continuous/{stack}` → latency / completion per successor
+  (status files under `continuous.status_dir`).
 
 Full protocol: `references/multi-node-failover.md`.
 
@@ -26,6 +39,7 @@ Full protocol: `references/multi-node-failover.md`.
 | `sync.auto_enabled` | `true` |
 | `snapshot.interval_sec` | `300` |
 | `snapshot.keep` | `3` |
+| `continuous.resync_interval_sec` | `30` |
 | stack `replication.mode` | `snapshot` (if field absent) |
 
 ## Manual-first
