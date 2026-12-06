@@ -13,4 +13,5 @@
 - **n8n public host:** always `n8n.kpihx-labs.com` (webhooks remain `ops-hooks.kpihx-labs.com`).
 - **Backup:** `scripts/backup/backup-critical.sh` adapts k-dockerhost vault pattern (sqlite/GPG/rclone) for Fluid volumes.
 - **Deploy playbook:** `references/deploy-on-infra.md`.
+- **Multi-node:** design in `references/multi-node-failover.md` — dual cloudflared connectors + dual GitLab runners; single-active Traefik/PG/Vault/n8n; ubuntu auto-promote when pve-debian dies; no Swarm.
 

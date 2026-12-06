@@ -29,6 +29,7 @@ metadata:
 - Option A: no systemd entries for stacks (compose + `unless-stopped`).
 - Inventory vs LXC: `references/inventory-dockerhost.md`.
 - Deploy playbook: `references/deploy-on-infra.md`.
+- Multi-node failover design: `references/multi-node-failover.md` (no dual compose yet).
 
 ## Commands
 
