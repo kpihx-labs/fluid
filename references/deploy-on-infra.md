@@ -88,7 +88,7 @@ done
 | postgres | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=fluid` |
 | nextcloud | same PG user/pass, `POSTGRES_DB=nextcloud` |
 | n8n | PG creds, `N8N_HOST=n8n.kpihx-labs.com`, `N8N_EDITOR_BASE_URL=https://n8n.kpihx-labs.com`, `WEBHOOK_URL=https://ops-hooks.kpihx-labs.com`, `N8N_ENCRYPTION_KEY` (must match live) |
-| portal / stock-api / sentinel | app secrets from live LXC `.env` |
+| kpihx-labs / stock-api / sentinel | app secrets from live LXC `.env` |
 
 Never commit `.env`.
 
@@ -124,12 +124,12 @@ $F carry vaultwarden
 $F carry postgres
 $F carry nextcloud
 $F carry n8n              # URL: https://n8n.kpihx-labs.com
-$F carry portal           # https://kpihx-labs.com
-$F carry assets           # https://assets.kpihx-labs.com
-$F carry stock-api        # https://stock-api.kpihx-labs.com
-$F carry sentinel         # https://sentinel.kpihx-labs.com
+$F carry kpihx-labs         # https://kpihx-labs.com  (compose dir: portal/)
+$F carry kpihx-labs-assets  # https://assets.kpihx-labs.com  (compose dir: assets/)
+$F carry stock-api
+$F carry sentinel
 $F carry portainer
-$F carry gitlab-runner    # then register runner (see §6)
+$F carry gitlab-runner      # then register runner (see §6)
 $F carry watchtower
 $F carry fluid-board      # https://fluid.kpihx-labs.com
 $F status
@@ -149,7 +149,7 @@ docker exec -it gitlab-runner gitlab-runner register \
   --executor docker \
   --docker-image docker:24 \
   --docker-network-mode proxy \
-  --description "fluid-pve-debian"
+  --description "$(hostname -s)"
 ```
 
 Disable/stop LXC host runner only after a green pipeline on the new runner:
@@ -159,7 +159,9 @@ Disable/stop LXC host runner only after a green pipeline on the new runner:
 sudo systemctl disable --now gitlab-runner
 ```
 
-**Alternative:** `apt install gitlab-runner` on the host (no compose) — same register flags; then remove `gitlab-runner` from carry order.
+**On kpihx-s25 (Termux):** if Docker is unavailable, install/register the GitLab runner binary under Termux instead of the compose stack — still the same stack name in `carriers`. Same token/url; executor may be `shell` on Termux.
+
+**Alternative on Linux hosts:** `apt install gitlab-runner` (no compose) — same register flags; then do not `carry` the compose project on that host.
 
 ---
 
@@ -168,9 +170,11 @@ sudo systemctl disable --now gitlab-runner
 1. Copy `CF_TUNNEL_TOKEN` from LXC Portainer stack.env / compose `6` into `compose/cloudflared/.env`.
 2. `fluid.sh carry cloudflared` on carrier (tunnel dials Cloudflare; no public IP needed).
 3. Cutover: `docker stop cloudflared` on LXC → confirm tunnel connector shows healthy in Cloudflare Zero Trust → smoke `*.kpihx-labs.com`.
-4. Rollback: start cloudflared on LXC again (token unique — only one connector should run).
+4. Rollback: start cloudflared on LXC again if needed.
 
-Ingress rules stay “HTTP → traefik:80” (or whatever is configured today); as long as tunnel and Traefik share Docker network `proxy`, no Cloudflare dashboard change.
+**On kpihx-s25 (Termux):** run `cloudflared tunnel run --token "$CF_TUNNEL_TOKEN"` (pkg/binary under Termux) when that device is carrying `cloudflared`. Multiple connectors for the same tunnel are fine; Cloudflare uses healthy ones.
+
+Ingress rules stay “HTTP → traefik:80” (or whatever is configured today); as long as tunnel and Traefik share Docker network `proxy` on a Docker carrier, no Cloudflare dashboard change.
 
 ---
 

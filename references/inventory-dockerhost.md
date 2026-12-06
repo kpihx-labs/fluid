@@ -27,16 +27,16 @@ Live check: `homelab` 2026-12-06.
 | `n8n` | n8nio/n8n | **`n8n.kpihx-labs.com`** + webhooks `ops-hooks.kpihx-labs.com` | KEEP | **IN** |
 | `portainer` | portainer-ce | `portainer.kpihx-labs.com` | KEEP inspect-only | **IN** |
 | `watchtower` | watchtower | — | KEEP (revisit risk) | **IN** |
-| `kpihx-portal` | kpihx-labs-web | **`kpihx-labs.com` / `www.`** | KEEP | **ADD** (was forgotten) |
-| `kpihx-labs-assets` | assets-assets | `assets.kpihx-labs.com` | KEEP with portal | **ADD** (was forgotten) |
-| `stock-api` | stock-ai-api | `stock-api.kpihx-labs.com` | KEEP; point at shared PG17 | **ADD** (was forgotten) |
-| `sentinel` | sentinel-sentinel | `sentinel.kpihx-labs.com` | KEEP (optional→now KEEP) | **ADD** (was forgotten) |
+| `kpihx-portal` | kpihx-labs-web | **`kpihx-labs.com` / `www.`** | KEEP | **IN** (`kpihx-labs`) |
+| `kpihx-labs-assets` | assets-assets | `assets.kpihx-labs.com` | KEEP with portal | **IN** (`kpihx-labs-assets`) |
+| `stock-api` | stock-ai-api | `stock-api.kpihx-labs.com` | KEEP; point at shared PG17 | **IN** |
+| `sentinel` | sentinel-sentinel | `sentinel.kpihx-labs.com` | KEEP | **IN** |
 | `k-ai` | kpihx/k-ai | `ai.kpihx-labs.com` | **PURGE** | out |
 | `linkedin-mcp` | linkedin-mcp | `linkedin.kpihx-labs.com` | **PURGE** | out |
 | `tick-mcp` | tick-mcp | `tick.kpihx-labs.com` | **PURGE** | out |
 | `wa-bot` | wa-bot | — | **PURGE** | out |
 | `polytask` | polytask | `task.kpihx-labs.com` | **PURGE** → Nextcloud `cloud.kpihx-labs.com` | out (+ **IN** nextcloud) |
-| *(host)* `gitlab-runner` | binary+systemd **active** | — | KEEP on carrier | **HOST / ADD** stack or host unit |
+| *(host)* `gitlab-runner` | binary+systemd **active** | — | KEEP on carrier | **IN** (`gitlab-runner`; Termux OK on s25) |
 | *(new)* `fluid-board` | — | `fluid.kpihx-labs.com` | NEW | **IN** |
 | *(new)* `nextcloud` | — | `cloud.kpihx-labs.com` | NEW | **IN** |
 

@@ -9,7 +9,9 @@
 - **Secrets:** never commit `stack.env` / `.env`; only `.env.example` with keys.
 - **Remotes (2026-12-06):** GitHub `kpihx-labs/fluid` + GitLab `kpihx-labs/skills/fluid`. Archaeology Swarm history lives on branch `old` (both remotes). Root GitLab `kpihx-labs/fluid` and interim `fluid-skill` removed.
 
-- **Apps forgotten then added (2026-12-06):** portal, assets, stock-api, sentinel, gitlab-runner — see inventory-dockerhost.md. PURGE only: k-ai, linkedin-mcp, tick-mcp, wa-bot, polytask.
+- **Stack names:** public site = `kpihx-labs` (compose dir still `portal/`); assets = `kpihx-labs-assets`. Carry those names, not `portal`/`assets`.
+- **Apps in Fluid:** kpihx-labs, kpihx-labs-assets, stock-api, sentinel, gitlab-runner — inventory all **IN**. PURGE only: k-ai, linkedin-mcp, tick-mcp, wa-bot, polytask.
+- **carry guard:** `fluid.sh carry` refuses if current infra ∉ that stack’s `carriers`.
 - **n8n public host:** always `n8n.kpihx-labs.com` (webhooks remain `ops-hooks.kpihx-labs.com`).
 - **Backup:** `scripts/backup/backup-critical.sh` adapts k-dockerhost vault pattern (sqlite/GPG/rclone) for Fluid volumes.
 - **Deploy playbook:** `references/deploy-on-infra.md`.

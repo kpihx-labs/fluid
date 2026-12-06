@@ -59,33 +59,67 @@ fluid_status() {
 
 fluid_check() {
   local stack="$1"
-  local cname
-  cname="$(fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
+  local htype hport cname
+  htype="$(fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
+import json,sys
+s=sys.argv[1]; h=json.load(sys.stdin)["stacks"][s].get("health") or {}
+print(h.get("type") or "docker")
+' "$stack")"
+  case "$htype" in
+    tcp)
+      hport="$(fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
+import json,sys
+s=sys.argv[1]; h=json.load(sys.stdin)["stacks"][s].get("health") or {}
+print(h.get("port") or "")
+' "$stack")"
+      [[ -n "$hport" ]] || { echo "FAIL: health.port missing for $stack"; return 1; }
+      if (echo >/dev/tcp/127.0.0.1/"$hport") >/dev/null 2>&1; then
+        echo "OK: $stack tcp/$hport"
+        return 0
+      fi
+      echo "FAIL: $stack tcp/$hport closed"
+      return 1
+      ;;
+    docker|*)
+      cname="$(fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
 import json,sys
 s=sys.argv[1]; d=json.load(sys.stdin)["stacks"][s]
 h=d.get("health") or {}
 print(h.get("container") or s)
 ' "$stack")"
-  if command -v docker >/dev/null 2>&1; then
-    docker ps --format '{{.Names}}\t{{.Status}}' | grep -E "^${cname}[[:space:]]" || {
-      echo "FAIL: container '$cname' not running"
-      return 1
-    }
-    echo "OK: $cname running"
-  else
-    echo "docker not available on this host"
-    return 1
-  fi
+      if ! command -v docker >/dev/null 2>&1; then
+        echo "docker not available on this host"
+        return 1
+      fi
+      docker ps --format '{{.Names}}\t{{.Status}}' | grep -E "^${cname}[[:space:]]" || {
+        echo "FAIL: container '$cname' not running"
+        return 1
+      }
+      echo "OK: $cname running"
+      ;;
+  esac
 }
 
 fluid_carry() {
   local stack="$1"
-  local dir file proj
+  local dir file proj infra carriers
+  infra="$(fluid_current_infra | tail -1)"
+  carriers="$(fluid_stack_field "$stack" carriers)"
+  case " $carriers " in
+    *" $infra "*) ;;
+    *)
+      echo "refuse: infra '$infra' not in carriers for '$stack' (carriers: $carriers)"
+      return 1
+      ;;
+  esac
   dir="$(fluid_stack_field "$stack" compose_dir)"
   file="$(fluid_stack_field "$stack" compose_file)"
   proj="$(fluid_stack_field "$stack" project_name)"
   [[ -d "$dir" ]] || { echo "missing compose_dir: $dir"; return 1; }
-  # ensure external proxy network
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "docker not available — for Termux carriers use host/binary path (see deploy-on-infra.md §6–§7)"
+    return 1
+  fi
   docker network inspect proxy >/dev/null 2>&1 || docker network create proxy
   ( cd "$dir" && docker compose -p "$proj" -f "$file" up -d )
   fluid_check "$stack" || true

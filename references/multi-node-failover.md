@@ -2,9 +2,7 @@
 
 ## Model
 
-There are **no device roles**. No primary, secondary, standby, observer, edge, data-plane.
-
-Devices are peers on Tailscale. A stack runs where its own `carriers` list says so.
+Devices are peers on Tailscale. A stack runs where its own `carriers` list says so. Nothing else ranks a device.
 
 ```
   node-a     node-b     kpihx-s25
@@ -63,11 +61,18 @@ Change a stack’s placement by editing **that** stack’s `carriers` (and `orde
 | Secrets | vault / `.env` per device (not git) |
 | Volume data | `scripts/backup/backup-critical.sh` then restore on the target before carry |
 
+## Termux (kpihx-s25)
+
+When `kpihx-s25` is in a stack’s `carriers` and Docker Compose is not usable there:
+
+- `cloudflared` → binary `tunnel run --token …` (see `deploy-on-infra.md` §7)
+- `gitlab-runner` → Termux binary / shell executor (see `deploy-on-infra.md` §6)
+- Other listed stacks stay blocked until a concrete Termux/Docker path exists for that stack — do not invent a special device class; just leave them uncarried on that device.
+
 ## Out of scope
 
 - Swarm / KEDA
-- Device roles or global “infra tiers”
-- Termux package paths for s25 (fill when implementing carry there)
+- Dual-active writers for stateful volumes
 
 ## Pointers
 
