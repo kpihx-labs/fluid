@@ -2,7 +2,7 @@
 
 **Do not run on pve-debian until KπX says go.** LXC dockerhost stays up until cutover is proven.
 
-Carriers: whatever `stacks.jsonc` lists per stack (typically pve-debian → ubuntu → s25). All equal; list order = preference only.
+Carriers: only what each stack lists in `stacks.jsonc` (`carriers`). List order = try order. No device roles.
 
 Skill: `$HOME/.agents/skills/fluid`  
 CLI: `scripts/fluid.sh` (`status|check|carry|release`)  

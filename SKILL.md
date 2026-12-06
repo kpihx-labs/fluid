@@ -4,8 +4,9 @@ description: >
   Fluid — meta placement des services critiques et apps conservées (Traefik,
   cloudflared, AdGuard, Vaultwarden, Postgres 17, Nextcloud, n8n, portal/assets,
   stock-api, sentinel, Portainer inspect-only, gitlab-runner, watchtower, fluid-board).
-  Bash-first docker compose. Exception naming: skill WITHOUT k- prefix. Carrier cible:
-  node-a. Pas de Swarm. Homelab/dockerhost LXC n'est PAS un carrier Fluid.
+  Bash-first docker compose. Exception naming: skill WITHOUT k- prefix. Placement =
+  per-stack carriers in stacks.jsonc (no device roles). Pas de Swarm. Homelab/dockerhost
+  LXC n'est PAS un carrier Fluid.
 license: private
 metadata:
   author: KpihX
@@ -41,7 +42,7 @@ metadata:
 
 ## Carriers
 
-Same level for every device. Per stack, only `carriers` in `stacks.jsonc` matters (list order = preference: pve-debian, then ubuntu, then s25 when listed).
+No device roles. Each stack defines its own `carriers` in `stacks.jsonc` (list order = try order). `order` ranks stacks, not devices.
 
 ## Insights Discipline (mandatory)
 
