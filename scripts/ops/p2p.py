@@ -3,6 +3,17 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path as _Path
+
+_CORE = _Path(__file__).resolve().parents[1] / "core"
+if str(_CORE) not in sys.path:
+    sys.path.insert(0, str(_CORE))
+from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
+
+ensure_import_path()
+
+
 import argparse
 import json
 import os
@@ -14,6 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import fluid_logging as fluidlog
 from window import (
     closer_successors,
     decide_relay,
@@ -24,7 +36,6 @@ from window import (
 )
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def utc_now() -> str:
@@ -48,7 +59,7 @@ def load_stacks() -> dict[str, Any]:
 
 
 def load_infra() -> dict[str, Any]:
-    p = Path(os.environ.get("FLUID_INFRA", ROOT / "assets" / "infra.json"))
+    p = Path(os.environ.get("FLUID_INFRA", ROOT / "assets" / "infras.json"))
     if p.suffix == ".jsonc":
         return parse_jsonc(p)
     return json.loads(p.read_text(encoding="utf-8"))
@@ -85,10 +96,8 @@ def peer_base(infra: dict[str, Any], cfg: dict[str, Any], name: str) -> str | No
 
 
 def api_token() -> str:
-    env = os.environ.get("FLUID_DEPLOY_TOKEN")
-    if env is not None and env.strip() != "":
-        return env.strip()
-    return str((load_cfg().get("deploy") or {}).get("token") or "").strip()
+    """FLUID_DEPLOY_TOKEN from env (assets/.env) only — never fluid.jsonc."""
+    return (os.environ.get("FLUID_DEPLOY_TOKEN") or "").strip()
 
 
 def http_json(
@@ -102,10 +111,19 @@ def http_json(
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    # Never log token / body secrets — URL path + method only.
+    # Probe noise stays at DEBUG; cmd_* steps log NOTICE for hold/release/deploy.
+    safe_url = fluidlog.redact(url)
+    fluidlog.debug("api %s %s", method, safe_url)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            fluidlog.debug("api %s %s ok", method, safe_url)
+            return json.loads(raw) if raw else {}
+    except Exception as exc:
+        fluidlog.debug("api %s %s failed: %s", method, safe_url, exc)
+        raise
 
 
 def try_get(url: str, timeout: float) -> dict[str, Any] | None:
@@ -244,6 +262,12 @@ def cmd_confirm_orphan(args: argparse.Namespace) -> int:
 
 
 def cmd_hold(args: argparse.Namespace) -> int:
+    fluidlog.step(
+        "hold service=%s identity=%s status=%s",
+        args.service,
+        args.identity,
+        args.status,
+    )
     """Acquire via Fluid API only — fencing epoch = mesh max_epoch + 1."""
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
     base = peer_base(infra, cfg, args.identity) or f"http://127.0.0.1:{api_port(cfg)}"
@@ -323,6 +347,12 @@ def cmd_hold(args: argparse.Namespace) -> int:
 
 
 def cmd_release(args: argparse.Namespace) -> int:
+    fluidlog.step(
+        "release service=%s identity=%s force=%s",
+        args.service,
+        args.identity,
+        bool(getattr(args, "force", False)),
+    )
     cfg = load_cfg()
     local = f"http://127.0.0.1:{api_port(cfg)}"
     body: dict[str, Any] = {"service": args.service, "holder": args.identity}
@@ -340,25 +370,147 @@ def cmd_release(args: argparse.Namespace) -> int:
 
 
 def cmd_remote_release(args: argparse.Namespace) -> int:
+    """Ask peer to fully step down (lease + compose) via POST /step-down.
+
+    Falls back to force /release (lease only) if peer has no /step-down yet.
+    """
+    fluidlog.step(
+        "remote-release service=%s peer=%s identity=%s",
+        args.service,
+        args.peer,
+        args.identity,
+    )
     cfg, infra = load_cfg(), load_infra()
     base = peer_base(infra, cfg, args.peer)
     if not base:
         print(json.dumps({"error": "no_peer_base", "peer": args.peer}), file=sys.stderr)
         return 1
+    # Compose down can take minutes — do not use the short probe timeout
+    timeout = max(120.0, http_timeout(cfg) * 10)
     body = {
         "service": args.service,
-        "holder": args.identity,
-        "force": True,
+        "reason": "remote_migrate",
+        "requester": args.identity,
     }
     try:
         out = http_json(
-            f"{base}/release", method="POST", body=body, timeout=http_timeout(cfg)
+            f"{base}/step-down", method="POST", body=body, timeout=timeout
         )
+        print(json.dumps(out))
+        if out.get("ok") is False:
+            return 1
+        return 0
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            detail = e.read().decode("utf-8", errors="replace")[:500]
+            print(
+                json.dumps(
+                    {"error": detail, "http_code": e.code, "peer": args.peer}
+                ),
+                file=sys.stderr,
+            )
+            return e.code if e.code else 1
+        # Legacy peer: lease-only force release (compose may remain — caller verifies)
+        fluidlog.warning(
+            "remote-release: peer %s has no /step-down — fallback force /release",
+            args.peer,
+        )
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+        print(json.dumps({"error": str(e), "peer": args.peer}), file=sys.stderr)
+        return 1
+
+    try:
+        out = http_json(
+            f"{base}/release",
+            method="POST",
+            body={
+                "service": args.service,
+                "holder": args.identity,
+                "force": True,
+            },
+            timeout=timeout,
+        )
+        out["warning"] = "lease_only_fallback_no_step_down"
         print(json.dumps(out))
         return 0
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
         print(json.dumps({"error": str(e), "peer": args.peer}), file=sys.stderr)
         return 1
+
+
+def cmd_mesh_align(args: argparse.Namespace) -> int:
+    """Report local holders across carriers; exit 1 if dual-writer or unexpected.
+
+    --expect HOLDER: that peer (or none) should be the sole source=local holder.
+    """
+    cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
+    st = (stacks.get("stacks") or {}).get(args.service) or {}
+    carriers = list(st.get("carriers") or [])
+    timeout = http_timeout(cfg)
+    locals_found: list[dict[str, Any]] = []
+    probes: list[dict[str, Any]] = []
+    for peer in carriers:
+        base = peer_base(infra, cfg, peer)
+        if not base:
+            probes.append({"peer": peer, "reachable": False, "error": "no_base"})
+            continue
+        rem = try_get(f"{base}/status/{args.service}", timeout) or try_get(
+            f"{base}/leases/{args.service}", timeout
+        )
+        if not rem:
+            probes.append({"peer": peer, "reachable": False})
+            continue
+        row = {
+            "peer": peer,
+            "reachable": True,
+            "holder": rem.get("holder"),
+            "status": rem.get("status"),
+            "source": rem.get("source"),
+            "epoch": rem.get("epoch"),
+        }
+        probes.append(row)
+        if rem.get("source") == "local" and rem.get("holder") and rem.get(
+            "status"
+        ) in ("running", "starting"):
+            locals_found.append(row)
+
+    expect = (args.expect or "").strip() or None
+    dual = len(locals_found) > 1
+    unexpected = False
+    if expect == "none":
+        unexpected = len(locals_found) > 0
+    elif expect:
+        unexpected = not (
+            len(locals_found) == 1 and locals_found[0].get("holder") == expect
+        )
+    else:
+        # Default: at most one local holder
+        unexpected = dual
+
+    # Doctrine: unreachable peer = unknown = dirty (never treat as clean).
+    # Escape hatch only: FLUID_MESH_ALLOW_UNREACHABLE=1 (logged in report).
+    unreachable = [p for p in probes if not p.get("reachable")]
+    allow_unreach = (os.environ.get("FLUID_MESH_ALLOW_UNREACHABLE") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    unknown_dirty = len(unreachable) > 0 and not allow_unreach
+
+    report = {
+        "service": args.service,
+        "expect": expect,
+        "local_holders": locals_found,
+        "probes": probes,
+        "unreachable": [p.get("peer") for p in unreachable],
+        "dual_writer": dual,
+        "unknown_dirty": unknown_dirty,
+        "allow_unreachable": allow_unreach,
+        "aligned": (not dual) and (not unexpected) and (not unknown_dirty),
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if report["aligned"] else 1
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -510,7 +662,7 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
         holder_alive=holder_alive,
         alive_between=alive_between,
     )
-    decision["replication"] = replication_of(st)
+    decision["replication"] = replication_of(st, cfg)
 
     if decision.get("action") != "take":
         print(json.dumps(decision))
@@ -585,7 +737,7 @@ def cmd_reload(args: argparse.Namespace) -> int:
 
 
 def cmd_deploy_broadcast(args: argparse.Namespace) -> int:
-    """POST /deploy to every peer in infra.json (and optionally self)."""
+    """POST /deploy to every peer in infras.json (and optionally self)."""
     cfg, infra = load_cfg(), load_infra()
     timeout = float(
         os.environ.get("FLUID_DEPLOY_TIMEOUT_SEC")
@@ -671,6 +823,16 @@ def main() -> None:
     s.add_argument("--identity", required=True)
     s.set_defaults(func=cmd_remote_release)
 
+    s = sub.add_parser("mesh-align")
+    s.add_argument("--service", required=True)
+    s.add_argument("--identity", required=True)
+    s.add_argument(
+        "--expect",
+        default="",
+        help="Expected sole local holder, or 'none' for fully released",
+    )
+    s.set_defaults(func=cmd_mesh_align)
+
     s = sub.add_parser("status")
     s.add_argument("--service", required=True)
     s.add_argument("--identity", required=True)
@@ -710,7 +872,20 @@ def main() -> None:
     s.set_defaults(func=cmd_deploy_broadcast)
 
     args = p.parse_args()
-    raise SystemExit(args.func(args))
+    argv = [args.cmd] + [a for a in sys.argv[2:]]
+    fluidlog.session_start("p2p.py", argv)
+    try:
+        rc = int(args.func(args))
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        fluidlog.session_end(code)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        fluidlog.fail(f"unhandled: {exc}", rc=1)
+        fluidlog.session_end(1)
+        raise
+    fluidlog.session_end(rc)
+    raise SystemExit(rc)
 
 
 if __name__ == "__main__":

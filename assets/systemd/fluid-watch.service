@@ -1,0 +1,18 @@
+[Unit]
+Description=Fluid orphan watch (one-shot scan via fluid.sh watch)
+Documentation=file://%h/.agents/skills/fluid/references/logging.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=FLUID_ROOT=%h/.agents/skills/fluid
+# fluid.sh watch: orphan no-op when auto_enabled=false; place --force --yes if auto_adopt=true
+ExecStart=%h/.agents/skills/fluid/scripts/cli/fluid.sh watch
+Nice=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fluid-watch
+
+[Install]
+WantedBy=multi-user.target

@@ -10,9 +10,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "core"))
+from paths import ensure_import_path  # noqa: E402
 
-from continuous import (
+ensure_import_path()
+
+from continuous import (  # noqa: E402
     build_config_xml,
     continuous_stacks,
     load_cfg,
@@ -20,14 +23,14 @@ from continuous import (
     load_stacks,
     pretty_xml,
 )
-from window import replication_of
+from window import replication_of  # noqa: E402
 
 
 def main() -> int:
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
-    cont = continuous_stacks(stacks)
+    cont = continuous_stacks(stacks, cfg)
     assert "nextcloud" in cont, f"expected nextcloud continuous, got {list(cont)}"
-    rep = replication_of((stacks.get("stacks") or {})["nextcloud"])
+    rep = replication_of((stacks.get("stacks") or {})["nextcloud"], cfg)
     assert rep["mode"] == "continuous"
     assert rep["data_path"]
     assert rep["interval_sec"] == 30

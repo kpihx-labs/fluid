@@ -1,6 +1,7 @@
 # Sourced from Portainer stack traefik (/data/compose/1) — Fluid bash-first.
 # Secrets: CF_DNS_API_TOKEN, TRAEFIK_BASICAUTH_USERS in .env (never commit).
 # Dynamic file provider: skill assets/traefik-dynamic (was /root/traefik/dynamic).
+# placement=replicated: each Docker carrier runs its own instance; ./letsencrypt is local only.
 services:
   traefik:
     image: traefik:latest
@@ -40,6 +41,16 @@ services:
       - "--certificatesresolvers.myresolver.acme.dnschallenge.delaybeforecheck=60"
       - "--providers.file.directory=/etc/traefik/dynamic"
       - "--providers.file.watch=true"
+      # Health endpoint for compose healthcheck (replicated edge) — does not change routing
+      - "--ping=true"
+      - "--ping.entryPoint=traefik"
+      - "--entrypoints.traefik.address=:8080"
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     labels:
       - "traefik.enable=true"
       - "traefik.http.middlewares.auth.basicauth.users=${TRAEFIK_BASICAUTH_USERS}"

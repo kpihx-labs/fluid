@@ -1,5 +1,6 @@
-# stock-ai API only — DB lives on Fluid shared postgres (stock_ai DB), NOT stock-postgres.
-# Image from LXC: docker save stock-ai-api | docker load on carrier.
+# stock-ai API only — DB = Fluid shared postgres (`stock_ai` on container `postgres`).
+# Legacy LXC `stock-postgres` is NOT a Fluid stack: dump/restore into Fluid PG17, then drop it.
+# Image: registry tag (`STOCK_API_IMAGE`) or local compose build.
 services:
   api:
     image: ${STOCK_API_IMAGE:-stock-ai-api}
@@ -8,7 +9,11 @@ services:
     env_file:
       - .env
     environment:
+      # Always the Fluid postgres service on network `proxy` (never stock-postgres).
       STOCKLINE_DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-stock_ai}
+      DB_HOST: postgres
+      DB_NAME: ${POSTGRES_DB:-stock_ai}
+      DB_USER: ${POSTGRES_USER}
     networks:
       - proxy
     labels:

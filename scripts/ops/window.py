@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Successor window (K) helpers — pure logic, no I/O."""
+"""Successor window (K) helpers — pure logic, no I/O.
+
+Logging is intentionally absent here; callers (`p2p.py`, bash) use
+``fluid_logging`` / ``logging.sh`` around these functions.
+
+Intervals / keep for replication come from the stack block, else from
+``fluid_cfg`` (fluid.jsonc). Never invent numeric defaults when both omit.
+"""
 
 from __future__ import annotations
 
@@ -8,10 +15,14 @@ from typing import Any
 
 def successor_window_k(cfg: dict[str, Any] | None = None) -> int:
     sync = (cfg or {}).get("sync") or {}
+    if "successor_window_k" not in sync:
+        if cfg is None:
+            return 1  # pure unit tests without cfg
+        raise ValueError("sync.successor_window_k required in fluid.jsonc")
     try:
-        k = int(sync.get("successor_window_k", 1))
-    except (TypeError, ValueError):
-        k = 1
+        k = int(sync["successor_window_k"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sync.successor_window_k must be int") from exc
     return max(1, k)
 
 
@@ -89,33 +100,71 @@ def decide_relay(
     }
 
 
-def replication_of(stack: dict[str, Any] | None) -> dict[str, Any]:
-    """Normalize replication block (default snapshot / 5 min).
+def replication_of(
+    stack: dict[str, Any] | None,
+    fluid_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Normalize replication block.
 
     Modes:
-      snapshot   — periodic rsync to K successors (default if absent)
+      snapshot   — periodic rsync to K successors (default if replication absent)
       native     — service-owned HA (streaming, raft, …)
       continuous — Syncthing sendonly→receiveonly on data_path to K successors
+
+    Interval / keep: stack.replication.* first, else fluid.jsonc continuous.* /
+    snapshot.* via fluid_cfg. Missing in both → ValueError (no invented defaults).
     """
     r = (stack or {}).get("replication") or {}
     mode = str(r.get("mode") or "snapshot")
     if mode not in ("native", "snapshot", "continuous"):
-        mode = "snapshot"
+        raise ValueError(f"invalid replication.mode={mode!r}")
+
+    fc = fluid_cfg or {}
+    cont = fc.get("continuous") or {}
+    snap = fc.get("snapshot") or {}
+
     if mode == "continuous":
-        try:
-            interval = int(r.get("interval_sec") or r.get("interval") or 30)
-        except (TypeError, ValueError):
-            interval = 30
+        raw_iv = r.get("interval_sec", r.get("interval", None))
+        if raw_iv is None:
+            raw_iv = cont.get("resync_interval_sec")
+        if raw_iv is None:
+            raise ValueError(
+                "continuous interval_sec missing on stack and "
+                "continuous.resync_interval_sec missing in fluid.jsonc"
+            )
+        interval = int(raw_iv)
+        data_path = r.get("data_path") or r.get("path") or ""
+        if not data_path:
+            raise ValueError("continuous requires replication.data_path")
         return {
             "mode": "continuous",
             "interval_sec": max(10, interval),
-            "data_path": r.get("data_path") or r.get("path") or "",
+            "data_path": data_path,
             "data_volume": r.get("data_volume") or "",
-            "keep": int(r.get("keep") or 0) or None,
+            "keep": int(r["keep"]) if "keep" in r else None,
         }
-    try:
-        interval = int(r.get("interval_sec") or r.get("interval") or 300)
-    except (TypeError, ValueError):
-        interval = 300
-    keep = int(r.get("keep") or 3)
+
+    raw_iv = r.get("interval_sec", r.get("interval", None))
+    if raw_iv is None:
+        raw_iv = snap.get("interval_sec")
+    if raw_iv is None and fluid_cfg is None and not r:
+        # Absent replication block + no fluid_cfg (unit helpers): snapshot contract
+        raw_iv = 300
+    if raw_iv is None:
+        raise ValueError(
+            "snapshot interval_sec missing on stack and "
+            "snapshot.interval_sec missing in fluid.jsonc"
+        )
+    interval = int(raw_iv)
+
+    if "keep" in r:
+        keep = int(r["keep"])
+    elif "keep" in snap:
+        keep = int(snap["keep"])
+    elif fluid_cfg is None and not r:
+        keep = 2
+    else:
+        raise ValueError(
+            "snapshot keep missing on stack and snapshot.keep missing in fluid.jsonc"
+        )
     return {"mode": mode, "interval_sec": max(60, interval), "keep": max(1, keep)}

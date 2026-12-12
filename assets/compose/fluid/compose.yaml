@@ -2,7 +2,10 @@
 # Mounts host ~/.agents for git pull on POST /deploy.
 services:
   fluid:
-    build: .
+    build:
+      # Skill root so Dockerfile can COPY scripts/api + scripts/ops
+      context: ../../..
+      dockerfile: assets/compose/fluid/Dockerfile
     image: fluid-api:local
     container_name: fluid
     restart: unless-stopped
@@ -18,7 +21,7 @@ services:
       FLUID_DEPLOY_TOKEN: ${FLUID_DEPLOY_TOKEN:-}
       FLUID_CONFIG: /config/fluid.jsonc
       FLUID_STACKS: /config/stacks.jsonc
-      FLUID_INFRA: /config/infra.json
+      FLUID_INFRA: /config/infras.json
       FLUID_STATE_DIR: /var/lib/fluid
       FLUID_CONTINUOUS_STATUS_DIR: /var/lib/fluid/continuous
       FLUID_AGENTS_DIR: /agents

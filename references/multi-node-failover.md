@@ -10,18 +10,42 @@ Source of truth:
 
 | File | Role |
 |------|------|
-| `assets/stacks.jsonc` | `order`, per-stack `carriers`, `placement`, `replication` |
-| `assets/infra.json` | Tailscale MagicDNS / IPs per infra |
-| `assets/fluid.jsonc` | timings, **`sync.successor_window_k`**, snapshot + continuous defaults |
+| `assets/stacks.jsonc` | `order`, per-stack `carriers`, `placement`, `replication`, `backup` bool |
+| `assets/infras.json` | Tailscale MagicDNS / IPs per infra |
+| `assets/fluid.jsonc` | timings, **`sync.successor_window_k`**, snapshot + continuous + backup schedule (no secrets) |
+| `assets/.env` | secrets only — see SKILL / `deploy-on-infra.md` (not repeated here) |
 
 Underlay = **Tailscale**. Cloudflare = public edge only.
 
 ## Placement
 
-- `placement: single-writer` — one holder (postgres, vaultwarden, traefik, n8n, …)
-- `placement: replicated` — parallel members (cloudflared, gitlab-runner, fluid, watchtower)
+- `placement: single-writer` — one holder (postgres, vaultwarden, n8n, …)
+- `placement: replicated` — parallel members (**traefik**, **cloudflared**, gitlab-runner, fluid, watchtower)
 
 `carriers` list order = P2P chain (upstream preference).
+
+## Public edge (Traefik + cloudflared) — GRAVÉ
+
+Path (verified live Cloudflare tunnel `kpihx-labs`, API GET configurations +
+`k-cloudflare` → `references/tunnel-ingress-traefik.md`):
+
+**browser → Cloudflare Tunnel → `cloudflared` (réseau Docker `proxy`) → `https://traefik:443` (`noTLSVerify: true`) → routers Traefik → apps.**
+
+**SOT:** `https://traefik:443` + `noTLSVerify`. An older Fluid note saying `HTTP → traefik:80` was a **historical error** (contradicted live ingress) — corrected; do not reintroduce it.
+
+| Stack | Placement | Carriers | Role |
+|-------|-----------|----------|------|
+| `traefik` | **replicated** | `node-a`, `node-b`, `kpihx-s25` | Reverse proxy per carrier; stack health TCP **443** |
+| `cloudflared` | **replicated** | same + Termux OK on s25 | Same `CF_TUNNEL_TOKEN`; Cloudflare multi-connector |
+
+Rules:
+
+1. A connector is useful **only** if Traefik answers on the **same** Docker `proxy` as that connector (origin `https://traefik:443`).
+2. Zombie sweep **never** stops replicated Traefik/cloudflared.
+3. `fluid.sh watch` runs **`fluid_ensure_edge_replicas`**: compose up Traefik/cloudflared if down locally (no HITL).
+4. `place` for `placement=replicated` = compose up only (no fencing).
+5. When one Traefik replica dies, Cloudflare fails over to another healthy connector with local Traefik.
+6. Compose Traefik keeps historical `command:` / `wildcard-certs` / HTTPS redirect / ACME resolvers — **additive** healthcheck only; never purge unknown lines (see AGENTS « Never delete config lines »).
 
 ## K-successor window
 
@@ -43,25 +67,25 @@ Rules:
    the window is alive (`closer_successor_alive`).
 4. Each take-over **bumps epoch** (fencing). Server persists `max_epoch[stack]`
    (never decreases). Client probes mesh + `GET /leases/{stack}` then
-   `POST /hold` with **`epoch > max_epoch`** (normally `max+1`). Server **409**
-   if `epoch <= max_epoch` (except same-holder refresh). `apply_signal` rejects
-   `epoch < max_epoch`. `force-carry` soft-quorum refuses another `source=local`
-   unless `FLUID_FORCE_UNSAFE=1`. Pull probes **all** carriers.
-5. Peers **outside** the holder’s K window never auto-take (use `migrate` / `force-carry`).
+   `POST /hold` with **`epoch > max_epoch`** (normally `max+1`). Stale self
+   heartbeat/hold → soft-reject + grace step-down; foreign stale hold → **409**.
+   `place --force` soft-quorum refuses another `source=local` unless
+   `FLUID_FORCE_UNSAFE=1`. Pull probes **all** carriers.
+5. Peers **outside** the holder’s K window never auto-take (use `place` / `place --force`).
 
 ### Auto-adopt (opt-in)
 
 `sync.auto_adopt` default **`false`**. When **`true`** (and `auto_enabled`):
 `fluid.sh watch` runs `watch-successor`; on `"action":"take"` the local peer
-(the first eligible living carrier in the K-window decision) calls `fluid_carry`
+(the first eligible living carrier in the K-window decision) calls `fluid_place --soft`
 with epoch++. Keep **false** until fencing + token are trusted in the fleet.
 
-### API auth
+### API auth (doctrine)
 
-All mutations (`/hold`, `/release`, `/signal`, `/sync`, `/reload`, `/deploy`)
-require header `X-Fluid-Token` matching `deploy.token` / `FLUID_DEPLOY_TOKEN`
-(**non-empty**, sample value in `fluid.jsonc` must be rotated). Missing/wrong → **401**.
-`force` release is admin-only via the same token.
+Mutations (`/hold`, `/release`, `/signal`, `/sync`, `/reload`, `/deploy`) use
+`FLUID_DEPLOY_TOKEN` → header `X-Fluid-Token`. Set → enforce (wrong/missing = **401**).
+Unset/empty → auth disabled (unsecured + warning). Secrets setup is **not** documented
+here — see `deploy-on-infra.md` §0b.
 
 Example carriers `[pve-debian, ubuntu, s25]` with **K=2**:
 
@@ -83,7 +107,7 @@ Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **3**.
 
 | mode | Meaning |
 |------|---------|
-| `snapshot` | Holder timer runs `scripts/snapshot-push.sh` → rsync volumes to K successors over Tailscale; rotate keep N |
+| `snapshot` | Holder timer runs `scripts/replication/snapshot-push.sh` → rsync volumes to K successors over Tailscale; rotate keep N |
 | `native` | Service-owned HA (Postgres streaming, Vault raft, …) — Fluid does not push rsync |
 | `continuous` | Syncthing: holder **sendonly**, K successors **receiveonly**, on `data_path`; default resync **30s** |
 
@@ -112,7 +136,9 @@ CLI / systemd:
 ```bash
 fluid.sh continuous apply
 fluid.sh continuous status nextcloud
-# assets/systemd/fluid-continuous.timer  (30s reconcile)
+fluid.sh setup    # sole installer: fluid-watch / continuous / snapshot@ / backup + Syncthing
+# assets/systemd/fluid-continuous.timer  (resync_interval_sec)
+# assets/systemd/fluid-watch.timer       (sync.watch_sec → fluid.sh watch)
 ```
 
 `continuous-sync.sh` / `continuous.py`:
@@ -127,10 +153,10 @@ failover when the new holder re-runs `continuous apply`.
 
 ## Protocol (summary)
 
-1. **Pull** before `compose up` (`fluid_carry`): query upstream; skip if held.
+1. **Pull** before `compose up` (`fluid_place --soft`): query upstream; skip if held.
 2. **Push** heartbeat to **K successors**.
 3. **Watch** (`watch-successor` / `fluid.sh watch`): decide relay via window logic.
-4. **Manual** always available (`migrate`, `force-carry`, `auto off`, …).
+4. **Manual** always available (`place`, `place --force`, `auto off`, …).
 
 Hot reload: API polls mtime; on change signals `__config__` to the fluid stack’s K window.
 
@@ -138,20 +164,21 @@ Hot reload: API polls mtime; on change signals `__config__` to the fluid stack�
 
 | Command | Effect |
 |---------|--------|
-| `migrate <stack> [from]` | Remote force-release → `force-carry` |
-| `force-carry` / `up` | Bypass upstream pull |
-| `adopt <stack>` | Confirm orphan in K-window then force-carry |
+| `place <stack> [--from]` | Remote step-down → local place |
+| `place --force` / `up` | Bypass upstream pull |
+| `place adopt <stack>` | Confirm orphan in K-window then place --force --yes |
 | `snapshot <stack>` | Push volumes to K successors (snapshot mode) |
 | `continuous apply\|status` | Syncthing reconcile / latency view |
 | `reload` | Config reload + notify K successors |
-| `deploy [stacks]` | git + `POST /deploy` (auto guard) |
+| `deploy [stacks]` | git + `POST /deploy` (auto guard) — procedure in `deploy-on-infra.md` |
+
+Failover CLI smoke (not a deploy playbook):
 
 ```bash
-fluid.sh ready
 fluid.sh where postgres
 fluid.sh continuous status nextcloud
 fluid.sh snapshot vaultwarden
-fluid.sh migrate postgres
+fluid.sh place postgres
 ```
 
 ## Out of scope

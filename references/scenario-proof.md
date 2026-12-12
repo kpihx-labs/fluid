@@ -1,14 +1,14 @@
 # Fluid — scenario proof (post Phase-1/2)
 
 Proof walkthrough against code on `main` (`8e229fc`+) after fencing
-`max_epoch`, soft-quorum `force-carry`, token auth, git-gated deploy, and
+`max_epoch`, soft-quorum place --force, token auth, git-gated deploy, and
 full-carrier pull.
 
 Legend: **OK** = intended safe outcome with current code · **OK\*** = OK with
 documented residual · **OPS** = requires operator action (not a silent auto-heal).
 
-Code anchors: `assets/compose/fluid/server/app.py`, `scripts/p2p.py`,
-`scripts/lib.sh`, `scripts/fluid.sh`.
+Code anchors: `scripts/api/app.py`, `scripts/ops/p2p.py`,
+`scripts/core/lib.sh`, `scripts/cli/fluid.sh`.
 
 ---
 
@@ -16,9 +16,9 @@ Code anchors: `assets/compose/fluid/server/app.py`, `scripts/p2p.py`,
 
 | Step | What runs | Expected |
 |------|-----------|----------|
-| 1 | Tailscale up; clone skill; set `FLUID_IDENTITY`; rotate `deploy.token` | Token non-empty (`expected_api_token`) |
-| 2 | `fluid.sh carry fluid` → `fluid_compose_up fluid` | API :7676, HEALTHCHECK `/health` green |
-| 3 | `fluid.sh carry <stack>` → `fluid_carry` → `p2p.py pull-upstream` | Loops **all** `carriers`; no remote `source=local` → `action=start` |
+| 1 | Tailscale up; clone skill; set `FLUID_IDENTITY`; set `FLUID_DEPLOY_TOKEN` in `assets/.env` | Token non-empty (`expected_api_token`) |
+| 2 | `fluid.sh place --soft fluid` → `fluid_compose_up fluid` | API :7676, HEALTHCHECK `/health` green |
+| 3 | `fluid.sh place --soft <stack>` → `fluid_place --soft` → `p2p.py pull-upstream` | Loops **all** `carriers`; no remote `source=local` → `action=start` |
 | 4 | `p2p.py hold` → `mesh_max_epoch` → `next_fence_epoch` → `POST /hold` | `State.hold`: `epoch > max_epoch` (or refresh); persist `held` + `max_epoch` |
 | 5 | `fluid_compose_up` → `hold --status running` | Lease `running` |
 
@@ -34,12 +34,14 @@ if two nodes start before either heartbeats (residual). Prefer sequential bootst
 |------|-----------|----------|
 | 1 | Holder isolated; successors stop receiving `/signal` | Local signal `fresh=false` after TTL (`State` heartbeat age) |
 | 2 | `fluid_watch` → `p2p.py watch-successor` → `confirm_orphan` | First living peer in K-window gets `action=take` |
-| 3 | If `sync.auto_adopt=true` → `fluid_force_carry` | Soft quorum via `pull-upstream` (rc 10) if another still `source=local` |
+| 3 | If `sync.auto_adopt=true` → `fluid_place --force` | Soft quorum via `pull-upstream` (rc 10) if another still `source=local` |
 | 4 | Soft path passes → `hold starting` with `mesh_max+1` → compose → `running` | New `max_epoch` persisted |
-| 5 | Partition heals; old holder heartbeats `/signal` | Peers reject stale `epoch < max_epoch` (**409** `ConflictError`) |
+| 5 | Partition heals; old holder heartbeats `/signal` | Peers **soft-reject** (`accepted=false`, `action=step_down_required`, HTTP 200) — fencing unchanged (signal not applied) |
+| 6 | Old holder `push_loop` sees grace / legacy 409 | `schedule_step_down` → `release --force` + `continuous apply` when `auto_enabled`/`auto_adopt` |
 
-**Résultat :** successor can take; old holder cannot overwrite with lower epoch. Old
-compose may still run until operator stops it (no auto step-down).  
+**Résultat :** successor can take; old holder cannot overwrite with lower epoch; mesh
+self-heals compose on the returning writer (grace path). Hard **409** only for
+foreign hostile `POST /hold` with stale epoch.  
 **Statut :** OK\*
 
 ---
@@ -52,7 +54,7 @@ compose may still run until operator stops it (no auto step-down).
 | 2 | Process / host dies before compose or before `running` | — |
 | 3 | API restart → `_load` restores `held` + `max_epoch` | |
 | 4 | `GET /leases/{stack}` / `lease_for` | If starting age > `STARTING_TTL` (180s) → expired, holder null |
-| 5 | Retry `carry` / `force-carry` | New acquire with epoch `> max_epoch` |
+| 5 | Retry `place --soft` / `place --force` | New acquire with epoch `> max_epoch` |
 
 **Résultat :** stale `starting` leases expire on lease read; stack may need manual
 compose cleanup if containers up without `running`.  
@@ -66,10 +68,10 @@ compose cleanup if containers up without `running`.
 |------|-----------|----------|
 | 1 | Both load `held` + `max_epoch` from disk (`_load`) | Each restores own view |
 | 2 | Both `push_loop` / heartbeats | Signals carry local epochs |
-| 3 | Peer receives lower-epoch signal | `apply_signal` **409** if `epoch < max_epoch` |
-| 4 | Later `force-carry` on loser | Soft quorum refuses if other already `source=local` (unless `FLUID_FORCE_UNSAFE=1`) |
+| 3 | Peer receives lower-epoch signal | `apply_signal` soft-reject (`step_down_required`); loser `push_loop` schedules step-down |
+| 4 | Later `place --force` on loser | Soft quorum refuses if other already `source=local` (unless `FLUID_FORCE_UNSAFE=1`) |
 
-**Résultat :** no automatic compose down of the loser. Operator runs `where` + release.  
+**Résultat :** loser auto step-downs when auto_adopt/auto_enabled; else grace hint only.  
 **Statut :** OK\*
 
 ---
@@ -96,9 +98,9 @@ compose cleanup if containers up without `running`.
 | 1 | Edit `stacks.jsonc` `carriers`; `POST /reload` (token required) | New list live in `STATE.stacks` |
 | 2 | Old holder may be off-list but still in `held` | Containers keep running; lease unchanged |
 | 3 | `pull-upstream` / `watch-successor` use new carriers only | Off-list peers not probed; may not adopt |
-| 4 | Operator | `migrate` or `force-release` + carry on a listed carrier |
+| 4 | Operator | `place` or `release --force` + place on a listed carrier |
 
-**Résultat :** not auto. Mis-edit of carriers without migrate leaves a “ghost” holder.  
+**Résultat :** not auto. Mis-edit of carriers without place leaves a “ghost” holder.  
 **Statut :** OPS
 
 ---
@@ -111,7 +113,7 @@ compose cleanup if containers up without `running`.
 | 2 | `build_config_xml` with empty/wrong `holder_of` | Wrong folder type risk |
 | 3 | Real holder later carries | Must re-apply continuous; conflict if dual sendonly |
 
-**Résultat :** continuous is **not** gated on lease=`running`. Operator: apply only after carry.  
+**Résultat :** continuous is **not** gated on lease=`running`. Operator: apply only after place.  
 **Statut :** OPS
 
 ---
@@ -120,12 +122,12 @@ compose cleanup if containers up without `running`.
 
 | Step | What runs | Expected |
 |------|-----------|----------|
-| 1 | Missing/wrong `X-Fluid-Token` on POST | `require_mutation_auth` / `check_token` → **401** |
+| 1 | Missing/wrong `X-Fluid-Token` on POST (when token set) | `require_mutation_auth` / `check_token` → **401** |
 | 2 | Endpoints covered | `/hold`, `/release`, `/signal`, `/sync`, `/reload`, `/deploy` |
-| 3 | Empty token in config / env | `check_token` false — all mutations refused |
+| 3 | Empty `FLUID_DEPLOY_TOKEN` in env | `check_token` true — auth disabled (unsecured + warning) |
 | 4 | Divergent tokens across peers | Heartbeat fanout fails; mesh silent |
 
-**Résultat :** fail-closed on auth. Rotate sample token out of repo defaults.  
+**Résultat :** enforced when token set; unsecured-by-design when empty.  
 **Statut :** OK
 
 ---
@@ -136,7 +138,7 @@ compose cleanup if containers up without `running`.
 |------|-----------|----------|
 | 1 | Wall clock jumps forward | Signal / starting age uses wall `time.time()` → may look stale |
 | 2 | `watch-successor` + `confirm_orphan` | Possible false orphan → `action=take` |
-| 3 | If `auto_adopt` → `force-carry` | Soft quorum may still block if another `source=local` reachable |
+| 3 | If `auto_adopt` → `place --force` | Soft quorum may still block if another `source=local` reachable |
 | 4 | Epoch fencing | Stale lower epoch still **409**; fencing independent of clock |
 
 **Résultat :** epoch fencing holds; TTL ages are wall-clock — keep NTP healthy.  
@@ -144,7 +146,7 @@ compose cleanup if containers up without `running`.
 
 ---
 
-## 10. Orphan Docker volume after force-release
+## 10. Orphan Docker volume after release --force
 
 | Step | What runs | Expected |
 |------|-----------|----------|
@@ -157,13 +159,13 @@ compose cleanup if containers up without `running`.
 
 ---
 
-## 11. Auto deploy during manual migrate
+## 11. Auto deploy during manual place
 
 | Step | What runs | Expected |
 |------|-----------|----------|
-| 1 | `fluid_migrate` → `remote-release` then `FLUID_FORCE_UNSAFE=1 fluid_force_carry` | Intentional takeover |
-| 2 | Concurrent `POST /deploy` on a peer | Needs valid token + `auto_enabled`; `run_git_sync` then optional carry |
-| 3 | Deploy peer `force-carry` / carry path | Soft quorum sees migrate node `source=local` → skip (rc 10) |
+| 1 | `fluid_migrate` → `remote-release` then `FLUID_FORCE_UNSAFE=1 fluid_place --force` | Intentional takeover |
+| 2 | Concurrent `POST /deploy` on a peer | Needs valid token + `auto_enabled`; `run_git_sync` then optional place |
+| 3 | Deploy peer `place --force` / place path | Soft quorum sees migrate node `source=local` → skip (rc 10) |
 | 4 | Deploy with git fail | Carry skipped entirely (`git_sync_failed`) |
 
 **Résultat :** reduced dual-writer risk; no global migrate lock.  
@@ -176,9 +178,9 @@ compose cleanup if containers up without `running`.
 | Step | What runs | Expected |
 |------|-----------|----------|
 | 1 | Stale node loads old `held` / low epoch from disk | — |
-| 2 | Pushes `/signal` with old epoch | Peers **409** if `epoch < max_epoch` |
-| 3 | Tries `POST /hold` with old/low epoch | **409** unless same-holder refresh at **current** held epoch |
-| 4 | Operator path | `force-release` locally, then follow current holder / migrate |
+| 2 | Pushes `/signal` with old epoch | Peers soft-reject → local step-down scheduled |
+| 3 | Tries `POST /hold` with old/low epoch as **self** | Grace step-down (200); foreign holder still **409** |
+| 4 | Operator path | `release --force` locally, then follow current holder / place |
 
 **Résultat :** cannot overwrite newer fencing generation.  
 **Statut :** OK
@@ -202,11 +204,11 @@ compose cleanup if containers up without `running`.
 
 | Step | What runs | Expected |
 |------|-----------|----------|
-| 1 | `POST /deploy` → `handle_deploy` → `run_git_sync` fails | Log `REFUSED carry` |
+| 1 | `POST /deploy` → `handle_deploy` → `run_git_sync` fails | Log `REFUSED place` |
 | 2 | `reload_from_disk` still runs | Config mtime reload + successor notify |
-| 3 | Carry branch | **Skipped**; `carry.skipped`, `error=git_sync_failed`, `ok=false` |
+| 3 | Place branch | **Skipped**; `place.skipped` / carry.skipped key, `error=git_sync_failed`, `ok=false` |
 
-**Résultat :** no force-carry on stale code.  
+**Résultat :** no place --force on stale code.  
 **Statut :** OK
 
 ---
@@ -218,7 +220,7 @@ compose cleanup if containers up without `running`.
 | 1 | Compose `restart: unless-stopped` + HEALTHCHECK `GET /health` | Unhealthy visible in `docker ps` |
 | 2 | Bad JSONC mount / crash in `main` | Process exits; Docker backoff restart |
 | 3 | State volume mount | `held` / `max_epoch` survive across restarts (`_load`) |
-| 4 | After fix | API green; leases restored; stacks still need separate carry if down |
+| 4 | After fix | API green; leases restored; stacks still need separate place if down |
 
 **Résultat :** loop diagnosable; lease fencing state survives.  
 **Statut :** OK
@@ -230,9 +232,9 @@ compose cleanup if containers up without `running`.
 | Fix | Path | Verdict |
 |-----|------|---------|
 | Fencing `max_epoch` | `state.json` ← `_save`/`_load` → `hold`/`apply_signal`/`lease_for` → client `mesh_max_epoch` + `POST /hold` | **Verified** (server accepts `epoch > max_epoch` for mesh catch-up) |
-| `auto_adopt` | `fluid.sh watch` → `fluid_watch` → `action=take` → `fluid_force_carry` (hold+compose) | **Verified** (+ soft quorum inside force-carry) |
+| `auto_adopt` | `fluid.sh watch` → `fluid_watch` → `action=take` → `fluid_place --force` (hold+compose) | **Verified** (+ soft quorum inside place --force) |
 | Token 401 | `require_mutation_auth` / `check_token` on hold/release/signal/sync/reload/deploy | **Verified** |
-| Deploy git fail | `handle_deploy`: carry only if `git_ok`; else skip + `ok=false` | **Verified** |
+| Deploy git fail | `handle_deploy`: place only if `git_ok`; else skip + `ok=false` | **Verified** |
 | Pull all carriers | `cmd_pull_upstream` loops all carriers for `source=local` | **Verified** |
 
 ---
@@ -242,7 +244,7 @@ compose cleanup if containers up without `running`.
 | Item | Nature |
 |------|--------|
 | Dual cold-start race | Two nodes may both acquire before heartbeats |
-| No compose auto step-down | Old holder containers keep running after fence loss |
+| Grace step-down | Returning fenced holder: soft-reject + `release --force`/`continuous apply` when auto_adopt/auto_enabled |
 | Wall-clock TTL | NTP jump can false-orphan |
 | Continuous not lease-gated | Syncthing apply before holder ready |
-| Sample deploy token in assets | Rotate in real deploys |
+| Empty `FLUID_DEPLOY_TOKEN` | Auth disabled until set in `assets/.env` |

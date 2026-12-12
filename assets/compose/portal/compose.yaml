@@ -1,5 +1,4 @@
-# Site public kpihx-labs.com — sourced from kpihx-labs/docker-compose.yml (CI-built image).
-# Prefer prebuilt image from LXC (`docker save kpihx-labs-web`) or rebuild from ~/Labs/KpihX-Labs/kpihx-labs.
+# Site public kpihx-labs.com — image from registry/CI (`PORTAL_IMAGE`) or local compose build.
 services:
   web:
     image: ${PORTAL_IMAGE:-kpihx-labs-web}

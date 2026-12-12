@@ -3,6 +3,11 @@
 
 Hot-reloads stacks/infra/fluid.jsonc via mtime poll; chains reload to K successors.
 Deploy endpoint (auto_enabled guard) runs host git sync + optional carry.
+
+Graceful fencing: stale-epoch heartbeats from a returning old holder are soft-rejected
+(HTTP 200 + step_down_required) instead of spamming 409. The fenced node auto
+step-downs compose (and continuous → receive-only) when auto_adopt/auto_enabled.
+Hard 409 remains for hostile low-epoch hold attempts by a non-self holder.
 """
 
 from __future__ import annotations
@@ -11,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -21,20 +27,43 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from window import replication_of, successor_window_k, successors_of
+# Host: scripts/api/app.py → scripts/{core,ops}. Container: flat /app/{app,window}.py
+_HERE = Path(__file__).resolve().parent
+_SCRIPTS_CAND = _HERE.parent
+if (_SCRIPTS_CAND / "core" / "paths.py").is_file():
+    _CORE = _SCRIPTS_CAND / "core"
+    if str(_CORE) not in sys.path:
+        sys.path.insert(0, str(_CORE))
+    from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
+
+    ensure_import_path()
+else:
+    if str(_HERE) not in sys.path:
+        sys.path.insert(0, str(_HERE))
+    ROOT = Path(os.environ.get("FLUID_SKILL_DIR", "/agents/skills/fluid"))
+    SCRIPTS = ROOT / "scripts"
+
+from window import replication_of, successor_window_k, successors_of  # noqa: E402
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
 CONFIG_RELOAD_SERVICE = "__config__"
 MAX_BODY = 1_000_000
 STARTING_TTL_SEC = 180  # lease status=starting older than this → treat as stale
+STEP_DOWN_COOLDOWN_SEC = 60  # debounce repeated grace step-downs per stack
 
 
 class ConflictError(PermissionError):
-    """HTTP 409 — fencing / epoch conflict."""
+    """HTTP 409 — fencing / epoch conflict (hostile / non-grace path)."""
 
     def __init__(self, message: str, *, current_epoch: int = 0):
         super().__init__(message)
         self.current_epoch = current_epoch
+
+
+# service → monotonic time of last scheduled/completed step-down
+_STEP_DOWN_LAST: dict[str, float] = {}
+_STEP_DOWN_LOCK = threading.Lock()
+_STEP_DOWN_INFLIGHT: set[str] = set()
 
 
 def utc_now() -> str:
@@ -362,7 +391,7 @@ class FluidState:
 
     def continuous_status(self, service: str) -> dict[str, Any]:
         st = (self.stacks.get("stacks") or {}).get(service) or {}
-        rep = replication_of(st)
+        rep = replication_of(st, self.cfg)
         if rep["mode"] != "continuous":
             return {
                 "stack": service,
@@ -471,6 +500,42 @@ class FluidState:
                 "source": "none",
             }
 
+    def _grace_stale_payload(
+        self,
+        service: str,
+        *,
+        incoming_epoch: int,
+        max_ep: int,
+        reason: str,
+        sender: str | None = None,
+    ) -> dict[str, Any]:
+        """Soft-reject payload: fencing held, sender should step down / reintegrate."""
+        cur = None
+        with self.lock:
+            if service in self.held:
+                cur = dict(self.held[service])
+            elif service in self.signals:
+                cur = dict(self.signals[service])
+                cur.pop("_recv_mono", None)
+        return {
+            "accepted": False,
+            "service": service,
+            "reason": reason,
+            "action": "step_down_required",
+            "incoming_epoch": incoming_epoch,
+            "max_epoch": max_ep,
+            "current_holder": (cur or {}).get("holder"),
+            "current_epoch": int((cur or {}).get("epoch") or max_ep),
+            "sender": sender,
+            "identity": self.identity,
+            "message": (
+                "stale epoch fenced — do not overwrite mesh; step down local compose "
+                "(receive-only for continuous), then reintegrate with place --force "
+                f"if this node should hold again"
+            ),
+            "reintegrate": f"fluid.sh place --force {service}",
+        }
+
     def apply_signal(self, body: dict[str, Any]) -> dict[str, Any]:
         service = body.get("service") or body.get("stack")
         if not service:
@@ -482,6 +547,7 @@ class FluidState:
         if recipients is not None and not isinstance(recipients, list):
             raise ValueError("recipients must be a list")
         incoming_epoch = int(body.get("epoch") or 0)
+        sender = body.get("holder")
 
         # Config reload chain (existing push channel)
         if service == CONFIG_RELOAD_SERVICE or status == "config_reload":
@@ -497,34 +563,70 @@ class FluidState:
             notify_successor_reload(origin=body.get("holder") or self.identity)
             return {**result, "status": "reloaded"}
 
+        fenced_out_self = False
         with self.lock:
             max_ep = int(self.max_epoch.get(service) or 0)
-            # Refuse any heartbeat strictly below fencing high-water
+            # Stale heartbeat: soft-reject (no state write, no 409 spam)
             if incoming_epoch < max_ep:
-                raise ConflictError(
-                    f"stale signal epoch {incoming_epoch} < max_epoch {max_ep}",
-                    current_epoch=max_ep,
+                print(
+                    f"fluid grace: stale signal refused service={service} "
+                    f"epoch={incoming_epoch} < max_epoch={max_ep} "
+                    f"from={sender or '?'}",
+                    flush=True,
+                )
+                return self._grace_stale_payload(
+                    service,
+                    incoming_epoch=incoming_epoch,
+                    max_ep=max_ep,
+                    reason="stale_epoch",
+                    sender=sender,
                 )
             if service in self.held:
                 local = self.held[service]
                 local_ep = int(local.get("epoch") or 0)
                 if incoming_epoch < local_ep:
-                    raise ConflictError(
-                        f"local hold epoch {local_ep} > signal {incoming_epoch}",
-                        current_epoch=local_ep,
+                    print(
+                        f"fluid grace: signal below local hold service={service} "
+                        f"signal={incoming_epoch} local={local_ep} from={sender or '?'}",
+                        flush=True,
+                    )
+                    return self._grace_stale_payload(
+                        service,
+                        incoming_epoch=incoming_epoch,
+                        max_ep=max(max_ep, local_ep),
+                        reason="below_local_hold",
+                        sender=sender,
                     )
                 if (
                     local.get("holder") != body.get("holder")
                     and incoming_epoch <= local_ep
                 ):
-                    raise ConflictError(
-                        "signal rejected: local hold active",
-                        current_epoch=local_ep,
+                    # Equal epoch from other holder while we hold — soft reject
+                    print(
+                        f"fluid grace: signal rejected local hold active "
+                        f"service={service} local_ep={local_ep} from={sender or '?'}",
+                        flush=True,
                     )
-                # Higher epoch from peer → we are fenced out (lease drop; compose step-down is ops)
+                    return self._grace_stale_payload(
+                        service,
+                        incoming_epoch=incoming_epoch,
+                        max_ep=max(max_ep, local_ep),
+                        reason="local_hold_active",
+                        sender=sender,
+                    )
+                # Higher epoch from peer → we are fenced out
                 if incoming_epoch > local_ep:
+                    was_us = local.get("holder") == self.identity
                     self.held.pop(service, None)
                     self._held_mono.pop(service, None)
+                    if was_us:
+                        fenced_out_self = True
+                        print(
+                            f"fluid grace: fenced out by higher epoch signal "
+                            f"service={service} local={local_ep} peer={incoming_epoch} "
+                            f"from={sender or '?'} — scheduling step-down",
+                            flush=True,
+                        )
 
             rec = {
                 "service": service,
@@ -542,7 +644,15 @@ class FluidState:
             self._save()
             out = dict(rec)
             out.pop("_recv_mono", None)
+            out["accepted"] = True
             out["max_epoch"] = int(self.max_epoch.get(service) or 0)
+
+        if fenced_out_self:
+            schedule_step_down(
+                service, reason="fenced_by_higher_epoch_signal", peer=sender
+            )
+            out["step_down"] = "scheduled"
+            out["action"] = "stepped_down_local"
 
         fanout = []
         if recipients and body.get("fanout", False):
@@ -565,6 +675,8 @@ class FluidState:
         - Same-holder refresh: epoch == current held epoch (starting→running).
         - Acquire/takeover: epoch must be strictly > max_epoch (normally max+1;
           higher allowed when client observed a greater mesh max_epoch).
+        - Returning self with stale epoch: soft step-down (no 409) when
+          auto_adopt/auto_enabled; hard 409 only for foreign hostile holds.
         """
         with self.lock:
             max_ep = int(self.max_epoch.get(service) or 0)
@@ -586,13 +698,38 @@ class FluidState:
                 and new_epoch == cur_epoch
                 and cur_epoch > 0
             )
-            if not is_refresh:
-                if new_epoch <= max_ep:
-                    raise ConflictError(
-                        f"fencing: epoch must be > max_epoch "
-                        f"(got {new_epoch}, max_epoch={max_ep})",
-                        current_epoch=max_ep,
+            if not is_refresh and new_epoch <= max_ep:
+                # Returning old holder (self) → grace; foreign → hard 409
+                if holder == self.identity:
+                    print(
+                        f"fluid grace: hold refused stale epoch for self "
+                        f"service={service} got={new_epoch} max_epoch={max_ep} "
+                        f"— scheduling step-down",
+                        flush=True,
                     )
+                    payload = self._grace_stale_payload(
+                        service,
+                        incoming_epoch=new_epoch,
+                        max_ep=max_ep,
+                        reason="fencing_stale_hold",
+                        sender=holder,
+                    )
+                    # Drop zombie local hold if any
+                    if held and cur_holder == self.identity:
+                        self.held.pop(service, None)
+                        self._held_mono.pop(service, None)
+                        self._save()
+                    schedule_step_down(
+                        service, reason="stale_hold_self", peer=holder
+                    )
+                    payload["status"] = "step_down"
+                    payload["step_down"] = "scheduled"
+                    return payload
+                raise ConflictError(
+                    f"fencing: epoch must be > max_epoch "
+                    f"(got {new_epoch}, max_epoch={max_ep})",
+                    current_epoch=max_ep,
+                )
 
             rec = {
                 "service": service,
@@ -607,6 +744,7 @@ class FluidState:
             self.signals.pop(service, None)
             self._save()
             out = dict(rec)
+            out["accepted"] = True
             out["max_epoch"] = int(self.max_epoch.get(service) or 0)
             return out
 
@@ -645,6 +783,168 @@ def http_json(
         return json.loads(raw) if raw else {}
 
 
+def _skill_fluid_sh() -> Path:
+    skill = Path(
+        os.environ.get("FLUID_SKILL_DIR")
+        or (Path(os.environ.get("FLUID_AGENTS_DIR", "/agents")) / "skills" / "fluid")
+    )
+    return skill / "scripts" / "fluid.sh"
+
+
+def grace_actuation_enabled() -> bool:
+    """Auto compose step-down when mesh should self-heal."""
+    assert STATE is not None
+    return bool(STATE.auto_enabled() or STATE.auto_adopt())
+
+
+def run_step_down(
+    service: str,
+    *,
+    reason: str,
+    peer: str | None = None,
+    force_actuation: bool = False,
+) -> dict[str, Any]:
+    """Graceful demotion: clear lease, compose down, continuous reconcile (receive-only).
+
+    Fencing already dropped the lease when applicable; this stops the old writer
+    containers so the mesh is single-writer again.
+    ``force_actuation`` (remote migrate / explicit POST /step-down) always stops compose.
+    """
+    assert STATE is not None
+    actuate = bool(force_actuation or grace_actuation_enabled())
+    out: dict[str, Any] = {
+        "service": service,
+        "reason": reason,
+        "peer": peer,
+        "identity": STATE.identity,
+        "actuation": actuate,
+    }
+    print(
+        f"fluid grace step-down BEGIN service={service} reason={reason} "
+        f"peer={peer or '-'} actuation={out['actuation']}",
+        flush=True,
+    )
+    # Ensure lease gone locally
+    with STATE.lock:
+        if service in STATE.held:
+            STATE.held.pop(service, None)
+            STATE._held_mono.pop(service, None)
+            STATE.signals.pop(service, None)
+            STATE._save()
+            out["lease"] = "released"
+        else:
+            out["lease"] = "already_clear"
+
+    if not actuate:
+        out["ok"] = True
+        out["compose"] = "skipped_manual_mode"
+        out["hint"] = f"run: fluid.sh release --force {service} && fluid.sh continuous apply"
+        print(
+            f"fluid grace step-down SKIP compose (auto off) service={service} "
+            f"— operator: {out['hint']}",
+            flush=True,
+        )
+        return out
+
+    script = _skill_fluid_sh()
+    if not script.is_file():
+        out["ok"] = False
+        out["error"] = f"missing {script}"
+        print(f"fluid grace step-down FAIL {out['error']}", flush=True)
+        return out
+
+    steps: list[dict[str, Any]] = []
+    # release --force: compose down + lease clear (idempotent)
+    try:
+        r = subprocess.run(
+            ["bash", str(script), "release", "--force", service],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+            env={**os.environ},
+        )
+        steps.append(
+            {
+                "cmd": "release --force",
+                "rc": r.returncode,
+                "out": (r.stdout or "")[-400:],
+                "err": (r.stderr or "")[-200:],
+            }
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        steps.append({"cmd": "release --force", "error": str(e)})
+
+    # Flip continuous folders to receive-only if this node is a successor
+    try:
+        r2 = subprocess.run(
+            ["bash", str(script), "continuous", "apply"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+            env={**os.environ},
+        )
+        steps.append(
+            {
+                "cmd": "continuous apply",
+                "rc": r2.returncode,
+                "out": (r2.stdout or "")[-400:],
+                "err": (r2.stderr or "")[-200:],
+            }
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        steps.append({"cmd": "continuous apply", "error": str(e)})
+
+    out["steps"] = steps
+    out["ok"] = all(
+        s.get("rc", 1) == 0 for s in steps if "rc" in s
+    ) and not any("error" in s and "rc" not in s for s in steps)
+    out["reintegrate"] = f"fluid.sh place --force {service}"
+    print(
+        f"fluid grace step-down END service={service} ok={out['ok']} "
+        f"reintegrate={out['reintegrate']}",
+        flush=True,
+    )
+    return out
+
+
+def schedule_step_down(
+    service: str, *, reason: str, peer: str | None = None
+) -> bool:
+    """Debounced background step-down. Returns False if skipped (cooldown/inflight)."""
+    now = time.time()
+    with _STEP_DOWN_LOCK:
+        if service in _STEP_DOWN_INFLIGHT:
+            print(
+                f"fluid grace step-down skip inflight service={service}",
+                flush=True,
+            )
+            return False
+        last = _STEP_DOWN_LAST.get(service, 0.0)
+        if now - last < STEP_DOWN_COOLDOWN_SEC:
+            print(
+                f"fluid grace step-down skip cooldown service={service} "
+                f"remain={STEP_DOWN_COOLDOWN_SEC - (now - last):.0f}s",
+                flush=True,
+            )
+            return False
+        _STEP_DOWN_INFLIGHT.add(service)
+        _STEP_DOWN_LAST[service] = now
+
+    def _run() -> None:
+        try:
+            run_step_down(service, reason=reason, peer=peer)
+        finally:
+            with _STEP_DOWN_LOCK:
+                _STEP_DOWN_INFLIGHT.discard(service)
+
+    threading.Thread(
+        target=_run, name=f"fluid-stepdown-{service}", daemon=True
+    ).start()
+    return True
+
+
 def signal_fanout(
     *,
     service: str,
@@ -654,7 +954,11 @@ def signal_fanout(
     recipients: list[str],
     origin: str,
 ) -> list[dict[str, Any]]:
-    """POST /signal to each recipient (no nested fanout)."""
+    """POST /signal to each recipient (no nested fanout).
+
+    Soft-reject (accepted=false / step_down_required) and legacy HTTP 409 are
+    reported as grace=True so push_loop can demote a returning old holder.
+    """
     assert STATE is not None
     timeout = STATE.http_timeout()
     results: list[dict[str, Any]] = []
@@ -675,8 +979,53 @@ def signal_fanout(
             results.append({"peer": peer, "ok": False, "error": "no_base"})
             continue
         try:
-            http_json(f"{base}/signal", method="POST", body=payload, timeout=timeout)
-            results.append({"peer": peer, "ok": True})
+            resp = http_json(
+                f"{base}/signal", method="POST", body=payload, timeout=timeout
+            )
+            if resp.get("accepted") is False or resp.get("action") == "step_down_required":
+                results.append(
+                    {
+                        "peer": peer,
+                        "ok": False,
+                        "grace": True,
+                        "action": resp.get("action") or "step_down_required",
+                        "max_epoch": resp.get("max_epoch"),
+                        "reason": resp.get("reason"),
+                        "response": resp,
+                    }
+                )
+            else:
+                results.append({"peer": peer, "ok": True, "response": resp})
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")[:500]
+            parsed: dict[str, Any] = {}
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed = {"error": raw}
+            if e.code == 409:
+                # Legacy peers still return hard 409 — treat as grace for self-heal
+                results.append(
+                    {
+                        "peer": peer,
+                        "ok": False,
+                        "grace": True,
+                        "action": "step_down_required",
+                        "http_code": 409,
+                        "max_epoch": parsed.get("current_epoch")
+                        or parsed.get("max_epoch"),
+                        "error": parsed.get("error") or raw,
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "peer": peer,
+                        "ok": False,
+                        "http_code": e.code,
+                        "error": parsed.get("error") or raw,
+                    }
+                )
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -731,10 +1080,13 @@ def push_loop() -> None:
                 if service == CONFIG_RELOAD_SERVICE:
                     continue
                 holder = rec.get("holder") or STATE.identity
+                # Only the local holder pushes; skip if lease is someone else
+                if holder != STATE.identity:
+                    continue
                 succs = STATE.successors(service, of=holder)
                 if not succs:
                     continue
-                signal_fanout(
+                results = signal_fanout(
                     service=service,
                     holder=holder,
                     epoch=int(rec.get("epoch") or 0),
@@ -742,6 +1094,21 @@ def push_loop() -> None:
                     recipients=succs,
                     origin=STATE.identity,
                 )
+                # Returning old holder: peers soft-reject / 409 → self step-down
+                grace_hits = [r for r in results if r.get("grace")]
+                if grace_hits:
+                    peer = grace_hits[0].get("peer")
+                    print(
+                        f"fluid grace: push rejected as stale service={service} "
+                        f"by={peer} — scheduling step-down "
+                        f"detail={grace_hits[0].get('reason') or grace_hits[0].get('action')}",
+                        flush=True,
+                    )
+                    schedule_step_down(
+                        service,
+                        reason="stale_epoch_rejected_by_peer",
+                        peer=str(peer) if peer else None,
+                    )
             with STATE.lock:
                 for rec in STATE.held.values():
                     if rec.get("holder") == STATE.identity:
@@ -831,7 +1198,7 @@ def run_carry_stacks(stacks: list[str]) -> list[dict[str, Any]]:
     for stack in stacks:
         try:
             r = subprocess.run(
-                ["bash", str(script), "force-carry", stack],
+                ["bash", str(script), "place", "--force", stack],
                 capture_output=True,
                 text=True,
                 timeout=600,
@@ -854,6 +1221,8 @@ def run_carry_stacks(stacks: list[str]) -> list[dict[str, Any]]:
 
 def handle_deploy(body: dict[str, Any]) -> dict[str, Any]:
     assert STATE is not None
+    if not expected_api_token():
+        _warn_auth_disabled("POST /deploy")
     if not STATE.auto_enabled():
         raise PermissionError("auto_enabled=false — refuse remote deploy (manual mode)")
     stacks = body.get("stacks") or STATE.deploy_cfg().get("default_stacks") or ["fluid"]
@@ -878,32 +1247,44 @@ def handle_deploy(body: dict[str, Any]) -> dict[str, Any]:
     elif do_carry and not git_ok:
         out["carry"] = {
             "skipped": True,
-            "reason": "git_sync_failed — force-carry not run",
+            "reason": "git_sync_failed — place --force not run",
         }
         out["error"] = "git_sync_failed"
     out["ok"] = bool(out.get("reload", {}).get("ok", True)) and git_ok
     return out
 
 
+_AUTH_DISABLED_WARNED = False
+
+
 def expected_api_token() -> str:
-    """Shared secret — must be non-empty (env overrides fluid.jsonc deploy.token)."""
-    env = os.environ.get("FLUID_DEPLOY_TOKEN")
-    if env is not None and env.strip() != "":
-        return env.strip()
-    tok = (STATE.deploy_cfg().get("token") if STATE else None) or ""
-    return str(tok).strip()
+    """Shared secret from FLUID_DEPLOY_TOKEN env only (assets/.env) — never fluid.jsonc."""
+    return (os.environ.get("FLUID_DEPLOY_TOKEN") or "").strip()
+
+
+def _warn_auth_disabled(context: str) -> None:
+    global _AUTH_DISABLED_WARNED
+    msg = (
+        f"WARN: FLUID_DEPLOY_TOKEN missing/empty — mutation auth DISABLED ({context}); "
+        "comms are unsecured by design until the token is set in assets/.env"
+    )
+    print(msg, flush=True)
+    _AUTH_DISABLED_WARNED = True
 
 
 def check_token(handler: BaseHTTPRequestHandler) -> bool:
+    """If token configured: require matching X-Fluid-Token. If empty: allow (unsecured)."""
     expected = expected_api_token()
     if not expected:
-        return False  # refuse mutations until token is configured
+        if not _AUTH_DISABLED_WARNED:
+            _warn_auth_disabled("request")
+        return True
     got = handler.headers.get("X-Fluid-Token") or ""
     return got == expected and got != ""
 
 
 def require_mutation_auth(handler: BaseHTTPRequestHandler) -> bool:
-    """All mutating endpoints require a valid shared token (401 if missing/wrong)."""
+    """Mutations: enforce X-Fluid-Token when FLUID_DEPLOY_TOKEN is set; else allow unsecured."""
     return check_token(handler)
 
 
@@ -1009,7 +1390,7 @@ class Handler(BaseHTTPRequestHandler):
             stacks = STATE.stacks.get("stacks") or {}
             items = []
             for name, st in stacks.items():
-                if replication_of(st).get("mode") == "continuous":
+                if replication_of(st, STATE.cfg).get("mode") == "continuous":
                     items.append(STATE.continuous_status(name))
             self._send(
                 200,
@@ -1053,6 +1434,26 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(401, {"error": "invalid token"})
                     return
                 self._send(200, handle_deploy(body))
+                return
+            if path == "/step-down":
+                # Explicit remote demotion (migrate): always actuate compose+lease
+                if not require_mutation_auth(self):
+                    self._send(401, {"error": "invalid token"})
+                    return
+                service = body.get("service") or body.get("stack")
+                if not service:
+                    self._send(400, {"error": "service required"})
+                    return
+                reason = str(body.get("reason") or "remote_step_down")
+                requester = body.get("requester") or body.get("holder")
+                result = run_step_down(
+                    service,
+                    reason=reason,
+                    peer=str(requester) if requester else None,
+                    force_actuation=True,
+                )
+                code = 200 if result.get("ok", False) else 500
+                self._send(code, result)
                 return
             if path == "/signal":
                 if not require_mutation_auth(self):
@@ -1128,7 +1529,7 @@ def main() -> None:
     global STATE
     cfg_path = Path(os.environ.get("FLUID_CONFIG", "/config/fluid.jsonc"))
     stacks_path = Path(os.environ.get("FLUID_STACKS", "/config/stacks.jsonc"))
-    infra_path = Path(os.environ.get("FLUID_INFRA", "/config/infra.json"))
+    infra_path = Path(os.environ.get("FLUID_INFRA", "/config/infras.json"))
     cfg = load_json_file(cfg_path) if cfg_path.exists() else {}
     stacks = load_json_file(stacks_path) if stacks_path.exists() else {"stacks": {}}
     infra = load_json_file(infra_path) if infra_path.exists() else {"infras": {}}
@@ -1158,6 +1559,10 @@ def main() -> None:
         f"reload_poll={STATE.reload_poll_sec()}s",
         flush=True,
     )
+    if not expected_api_token():
+        _warn_auth_disabled("api start")
+    else:
+        print("fluid api mutation auth: enabled (FLUID_DEPLOY_TOKEN set)", flush=True)
     server.serve_forever()
 
 

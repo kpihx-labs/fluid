@@ -6,8 +6,11 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 Environment=FLUID_ROOT=%h/.agents/skills/fluid
-ExecStart=%h/.agents/skills/fluid/scripts/continuous-sync.sh apply
+ExecStart=%h/.agents/skills/fluid/scripts/replication/continuous-sync.sh apply
 Nice=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fluid-continuous
 
 [Install]
 WantedBy=multi-user.target

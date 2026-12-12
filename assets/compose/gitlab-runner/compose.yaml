@@ -1,6 +1,13 @@
-# GitLab Runner — Docker executor on the Fluid carrier (replaces LXC host binary).
-# After first carry: register once with a project/group runner token (glab / GitLab UI).
-# Alternative: host install (gitlab-runner package) — see references/deploy-on-infra.md.
+# GitLab Runner — Docker executor on the Fluid carrier (replicated).
+#
+# Tag contract (prepare only — do not re-register live runners until ops says so):
+#   Exactly ONE GitLab runner tag per host = the infras.json key for that carrier:
+#     node-a | node-b | kpihx-s25
+#   No shared pool tag. Jobs target an infra by listing that tag in .gitlab-ci.yml.
+#
+# After place: fluid.sh setup (or setup runner) → scripts/ops/runner-register.py
+# (FLUID_GITLAB_RUNNER_TOKEN in assets/.env). See references/deploy-on-infra.md §6.
+# Alternative: host install (gitlab-runner package) — same tag rule.
 services:
   gitlab-runner:
     image: gitlab/gitlab-runner:latest
@@ -11,6 +18,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - TZ=${TZ:-Europe/Paris}
+      # Optional hint for register.example.sh (must match assets/infras.json key)
+      - FLUID_RUNNER_TAG=${FLUID_RUNNER_TAG:-}
 
 volumes:
   gitlab_runner_config:

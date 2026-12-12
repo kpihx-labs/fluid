@@ -1,0 +1,115 @@
+# Fluid CI template — docker compose deploy + fluid place
+#
+# Include from an app repo (Stockline / Sapient / …) — do NOT hardcode runner tags:
+#
+#   include:
+#     - project: 'kpihx-labs/skills/fluid'
+#       file: '/assets/ci-templates/docker-compose.yml'
+#
+#   variables:
+#     CI_RUNNER_TAG: "node-a"   # MUST be an assets/infras.json key
+#     FLUID_STACK: "stock-api"            # stacks.jsonc key
+#     COMPOSE_PROJECT: "fluid-stock-api"
+#
+# Chain: push git → pipeline on runner tagged CI_RUNNER_TAG → build/test/deploy
+#         → fluid (fluid.sh place on the same carrier).
+
+variables:
+  CI_RUNNER_TAG: "node-a"
+  FLUID_STACK: ""
+  COMPOSE_PROJECT: ""
+  COMPOSE_FILE: "compose.yaml"
+  # Path inside the job workspace that contains COMPOSE_FILE (app checkout or Fluid compose)
+  COMPOSE_DIR: "."
+  GIT_STRATEGY: fetch
+  FF_NETWORK_PER_BUILD: "true"
+
+stages:
+  - build
+  - test
+  - deploy
+  - place
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - when: never
+
+.build_rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+build:
+  stage: build
+  tags:
+    - $CI_RUNNER_TAG
+  extends: .build_rules
+  script:
+    - |
+      set -euo pipefail
+      test -n "${CI_RUNNER_TAG}"
+      test -n "${COMPOSE_PROJECT}"
+      test -d "${COMPOSE_DIR}"
+      cd "${COMPOSE_DIR}"
+      docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" build
+  interruptible: true
+
+test:
+  stage: test
+  tags:
+    - $CI_RUNNER_TAG
+  extends: .build_rules
+  needs: ["build"]
+  script:
+    - |
+      set -euo pipefail
+      cd "${COMPOSE_DIR}"
+      # Prefer project test target when present; otherwise compose config validate
+      if [ -f Makefile ] && grep -qE '^test:' Makefile; then
+        make test
+      elif docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" config >/dev/null; then
+        echo "OK: compose config valid (no Makefile test target)"
+      fi
+  interruptible: true
+
+deploy:
+  stage: deploy
+  tags:
+    - $CI_RUNNER_TAG
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  needs: ["test"]
+  script:
+    - |
+      set -euo pipefail
+      test -n "${COMPOSE_PROJECT}"
+      cd "${COMPOSE_DIR}"
+      docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d --build --remove-orphans
+      docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" ps
+  environment:
+    name: fluid/${CI_RUNNER_TAG}/${FLUID_STACK}
+  interruptible: false
+
+# After successful deploy on the infra runner: reconcile Fluid lease/placement
+fluid:
+  stage: place
+  tags:
+    - $CI_RUNNER_TAG
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  needs: ["deploy"]
+  script:
+    - |
+      set -euo pipefail
+      test -n "${FLUID_STACK}"
+      F="${FLUID_CLI:-$HOME/.agents/skills/fluid/scripts/cli/fluid.sh}"
+      if [ ! -x "$F" ]; then
+        echo "FAIL: fluid CLI not found at $F — install Fluid skill on the runner host" >&2
+        exit 1
+      fi
+      # Same carrier as CI_RUNNER_TAG (runner registered with that infras.json key)
+      export FLUID_IDENTITY="${FLUID_IDENTITY:-$CI_RUNNER_TAG}"
+      "$F" place --force --yes "${FLUID_STACK}"
+  interruptible: false

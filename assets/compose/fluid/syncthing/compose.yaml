@@ -1,0 +1,24 @@
+# Syncthing for Fluid continuous replication.
+# Paths/GUI come from fluid.jsonc via ensure-syncthing.py env (no invented defaults here).
+# continuous.py writes config.xml into FLUID_SYNCTHING_HOME (= continuous.config_dir).
+services:
+  syncthing:
+    image: syncthing/syncthing:1.27
+    container_name: fluid-syncthing
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PUID: "${PUID:?set by ensure-syncthing}"
+      PGID: "${PGID:?set by ensure-syncthing}"
+      STGUIADDRESS: "${STGUIADDRESS:?set from continuous.gui_addr}"
+    volumes:
+      # Image home = /var/syncthing → config.xml + key.pem / cert.pem live here
+      - ${FLUID_SYNCTHING_HOME:?set from continuous.config_dir}:/var/syncthing
+      # Absolute bind so config.xml paths under continuous.data_root resolve
+      - ${FLUID_DATA_ROOT:?set from continuous.data_root}:${FLUID_DATA_ROOT}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- \"http://$${STGUIADDRESS}/\" >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

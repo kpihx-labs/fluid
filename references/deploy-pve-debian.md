@@ -1,12 +1,34 @@
-# Deploy on node-a
+# Deploy on node-a (machine addendum)
 
-Canonical steps: **`deploy-on-infra.md`**.
-
-Before any carry on this host:
-
-1. Tailscale up as `node-a` (see `assets/infra.json`).
-2. `fluid.sh ready` must pass (MagicDNS + identity).
-3. Publish Fluid API port **7676** on Tailscale (compose maps host:7676).
-4. Carry `fluid` first, then other stacks in `order`.
+**Full procedure:** [`deploy-on-infra.md`](deploy-on-infra.md) (canonical playbook).  
+This file is **host-only**: tools to have ready + gates for `node-a`. Do **not** repeat place/cutover steps here.
 
 **Do not run until KπX says go.**
+
+## Prerequisites — host tools
+
+Install / verify on this machine before following `deploy-on-infra.md`:
+
+| Tool | Why |
+|------|-----|
+| **Docker** + **compose plugin** | Runs every Fluid stack (`compose up` / `fluid.sh place`) |
+| **git** | Skill submodule sync; `fluid.sh deploy` pushes; peer `POST /deploy` pulls |
+| **Tailscale** | P2P underlay (API :7676, MagicDNS, peer discovery via `infras.json`) |
+| **python3** | `fluid.sh` / `p2p.py` / `backup.py` / `validate-assets.py` |
+| **GPG** | Symmetric encrypt of backup archives (`gpg -c`, `FLUID_VAULT_PASSPHRASE`) |
+| **SQLite3** | Online-safe dump for stacks with `backup_spec.method=sqlite-volume` |
+| **rclone** | Upload encrypted backups to the remote in `fluid.jsonc` → `backup.rclone` |
+| **systemd --user** | Timers `fluid-watch` / `fluid-continuous` / `fluid-snapshot@` / `fluid-backup` (installed by `fluid.sh setup` via `place fluid` / `deploy` — see `deploy-on-infra.md` § timers) |
+
+```bash
+docker version && docker compose version
+git --version && python3 --version
+tailscale status
+command -v gpg sqlite3 rclone
+systemctl --user status 2>/dev/null | head -1 || echo "WARN: enable lingering if needed (loginctl enable-linger)"
+```
+
+## This host only
+
+1. Tailscale identity / MagicDNS must match **`node-a`** in `assets/infras.json`.
+2. Then execute **only** [`deploy-on-infra.md`](deploy-on-infra.md) (from-zero: secrets → compose pull/place → go-live). No parallel checklist here.

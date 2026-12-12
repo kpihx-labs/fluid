@@ -1,0 +1,100 @@
+# Sapient AI — mongo + API + WhatsApp bridge + frontend.
+# Images: registry/CI tags or local build. DB is in-stack Mongo (not Fluid postgres).
+services:
+  mongo:
+    image: mongo:7
+    container_name: sapient-mongo
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MONGO_INITDB_DATABASE: ${MONGODB_DATABASE:-sapient}
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - sapient
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+
+  api:
+    image: ${SAPIENT_API_IMAGE:-sapient-ai-api}
+    container_name: sapient-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongo:27017/${MONGODB_DATABASE:-sapient}}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-sapient}
+      SAPIENT_WA_URL: ${SAPIENT_WA_URL:-http://wa-bridge:3001}
+      SAPIENT_FRONTEND_URL: ${SAPIENT_FRONTEND_URL:-https://sapient-ai.kpihx-labs.com}
+    depends_on:
+      mongo:
+        condition: service_healthy
+    networks:
+      - proxy
+      - sapient
+    volumes:
+      - wa_session:/app/wa-state
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.sapient.rule=Host(`sapient-api.kpihx-labs.com`)"
+      - "traefik.http.routers.sapient.entrypoints=websecure"
+      - "traefik.http.routers.sapient.tls=true"
+      - "traefik.http.routers.sapient.tls.certresolver=myresolver"
+      - "traefik.http.routers.sapient.middlewares=sapient-headers"
+      - "traefik.http.services.sapient.loadbalancer.server.port=8000"
+      - "traefik.http.middlewares.sapient-headers.headers.browserxssfilter=true"
+      - "traefik.http.middlewares.sapient-headers.headers.contenttypenosniff=true"
+
+  wa-bridge:
+    image: ${SAPIENT_WA_IMAGE:-sapient-ai-wa-bridge}
+    container_name: sapient-wa-bridge
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SAPIENT_API_URL: ${SAPIENT_API_URL:-http://api:8000}
+      WA_BRIDGE_PORT: ${WA_BRIDGE_PORT:-3001}
+      WA_AUTH_PATH: ${WA_AUTH_PATH:-/app/wa-state}
+    depends_on:
+      - api
+    networks:
+      - proxy
+      - sapient
+    volumes:
+      - wa_session:/app/wa-state
+
+  frontend:
+    image: ${SAPIENT_FRONTEND_IMAGE:-sapient-ai-frontend}
+    container_name: sapient-frontend
+    restart: unless-stopped
+    depends_on:
+      - api
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.sapient-frontend.rule=Host(`sapient-ai.kpihx-labs.com`)"
+      - "traefik.http.routers.sapient-frontend.entrypoints=websecure"
+      - "traefik.http.routers.sapient-frontend.tls=true"
+      - "traefik.http.routers.sapient-frontend.tls.certresolver=myresolver"
+      - "traefik.http.services.sapient-frontend.loadbalancer.server.port=80"
+
+volumes:
+  mongo_data:
+  wa_session:
+
+networks:
+  proxy:
+    external: true
+  sapient:
+    name: fluid-sapient
+    driver: bridge

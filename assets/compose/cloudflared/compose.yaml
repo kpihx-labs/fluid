@@ -1,4 +1,8 @@
-# Sourced from Portainer stack "ingress" (/data/compose/6).
+# Cloudflare Tunnel connector — placement=replicated (one connector per carrier).
+# Same CF_TUNNEL_TOKEN on every replica; Cloudflare load-balances healthy connectors.
+# Ingress (Zero Trust, live SOT): https://traefik:443 noTLSVerify on Docker network `proxy`
+# (co-locate with Traefik). See k-cloudflare/references/tunnel-ingress-traefik.md.
+# Image is minimal (no shell) — health is Docker "running" via stacks.jsonc health.type=docker.
 services:
   cloudflared:
     image: cloudflare/cloudflared:latest

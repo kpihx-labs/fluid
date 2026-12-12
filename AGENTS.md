@@ -1,34 +1,232 @@
 # Fluid — agent doctrine
 
-Skill without `k-` prefix. P2P placement of critical stacks; carriers never include
-`kpihx-dockerhost`.
+Skill without `k-` prefix. P2P placement of critical stacks on declared carriers only
+(`stacks.jsonc` → `carriers`).
+
+## Never delete config lines without understanding — GRAVÉ (INVIOLABLE)
+
+Applies to **every** edit of Fluid assets (compose, systemd, jsonc, labels, Traefik
+`command:` / routers, cloudflared, env examples) and scripts that encode operational
+contracts.
+
+1. **Chaque ligne a (eu) une raison.** Redirects HTTPS, resolvers DNS (`10.10.10.10`),
+   labels `wildcard-certs`, ports publiés (`8080`), carriers (`kpihx-s25`), backup
+   specs, health ports — **ne pas supprimer** parce qu’un agent « préfère » un autre
+   modèle (ex. inventer `HTTP → traefik:80` alors que le tunnel live pointe ailleurs).
+2. **Si tu ne connais pas le rôle d’une ligne : ne la touche pas.** Lis le contexte
+   (skill voisin `k-cloudflare`, compose historique, commentaire local), ou **demande**.
+   Ignorance ≠ licence de purge.
+3. **Changement hors scope = interdiction.** Pour une bascule Traefik replicated, seuls
+   les ajouts strictement nécessaires (ex. `placement`, healthcheck compose **en plus**,
+   ensure edge) sont autorisés. Pas de rewrite du `command:` / labels « pour faire
+   propre ».
+4. **Vérifier le monde réel avant d’écrire une doc de routage.** Ingress Cloudflare :
+   lire la config live (API tunnel / `k-cloudflare` → `references/tunnel-ingress-traefik.md`)
+   — **ne jamais** recopier une phrase de `deploy-on-infra.md` si elle contredit le live.
+5. **Aucun `git revert` comme excuse pour reconstruire à l’aveugle.** Remettre
+   explicitement ce qui a été retiré à tort, ligne par ligne, sans écraser le travail
+   strictement nécessaire à la feature en cours.
+
+## Absolute cleanliness (ACID-inspired) — GRAVÉ
+
+Applies to **every** Fluid command without exception (git-style groups, zero aliases):
+`ready`, `status`, `where`, `place` (`--soft`/`--force`/`adopt`/`hold`/`all`),
+`release` (`--force`/`all`), `watch`, `auto`, `deploy`, `setup`, `ci`, `reload`,
+`snapshot`, `continuous`, `backup`.
+
+Inspired by database ACID. Zero bricolage, zero bypass, zero « on s’en fout des
+anciennes infra » — every peer in `carriers` stays synchronized and respected.
+
+1. **No debris (Durability of cleanliness)**  
+   No command may leave leftovers: no dual-node running compose for a
+   `single-writer` stack, no orphan leases, no orphan volumes, no abandoned
+   temp/partial files (e.g. snapshot `*.partial` left only on explicit failure
+   paths that refuse to promote).
+
+2. **Transactional / atomic (Atomicity)**  
+   Any placement or destructive action is all-or-nothing. Either the whole
+   sequence succeeds, or everything already done locally is **rolled back**
+   (`fluid_rollback_local`: compose down + force-clear lease).
+
+3. **Prerequisites fail-closed (Consistency)**  
+   No destructive or placement step starts if a prior step failed: remote
+   step-down/release, hold, git sync, peer verification, pull-upstream soft
+   quorum. Example: `place` never acquires locally if remote `/step-down` failed
+   without HITL (or aborts when HITL refuses).
+
+4. **Post-action verification (Isolation of truth)**  
+   After every command that mutates a stack’s placement/lease, confirm
+   **compose↔lease alignment** across concerned peers (`p2p.py mesh-align`).
+   Misalignment → fail + rollback (or last-resort remote step-down, then fail).
+
+5. **Unreachable = dirty / unknown**  
+   A peer that cannot be probed is **never** treated as clean.
+   `fluid_verify_peer_clean` / mesh probes use three outcomes:
+   - **0** — clean (no `source=local` hold)
+   - **1** — dirty (local hold still present)
+   - **2** — unknown (unreachable / no base) → treated as failure like dirty  
+   Bug fixed: previously unreachable could look “clean”; unknown is now distinct.
+   `mesh-align` fails on any unreachable carrier unless
+   `FLUID_MESH_ALLOW_UNREACHABLE=1` (explicit ops escape — still logged).
+
+6. **No workarounds**  
+   No skipping mesh checks to “save time”, no carrying over a live remote writer
+   without an explicit successful remote step-down (`place`) or documented
+   HITL / `FLUID_HITL_YES=1` / `FLUID_FORCE_UNSAFE=1` path that still gets
+   post-verified (`place` always mesh-aligns; misalign → rollback).
+
+Helpers: `fluid_place`, `fluid_hitl_confirm`, `fluid_rollback_local`,
+`fluid_acquire_transactional`, `fluid_mesh_align`, `fluid_verify_peer_clean`,
+`fluid_sweep_zombies` in `scripts/core/lib.sh`; peer actuation via `POST /step-down`.
+Decision logic: `scripts/ops/zombie_guard.py` (tested).
+
+## Selective human confirmation (HITL) — GRAVÉ
+
+Applies to **all** Fluid commands (including `place` and every group), not only
+placement.
+
+1. **Interactive confirmation ONLY in critical cases**  
+   Typically: another node is detected taking or already holding the stack
+   (holder conflict during execution), or any situation that risks a
+   **double writer**. Show a clear summary (stack, peers, epochs, intended
+   compose/lease actions) and require an explicit operator yes before
+   continuing.
+
+2. **No confirmation when automatic or conflict-free**  
+   Timers, `watch` auto-adopt, deploy broadcast, routine place/release without
+   conflicting remote holder: **execute directly**. Log every step transparently
+   (syslog + stdout). Never block automation for a noop confirm.
+
+3. **Never silent on conflict**  
+   If a conflict appears mid-flight, stop the silent path, surface the cause,
+   ask HITL (or fail closed in non-TTY / non-interactive contexts unless the
+   operator explicitly opted into an unsafe override documented in code).
+
+## Zombie compose guarantee — INVIOLABLE
+
+**No resource waste.** A `single-writer` stack whose lease is not active on this
+node (other holder, signal-only view, expired, or absent) **must** have its
+compose stopped here — no exception, no waiting for manual `release --force`.
+
+- Enforced every `fluid.sh watch` cycle (timer `fluid-watch` ≈ `sync.watch_sec`):
+  1. `fluid_sweep_zombies` **before** take/wait
+  2. orphan take/wait as configured
+  3. `fluid_sweep_zombies` **again** after decisions
+- Stop path: `compose down` + force-clear any ghost local lease; logged as
+  `ZOMBIE GUARANTEE`.
+- Grace step-down (`run_step_down` / `POST /step-down`) already runs
+  `release --force` (compose + lease) when a returning old holder is fenced —
+  the watch sweep covers leftovers if that path was missed.
+- `replicated` stacks (e.g. `fluid`, **`traefik`**, `cloudflared`) are never auto-stopped by the sweep.
+- Public edge heal: every `watch` also runs `fluid_ensure_edge_replicas` (compose up Traefik/cloudflared if down on this carrier) — even when `auto_enabled=false`.
+- Test: `test/test_zombie_guard.py` (scenario A loses → B takes → A returns); edge: `test/test_edge_resilience.py`.
 
 ## K successors + replication
 
 - Default window: **`sync.successor_window_k = 1`** (`FLUID_SUCCESSOR_WINDOW_K`).
 - Holder heartbeats to the next **K** peers; first living in window may relay.
 - **Fencing:** acquire via `GET /leases/{stack}` then hold with `epoch > server`;
-  server **409** on stale epoch. Signals with lower epoch rejected.
-- **`sync.auto_adopt`** default **false** — when true, `watch` → `fluid_carry` on take.
-- **`deploy.token`** mandatory non-empty shared secret on all mutations.
+  soft-reject + grace step-down on stale self; **409** on foreign hostile hold.
+- **`sync.auto_adopt`** — when true, `watch` → transactional `place --force --yes` on take.
+- **`FLUID_DEPLOY_TOKEN`** in `assets/.env` only (never `fluid.jsonc`). When set: required on all mutations via `X-Fluid-Token`. When absent/empty: auth **disabled**, comms unsecured (warning logged).
 - Replication: `snapshot` | `native` | `continuous` (Syncthing sendonly→receiveonly).
 
-Full protocol: `references/multi-node-failover.md`.
+Full protocol: `references/multi-node-failover.md`.  
+Deploy steps: `references/deploy-on-infra.md` (canonical from-zero) · `references/deploy-pve-debian.md` (host addendum only).  
+Proof scenarios: `references/scenario-proof.md`.
 
 ## Defaults (shipped)
 
 | Knob | Default |
 |------|---------|
 | `sync.successor_window_k` | `1` |
-| `sync.auto_adopt` | `false` |
+| `sync.auto_adopt` | (see `assets/fluid.jsonc`) |
 | `sync.heartbeat_sec` | `15` |
 | `sync.ttl_sec` | `45` |
 | `sync.auto_enabled` | `true` |
-| `snapshot.interval_sec` / `keep` | `300` / `3` |
-| `continuous.resync_interval_sec` | `30` |
-| `deploy.token` | non-empty sample — **rotate** |
+| `snapshot.interval_sec` / `keep` | (see `assets/fluid.jsonc`) |
+| `continuous.resync_interval_sec` | (see `assets/fluid.jsonc`) |
+| `setup.*` OnBoot/Accuracy | (see `assets/fluid.jsonc` — no hardcoded timer boot values in scripts) |
+| `assets/.env` → `FLUID_DEPLOY_TOKEN` / `FLUID_VAULT_PASSPHRASE` | secrets only — empty deploy token = unsecured auth |
+
+## Scripts layout (subpackages)
+
+| Dir | Role |
+|-----|------|
+| `scripts/cli/` | `fluid.sh` dispatcher (canonical entry; `scripts/fluid.sh` is a thin shim) |
+| `scripts/core/` | `lib.sh`, `logging.sh`, `fluid_logging.py`, `paths.py` |
+| `scripts/api/` | Peer HTTP API (`app.py`) — Docker build copies into the fluid image |
+| `scripts/replication/` | snapshot + continuous Syncthing |
+| `scripts/backup/` | `backup.py` |
+| `scripts/ops/` | `setup.py`, `runner-register.py`, `ci_tool.py`, `ensure-syncthing.py`, `p2p.py`, `window.py`, `zombie_guard.py` |
+| `scripts/validate/` | `validate-assets.py` |
+| `assets/ci-templates/` | Shared GitLab CI includes (`docker-compose.yml`) |
+
+Python modules bootstrap via `scripts/core/paths.py` (`ensure_import_path`).
+
+## Sync rule (commands ↔ timers ↔ static files) — GRAVÉ
+
+What **CLI commands** do, what **systemd --user timers** run automatically, and what
+**static manifests** declare (`fluid.jsonc` / `stacks.jsonc` / `infras.json` /
+`assets/systemd/*` / `.env`) **must always match**.
+
+1. **Sole installer:** `fluid.sh setup` (`scripts/ops/setup.py`) is the **only** path that
+   installs timers + Syncthing + GitLab runner register. `place fluid`, `deploy`, and
+   `backup schedule` call it once — no second `ensure-syncthing`, no parallel writers.
+   Runner-only: `fluid.sh setup runner` → same `runner-register.py`.
+2. **JSONC is the source of truth:** intervals, paths, OnBootSec/AccuracySec live in
+   `fluid.jsonc` (`sync.*`, `continuous.*`, `snapshot.*`, `backup.*`, `setup.*`). Scripts
+   **read** them; they **must not invent defaults**. Missing key → fail with a clear
+   message. Runner **tag** = `infras.json` key (never invented in scripts).
+3. **Timer bodies = CLI bodies:** e.g. `fluid-watch.timer` → `fluid.sh watch`;
+   `fluid-continuous.timer` → continuous reconcile; `fluid-snapshot@NAME` →
+   `fluid.sh snapshot NAME`; `fluid-backup.timer` → `fluid.sh backup all`. Changing
+   behavior in a script without updating the unit (or vice versa) is a bug.
+4. **Stacks drive enablement:** which `fluid-snapshot@*` instances and whether Syncthing
+   is required come from `stacks.jsonc` (`replication.mode`), not from hardcoded lists
+   in shell. CI contracts come from `stacks.jsonc` `ci{}` + `assets/ci-templates/`.
+
+## GitLab Runner × Fluid CI — GRAVÉ
+
+```text
+git push → GitLab pipeline → job tags: [$CI_RUNNER_TAG]
+        → runner registered with --tag-list = infras.json key
+        → docker compose build / test / deploy
+        → job `fluid` → fluid.sh place --force --yes $FLUID_STACK
+```
+
+| Layer | Source of truth |
+|-------|-----------------|
+| Runner tag | `assets/infras.json` key (= local identity) |
+| Register | `fluid.sh setup` → `scripts/ops/runner-register.py` · token `FLUID_GITLAB_RUNNER_TOKEN` |
+| CI template | `assets/ci-templates/docker-compose.yml` (variable tag only) |
+| Stack CI meta | `stacks.jsonc` → `ci.fluid_stack` / `default_infra` / `template` |
+| Validate | `fluid.sh ci validate` |
+
+Do **not** hardcode shared pool tags. Do **not** edit Pro/ app `.gitlab-ci.yml` from this skill until an explicit migration pass.
 
 ## Manual-first
 
-Prefer `migrate` / `force-carry` with `auto_adopt=false`. Do **not** deploy to
-pve-debian until explicit green light.
+Prefer `place` / `place --force` under the ACID rules above. Do **not** deploy to
+pve-debian until explicit green light (see `references/deploy-pve-debian.md`).
+
+## Tests
+
+All unit tests live in **`test/`** at the skill root (`test/test_*.py`). Run via
+`make test` or `make check` (validate-assets + tests). Do not put tests under
+`scripts/`.
+
+## Command map (canonical — zero aliases)
+
+| Intent | Command |
+|--------|---------|
+| Place stack here | `place <stack>` |
+| Soft place (skip if upstream) | `place --soft <stack>` |
+| Fencing place | `place --force <stack>` |
+| Place all / adopt / hold | `place all` · `place adopt` · `place hold` |
+| Release | `release <stack> [--force]` · `release all` |
+| Orphan take (auto) | `watch` + `auto_adopt` |
+| Status / health | `status` · `status <stack\|all>` · `status peers\|leases\|auto` |
+| Mesh / auto / fleet | `where` · `auto` · `deploy` · `setup` · `reload` |
+| CI contracts | `ci validate` · `ci list` · `ci render` |
+| Data | `snapshot` · `continuous` · `backup` |

@@ -10,6 +10,17 @@ Doctrine (documented choice):
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path as _Path
+
+_CORE = _Path(__file__).resolve().parents[1] / "core"
+if str(_CORE) not in sys.path:
+    sys.path.insert(0, str(_CORE))
+from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
+
+ensure_import_path()
+
+
 import argparse
 import hashlib
 import json
@@ -25,10 +36,10 @@ from pathlib import Path
 from typing import Any
 from xml.dom import minidom
 
+import fluid_logging as fluidlog
 from window import replication_of, successor_window_k, successors_of
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def utc_now() -> str:
@@ -56,27 +67,46 @@ def load_stacks() -> dict[str, Any]:
 
 
 def load_infra() -> dict[str, Any]:
-    p = Path(os.environ.get("FLUID_INFRA", ROOT / "assets" / "infra.json"))
+    p = Path(os.environ.get("FLUID_INFRA", ROOT / "assets" / "infras.json"))
     if p.suffix == ".jsonc":
         return parse_jsonc(p)
     return json.loads(p.read_text(encoding="utf-8"))
 
 
 def continuous_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
-    c = cfg.get("continuous") or {}
+    c = cfg.get("continuous")
+    if not isinstance(c, dict):
+        raise SystemExit("FAIL: fluid.jsonc missing continuous section")
+    required = (
+        "resync_interval_sec",
+        "config_dir",
+        "status_dir",
+        "data_root",
+        "listen_addr",
+        "gui_addr",
+    )
+    for key in required:
+        if key not in c or c[key] in (None, ""):
+            raise SystemExit(
+                f"FAIL: fluid.jsonc continuous.{key} required (no invented default)"
+            )
     return {
-        "resync_interval_sec": int(c.get("resync_interval_sec") or 30),
-        "config_dir": str(c.get("config_dir") or "$HOME/.local/share/fluid/syncthing"),
-        "status_dir": str(c.get("status_dir") or "$HOME/.local/share/fluid/continuous"),
-        "listen_addr": str(c.get("listen_addr") or "tcp://0.0.0.0:22000"),
-        "gui_addr": str(c.get("gui_addr") or "127.0.0.1:8384"),
+        "resync_interval_sec": int(c["resync_interval_sec"]),
+        "config_dir": str(c["config_dir"]),
+        "status_dir": str(c["status_dir"]),
+        "data_root": str(c["data_root"]),
+        "listen_addr": str(c["listen_addr"]),
+        "gui_addr": str(c["gui_addr"]),
     }
 
 
-def continuous_stacks(stacks: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def continuous_stacks(
+    stacks: dict[str, Any],
+    fluid_cfg: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for name, st in (stacks.get("stacks") or {}).items():
-        rep = replication_of(st)
+        rep = replication_of(st, fluid_cfg)
         if rep["mode"] != "continuous":
             continue
         out[name] = {"stack": st, "replication": rep}
@@ -86,7 +116,7 @@ def continuous_stacks(stacks: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def device_id_for(name: str) -> str:
     """Deterministic placeholder device ID (Syncthing-shaped base32).
 
-    Real deployments replace via `syncthing -generate` / existing device ID file.
+    Local identity prefers the real ID from an existing config.xml / cert when present.
     Format: 56 chars of Crockford base32-ish from sha256 (valid XML length).
     """
     alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
@@ -96,8 +126,27 @@ def device_id_for(name: str) -> str:
         chars.append(alphabet[b % 32])
         if len(chars) >= 56:
             break
-    # Syncthing IDs are usually 56 chars in 8 groups — we emit ungrouped 56
     return "".join(chars[:56])
+
+
+def local_device_id_from_home(home: Path) -> str | None:
+    """Read this peer's Syncthing device ID from an existing config if any."""
+    cfg_path = home / "config.xml"
+    if not cfg_path.is_file():
+        return None
+    try:
+        root = ET.parse(cfg_path).getroot()
+    except ET.ParseError:
+        return None
+    # Prefer <device> that matches folder introducer / first device with name
+    for dev in root.findall("device"):
+        did = (dev.get("id") or "").strip()
+        if did and len(did.replace("-", "")) >= 40:
+            # Syncthing local device is usually listed; use first long id as fallback
+            name = (dev.get("name") or "").strip()
+            if name:
+                return did.replace("-", "")[:56] if "-" in did else did
+    return None
 
 
 def peer_host(infra: dict[str, Any], name: str) -> str | None:
@@ -149,7 +198,7 @@ def build_config_xml(
     """Build Syncthing configuration element + meta for status."""
     cc = continuous_cfg(cfg)
     k = successor_window_k(cfg)
-    cont = continuous_stacks(stacks)
+    cont = continuous_stacks(stacks, cfg)
     default_interval = cc["resync_interval_sec"]
 
     # Devices: self + every peer that appears as holder or in any K window
@@ -182,10 +231,15 @@ def build_config_xml(
             needed.add(name)
 
     configuration = ET.Element("configuration", version="37")
+    home = expand_path(cc["config_dir"])
+    real_local = local_device_id_from_home(home)
 
     # Devices
     for peer in sorted(needed):
-        did = device_id_for(peer)
+        if peer == identity and real_local:
+            did = real_local
+        else:
+            did = device_id_for(peer)
         host = peer_host(infra, peer)
         dev = ET.SubElement(
             configuration,
@@ -206,7 +260,7 @@ def build_config_xml(
         ET.SubElement(dev, "paused").text = "false"
         ET.SubElement(dev, "autoAcceptFolders").text = "false"
 
-    my_id = device_id_for(identity)
+    my_id = real_local or device_id_for(identity)
 
     # Folders
     for name, info in cont.items():
@@ -227,10 +281,8 @@ def build_config_xml(
         interval = int(rep.get("interval_sec") or default_interval)
         try:
             path = resolve_data_path(name, st, rep)
-        except ValueError:
-            path = expand_path(
-                str(rep.get("data_path") or f"$HOME/.local/share/fluid/data/{name}")
-            )
+        except ValueError as exc:
+            raise SystemExit(f"FAIL: {exc}") from exc
 
         ftype = "sendonly" if i_am_holder else "receiveonly"
         shared_with = [holder, *window]
@@ -363,7 +415,7 @@ def probe_syncthing(
 def cmd_render(args: argparse.Namespace) -> int:
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
     holder_of: dict[str, str | None] = {}
-    for name in continuous_stacks(stacks):
+    for name in continuous_stacks(stacks, cfg):
         holder_of[name] = args.holder or args.identity
     root, meta = build_config_xml(
         identity=args.identity,
@@ -395,7 +447,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     config_dir.mkdir(parents=True, exist_ok=True)
     status_dir.mkdir(parents=True, exist_ok=True)
 
-    cont = continuous_stacks(stacks)
+    cont = continuous_stacks(stacks, cfg)
     if not cont:
         print(json.dumps({"ok": True, "stacks": [], "note": "no continuous stacks"}))
         return 0
@@ -494,7 +546,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     gui = cc["gui_addr"]
     apikey = hashlib.sha256(f"fluid-gui:{args.identity}".encode()).hexdigest()[:32]
 
-    names = [args.stack] if args.stack else list(continuous_stacks(stacks))
+    names = [args.stack] if args.stack else list(continuous_stacks(stacks, cfg))
     report = []
     for name in names:
         path = status_dir / f"{name}.json"
@@ -543,7 +595,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_list(args: argparse.Namespace) -> int:
     stacks = load_stacks()
     cfg = load_cfg()
-    cont = continuous_stacks(stacks)
+    cont = continuous_stacks(stacks, cfg)
     rows = []
     for name, info in cont.items():
         rep = info["replication"]
@@ -585,7 +637,21 @@ def main() -> None:
     s.set_defaults(func=cmd_status)
 
     args = p.parse_args()
-    raise SystemExit(args.func(args))
+    argv = [args.cmd] + [a for a in sys.argv[2:]]
+    fluidlog.session_start("continuous.py", argv)
+    fluidlog.step("continuous cmd=%s", args.cmd)
+    try:
+        rc = int(args.func(args))
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        fluidlog.session_end(code)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        fluidlog.fail(f"unhandled: {exc}", rc=1)
+        fluidlog.session_end(1)
+        raise
+    fluidlog.session_end(rc)
+    raise SystemExit(rc)
 
 
 if __name__ == "__main__":

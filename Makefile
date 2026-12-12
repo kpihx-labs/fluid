@@ -1,22 +1,32 @@
 .DEFAULT_GOAL := help
 SHELL := /bin/zsh
 
-.PHONY: help status check stack-check push
+.PHONY: help status check stack-check test push
+
+F := scripts/cli/fluid.sh
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
 status: ## fluid.sh status
-	@bash scripts/fluid.sh status
+	@bash $(F) status
 
-check: ## Validate jsonc/json + scripts executable
-	@bash scripts/fluid.sh status >/dev/null
-	@test -x scripts/fluid.sh
-	@chmod +x scripts/p2p.py
-	@python3 scripts/validate-assets.py
+check: ## Validate assets + run all tests under test/
+	@bash $(F) status >/dev/null
+	@test -x $(F)
+	@chmod +x scripts/ops/p2p.py scripts/cli/fluid.sh
+	@python3 scripts/validate/validate-assets.py
+	@$(MAKE) test
 
-stack-check: ## fluid.sh check STACK=…
-	@bash scripts/fluid.sh check "$(STACK)"
+test: ## Run unit tests in test/
+	@python3 test/test_zombie_guard.py
+	@python3 test/test_k_window.py
+	@python3 test/test_continuous_config.py
+	@python3 test/test_edge_resilience.py
+	@python3 test/test_ci_tool.py
+
+stack-check: ## fluid.sh status STACK=… (health of one stack)
+	@bash $(F) status "$(STACK)"
 
 push: ## Push main → gitlab then github (never origin)
 	@branch="$$(git branch --show-current)"; \

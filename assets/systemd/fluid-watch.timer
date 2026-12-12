@@ -1,0 +1,13 @@
+[Unit]
+Description=Timer: Fluid orphan watch (interval from fluid.jsonc sync.watch_sec — default 5s)
+
+[Timer]
+# Placeholder; `fluid.sh timers` / carry fluid / deploy rewrites OnUnitActiveSec from fluid.jsonc
+OnBootSec=30s
+OnUnitActiveSec=5s
+AccuracySec=1s
+Persistent=true
+Unit=fluid-watch.service
+
+[Install]
+WantedBy=timers.target

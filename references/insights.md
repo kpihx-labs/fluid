@@ -1,21 +1,30 @@
 # Fluid — insights
 
 - **Naming:** skill is `fluid` (no `k-` prefix) — deliberate exception; only `explore` shares that pattern.
-- **P2P:** each peer runs stack `fluid` (API :7676, `network_mode: host`). Heartbeat 15s → **K successors** (`successor_window_k`, default 1); TTL 45s; epoch fencing. Config: `fluid.jsonc` + `infra.json`.
-- **K-window:** first living peer in the holder’s window relays; farther peers wait (`closer_successor_alive`). Logic: `scripts/window.py` + `test_k_window.py`.
-- **Replication:** `snapshot` (default rsync, keep 3, 5 min) | `native` | `continuous` (Syncthing sendonly→receiveonly on `data_path`, 30s). Timers: `fluid-snapshot@.timer`, `fluid-continuous.timer`. API: `GET /continuous/{stack}`.
+- **P2P:** each peer runs stack `fluid` (API :7676, `network_mode: host`). Heartbeat 15s → **K successors** (`successor_window_k`, default 1); TTL 45s; epoch fencing. Stale returning holder → soft-reject + **grace step-down** (`release --force` + `continuous apply`) when auto_adopt/auto_enabled; hard 409 only for foreign hostile hold. Config: `fluid.jsonc` + `infras.json`.
+- **K-window:** first living peer in the holder’s window relays; farther peers wait (`closer_successor_alive`). Logic: `scripts/ops/window.py` + `test/test_k_window.py`.
+- **Replication:** `snapshot` | `native` | `continuous` (Syncthing sendonly→receiveonly on `data_path`). Intervals/keep from `fluid.jsonc` / stack blocks — no invented script defaults. Timers: `fluid-snapshot@.timer`, `fluid-continuous.timer`, **`fluid-watch.timer`**, `fluid-backup.timer`. **Sole installer:** `fluid.sh setup` (`setup.py`); `place fluid` / `deploy` / `backup schedule` call it once. API: `GET /continuous/{stack}`.
+- **Setup sync rule (2026-12-12):** commands ↔ timers ↔ JSONC/static units must match (`AGENTS.md`). Removed duplicate ensure-syncthing from `install-timers`, `continuous apply`, `fluid_install_timers` double-call; `install-timers.py` deleted; `backup schedule` → `ops/setup.py`.
+- **Scripts subpackages (2026-12-12):** `cli/` `core/` `api/` `replication/` `backup/` `ops/` `validate/`. API moved from `assets/compose/fluid/server/` → `scripts/api/`; duplicate `server/window.py` removed.
 - **Continuous choices:** one Syncthing home per peer; holder sendonly / window receiveonly; nextcloud is the live example; generic `files` template in stacks.jsonc comments.
 - **Hot reload:** mtime poll (`reload_poll_sec`) reloads stacks/infra/fluid.jsonc in-process; chains `__config__` signal to fluid K-window. No container restart.
 - **Deploy:** `fluid.sh deploy` = git push remotes + `POST /deploy` to peers; target refuses if `auto_enabled=false`. Mounts `~/.agents` for git pull inside API.
-- **Manual-first CLI:** `migrate` / `force-carry` / `auto on|off` / `reload` / `where` / `leases`.
+- **Manual-first CLI:** git-style groups, **zero aliases** — `place` / `release` / `status` / `watch` / `auto` / `deploy` / … HITL only on real holder conflict (`fluid_hitl_confirm`). `watch` sweeps zombies twice/cycle + `place --force --yes` on auto_adopt.
+- **CLI compaction (2026-12-12):** removed carry/migrate/force-carry/up/force-release/down/unhold/check/sync/peers/leases as top-level names; `status` absorbs check/peers/leases; `place adopt|hold|all` absorb adopt/hold/place-all.
+- **Replication fix (2026-12-12):** snapshot-push crashed under `set -e` because `df` ran on missing `snapshot.root` before `mkdir` — timers looped exit 1. Also skip android successors for volume rsync. Syncthing: `ensure-syncthing.py` + compose `fluid-syncthing`; nextcloud data is host bind matching `data_path`.
 - **UI:** `fluid.kpihx-labs.com` on by default (`ui.enabled: true`); detach by removing `fluid-ui` service.
-- **placement:** `single-writer` vs `replicated` in `stacks.jsonc`. cloudflared + gitlab-runner = replicated; postgres/vault/traefik/n8n = single-writer.
-- **Carriers:** list order = P2P chain. Never `kpihx-dockerhost`.
-- **Source of truth (LXC archaeology):** Portainer `/data/compose/{1,3,4,6,10}` + `/root/{dns,n8n,traefik}`.
-- **Postgres:** consolidate to single `postgres:17-alpine`.
-- **Purge on cutover:** k-ai, linkedin-mcp, tick-mcp, wa-bot, polytask (→ Nextcloud).
+- **placement:** `single-writer` vs `replicated` in `stacks.jsonc`. **traefik** + cloudflared + gitlab-runner = replicated (public edge); postgres/vault/n8n = single-writer.
+- **Public edge (2026-12-12):** Traefik → replicated; watch `fluid_ensure_edge_replicas`; zombie never stops edge replicas; CF multi-connector failover. **Live origin = `https://traefik:443`** (verified API) — never invent `:80`. AGENTS: never purge compose/jsonc lines without knowing their role.
+- **GitLab Runner × Fluid CI (2026-12-12):** one tag per carrier = `infras.json` key. `fluid.sh setup` → `runner-register.py` (`FLUID_GITLAB_RUNNER_TOKEN`). Template `assets/ci-templates/docker-compose.yml` (`$CI_RUNNER_TAG` + job `fluid`). `fluid.sh ci validate|list|render`. stacks.jsonc `ci{}` on stock-api/sapient. App Pro/ repos not touched until migration.
+- **Carriers:** list order = P2P chain (`stacks.jsonc`); from-zero deploy on any listed infra.
+- **Identity:** Fluid-only — `FLUID_IDENTITY` or match `assets/infras.json` (never `k-infras` / other skills).
+- **Postgres:** single `postgres:17-alpine` (+ adminer). `stock_ai` / `n8n` / `nextcloud` / `portal` via initdb — no `stock-postgres` stack.
+- **Sapient:** stack `sapient` (`assets/compose/sapient/`) — mongo+api+wa-bridge+frontend; carriers pve-debian+ubuntu; backup mongo volume.
 - **Portainer:** inspect-only.
 - **Secrets:** never commit `.env`.
+- **Logging:** `scripts/core/logging.sh` + `scripts/core/fluid_logging.py` → syslog tag `fluid` (journalctl -t fluid). Secrets redacted. systemd units: StandardOutput/Error=journal + SyslogIdentifier fluid-backup|fluid-snapshot|fluid-continuous|fluid-watch. See `references/logging.md`.
+- **Zombie guarantee:** `fluid_sweep_zombies` every `watch` cycle — single-writer compose down if not active local holder (`zombie_guard.py` + `test/test_zombie_guard.py`). AGENTS.md INVIOLABLE.
+- **Tests:** all unit tests live under `test/` (not `scripts/`); `make check` / `make test` run them.
 - **Remotes:** GitHub `kpihx-labs/fluid` + GitLab `kpihx-labs/skills/fluid`; archaeology on branch `old`.
 - **Stack names:** `kpihx-labs` / `kpihx-labs-assets` (compose dirs `portal/` / `assets/`).
 - **n8n host:** `n8n.kpihx-labs.com` ; webhooks `ops-hooks.kpihx-labs.com`.
