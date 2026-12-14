@@ -24,6 +24,7 @@ test: ## Run unit tests in test/
 	@python3 test/test_continuous_config.py
 	@python3 test/test_edge_resilience.py
 	@python3 test/test_ci_tool.py
+	@python3 test/test_peer_url.py
 
 stack-check: ## fluid.sh status STACK=… (health of one stack)
 	@bash $(F) status "$(STACK)"

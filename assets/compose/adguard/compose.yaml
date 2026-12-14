@@ -1,4 +1,7 @@
-# Sourced from /root/dns/docker-compose.yml — campus http_proxy stripped for Fluid.
+# Fluid — per-infra AdGuard Home DNS (replicated edge like traefik/cloudflared).
+# Each carrier runs its own instance: DNS must never depend on another infra's resolver.
+# TAILNET_IP is injected at deploy time (this node's Tailscale IP). MagicDNS 100.100.100.100
+# stays in AdGuardHome.yaml (conf/), never here. Public admin host dns.kpihx-labs.com is fine.
 services:
   adguard:
     image: adguard/adguardhome:latest
@@ -6,9 +9,17 @@ services:
     restart: unless-stopped
     networks:
       - proxy
+    # Bind DNS only to this node's tailnet IP (injected); admin 3000:80 unchanged.
     ports:
-      - "53:53/tcp"
-      - "53:53/udp"
+      - "${TAILNET_IP:?set this node tailnet IP at deploy}:53:53/tcp"
+      - "${TAILNET_IP:?set this node tailnet IP at deploy}:53:53/udp"
+      - "3000:80/tcp"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/login.html || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     volumes:
       - ./work:/opt/adguardhome/work
       - ./conf:/opt/adguardhome/conf
@@ -19,7 +30,7 @@ services:
       - "traefik.http.routers.adguard-trusted.tls=true"
       - "traefik.http.routers.adguard-trusted.tls.certresolver=myresolver"
       - "traefik.http.routers.adguard-trusted.middlewares=auth"
-      - "traefik.http.services.adguard.loadbalancer.server.port=3000"
+      - "traefik.http.services.adguard.loadbalancer.server.port=80"
 
 networks:
   proxy:

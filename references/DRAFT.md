@@ -1,2 +1,0 @@
-- procedure deploi
-  - gestion fluid deploy token

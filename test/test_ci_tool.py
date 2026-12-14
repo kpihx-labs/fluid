@@ -69,27 +69,14 @@ class TestCiTool(unittest.TestCase):
         self.assertIn("stock-api", r.stdout)
 
 
-class TestRunnerRegisterDry(unittest.TestCase):
-    def test_dry_run_exits_zero_or_skip(self) -> None:
-        script = ROOT / "scripts" / "ops" / "runner-register.py"
-        r = subprocess.run(
-            [
-                sys.executable,
-                str(script),
-                "register",
-                "--dry-run",
-                "--identity",
-                "node-b",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-            env={**dict(**__import__("os").environ), "FLUID_GITLAB_RUNNER_TOKEN": ""},
-        )
-        # Soft-skip without token is OK (rc 0); dry-run with skip also 0
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue("skipped" in r.stdout or "dry_run" in r.stdout or "plan" in r.stdout)
+class TestManualRunnerDocs(unittest.TestCase):
+    def test_runner_register_script_removed(self) -> None:
+        self.assertFalse((ROOT / "scripts" / "ops" / "runner-register.py").is_file())
+
+    def test_env_example_has_no_runner_token(self) -> None:
+        body = (ROOT / "assets" / ".env.example").read_text(encoding="utf-8")
+        self.assertNotIn("FLUID_GITLAB_RUNNER_TOKEN", body)
+        self.assertIn("Create group runner", body)
 
 
 if __name__ == "__main__":

@@ -418,7 +418,7 @@ Transactional place (ACID):
   2. Remote POST /step-down on remote holder (lease + compose)
   3. Verify peer clean; retry once if dirty
   4. hold starting → compose up → hold running (epoch fencing)
-  5. mesh-align expect=self; rollback on failure
+  5. mesh-align --scope local expect=self (this host only; remotes never block place)
 
 Flags:
   --soft   If upstream holder alive, skip (no steal)
@@ -496,17 +496,16 @@ EOF
 Usage: fluid.sh setup
        fluid.sh setup install
        fluid.sh setup status
-       fluid.sh setup runner [--dry-run]
        fluid.sh setup --dry-run
 
-SOLE installer for systemd --user units + Syncthing + GitLab runner register
-(one pass, no double ensure).
+SOLE installer for systemd --user units + Syncthing (one pass, no double ensure).
+GitLab runner register is manual — see references/deploy-on-infra.md §6.
 
 Reads as source of truth (fail-closed if a key is missing):
   assets/fluid.jsonc   sync.* continuous.* snapshot.* backup.* setup.*
   assets/stacks.jsonc  order / placement / replication
-  assets/infras.json   peer map (= runner --tag-list)
-  assets/.env          required present (secrets + FLUID_GITLAB_RUNNER_TOKEN)
+  assets/infras.json   peer map (= runner tag = infra key)
+  assets/.env          required present (FLUID_DEPLOY_TOKEN, FLUID_VAULT_PASSPHRASE)
 
 Installs:
   fluid-watch.timer         sync.watch_sec
@@ -514,9 +513,8 @@ Installs:
   fluid-snapshot@*.timer    snapshot stacks
   fluid-backup.timer        backup.interval_sec
   ensure-syncthing.py once  if any continuous stack
-  runner-register.py        tag = local infras.json identity (soft-skip if no token)
 
-Flags: --skip-syncthing | --skip-backup | --skip-runner
+Flags: --skip-syncthing | --skip-backup
 Called by: fluid.sh place fluid | fluid.sh deploy | fluid.sh backup schedule
 EOF
       ;;
@@ -817,10 +815,10 @@ fluid_where() {
 # ── setup (sole installer: timers + Syncthing + runner register) ────────────
 
 fluid_setup() {
-  # Sole installer: watch / continuous / snapshot@ / backup + ensure-syncthing
-  # + GitLab runner register (tag = infras.json identity).
+  # Sole installer: watch / continuous / snapshot@ / backup + ensure-syncthing.
   # Source of truth: fluid.jsonc + stacks.jsonc + infras.json + .env (fail-closed).
   # Soft-skip inside containers when systemctl --user unavailable (setup.py handles it).
+  # GitLab runner: manual UI + gitlab-runner register (deploy-on-infra.md §6).
   local sub="${1:-install}"
   shift || true
   fluid_log_step "setup ${sub}"
@@ -837,14 +835,8 @@ fluid_setup() {
         return 1
       }
       ;;
-    runner)
-      python3 "$FLUID_ROOT/scripts/ops/setup.py" runner "$@" || {
-        fluid_log_fail "setup runner failed"
-        return 1
-      }
-      ;;
     *)
-      echo "usage: fluid.sh setup [install|status|runner] [--dry-run] [--skip-syncthing] [--skip-backup] [--skip-runner]" >&2
+      echo "usage: fluid.sh setup [install|status] [--dry-run] [--skip-syncthing] [--skip-backup]" >&2
       return 2
       ;;
   esac
@@ -887,11 +879,13 @@ fluid_rollback_local() {
 }
 
 fluid_mesh_align() {
-  # fluid_mesh_align <stack> <expect|none>
-  local stack="$1" expect="$2"
+  # fluid_mesh_align <stack> <expect|none> [scope=local|mesh]
+  # place / release / hold-only → scope=local (this host only; remotes never block).
+  # failover tooling may pass mesh to probe carriers (unreachable = warn only).
+  local stack="$1" expect="$2" scope="${3:-local}"
   local infra
   infra="$(fluid_current_infra | tail -1)"
-  python3 "$P2P_PY" mesh-align --service "$stack" --identity "$infra" --expect "$expect"
+  python3 "$P2P_PY" mesh-align --service "$stack" --identity "$infra" --expect "$expect" --scope "$scope"
 }
 
 fluid_verify_peer_clean() {
@@ -1349,7 +1343,7 @@ fluid_ensure_edge_replicas() {
   local infra s placement
   infra="$(fluid_current_infra | tail -1)"
   fluid_log_step "edge ensure identity=${infra}"
-  for s in traefik cloudflared; do
+  for s in traefik cloudflared adguard; do
     placement="$(fluid_stack_field "$s" placement 2>/dev/null || true)"
     [[ "$placement" == "replicated" ]] || continue
     fluid_require_carrier "$s" "$infra" 2>/dev/null || continue

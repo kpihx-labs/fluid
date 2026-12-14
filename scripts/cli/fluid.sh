@@ -89,9 +89,9 @@ case "$group" in
   deploy) fluid_deploy "${1:-}" ;;
   setup)
     case "${1:-install}" in
-      install|status|runner|"") fluid_setup "${1:-install}" "${@:2}" ;;
-      --dry-run|--skip-syncthing|--skip-backup|--skip-runner) fluid_setup install "$@" ;;
-      *) fluid_usage_error "setup actions: install|status|runner — see: fluid.sh setup --help" ;;
+      install|status|"") fluid_setup "${1:-install}" "${@:2}" ;;
+      --dry-run|--skip-syncthing|--skip-backup) fluid_setup install "$@" ;;
+      *) fluid_usage_error "setup actions: install|status — see: fluid.sh setup --help" ;;
     esac
     ;;
   ci)

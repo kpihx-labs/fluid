@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Fluid setup — sole installer for systemd --user timers + Syncthing + runner register.
+"""Fluid setup — sole installer for systemd --user timers + Syncthing.
 
 Source of truth: assets/fluid.jsonc + stacks.jsonc + infras.json (+ .env loaded by callers).
 Missing required keys → fail closed (no invented defaults).
 
 Idempotent. Soft-skip when systemctl --user is unavailable (e.g. inside container).
-GitLab runner: scripts/ops/runner-register.py (tag = infras.json identity).
+GitLab runner register is manual (UI Create group runner + gitlab-runner register) —
+see references/deploy-on-infra.md §6. Not part of setup.
 """
 
 from __future__ import annotations
@@ -227,22 +228,6 @@ def build_plan(cfg: dict, stacks: dict, infra: dict) -> dict[str, Any]:
     }
 
 
-def run_runner_register(*, dry_run: bool, skip: bool) -> str:
-    """Sole path for GitLab runner registration during setup."""
-    if skip:
-        return "SKIP runner register (--skip-runner)"
-    argv = [
-        sys.executable,
-        str(ROOT / "scripts" / "ops" / "runner-register.py"),
-        "register",
-    ]
-    if dry_run:
-        argv.append("--dry-run")
-    r = subprocess.run(argv, check=False, capture_output=True, text=True)
-    tail = ((r.stdout or "") + (r.stderr or "")).strip().replace("\n", " ")[:240]
-    return f"runner-register rc={r.returncode} {tail}"
-
-
 def apply_plan(
     cfg: dict,
     plan: dict[str, Any],
@@ -250,7 +235,6 @@ def apply_plan(
     dry_run: bool,
     skip_syncthing: bool,
     skip_backup: bool,
-    skip_runner: bool,
 ) -> list[str]:
     actions: list[str] = []
 
@@ -269,7 +253,6 @@ def apply_plan(
                 text=True,
             )
             act(f"ensure-syncthing rc={r.returncode} {(r.stdout or '').strip()[:160]}")
-        act(run_runner_register(dry_run=dry_run, skip=skip_runner))
         return actions
 
     # --- watch ---
@@ -374,7 +357,6 @@ def apply_plan(
 
     if dry_run:
         act("DRY-RUN: no daemon-reload / enable / syncthing")
-        act(run_runner_register(dry_run=True, skip=skip_runner))
         return actions
 
     systemctl_user("daemon-reload")
@@ -410,9 +392,6 @@ def apply_plan(
                 "FAIL: setup syncthing failed — continuous stacks need a running daemon"
             )
 
-    # GitLab runner register (tag = infras.json identity) — soft-skip if no token / no binary
-    act(run_runner_register(dry_run=False, skip=skip_runner))
-
     return actions
 
 
@@ -438,12 +417,11 @@ def main() -> int:
         "action",
         nargs="?",
         default="install",
-        choices=["install", "status", "runner"],
+        choices=["install", "status"],
     )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--skip-syncthing", action="store_true")
     ap.add_argument("--skip-backup", action="store_true")
-    ap.add_argument("--skip-runner", action="store_true")
     args = ap.parse_args()
 
     if fluidlog:
@@ -454,14 +432,6 @@ def main() -> int:
         if fluidlog:
             fluidlog.session_end(rc)
         return rc
-
-    if args.action == "runner":
-        # Sub-action: only GitLab runner register (same code path as install)
-        msg = run_runner_register(dry_run=args.dry_run, skip=False)
-        print(json.dumps({"ok": True, "actions": [msg]}, indent=2))
-        if fluidlog:
-            fluidlog.session_end(0 if "rc=1" not in msg else 1)
-        return 1 if "rc=1" in msg and not args.dry_run else 0
 
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
     stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
@@ -479,7 +449,6 @@ def main() -> int:
         dry_run=args.dry_run,
         skip_syncthing=args.skip_syncthing,
         skip_backup=args.skip_backup,
-        skip_runner=args.skip_runner,
     )
     print(json.dumps({"ok": True, "actions": actions}, indent=2))
     if fluidlog:

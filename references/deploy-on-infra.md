@@ -186,27 +186,61 @@ $F status
 
 ## 6. Integrate gitlab-runner
 
-**Tag = infra key** (from `assets/infras.json`). One tag per registered runner — never a shared pool tag:
+### Policy — one runner per infra (replace `legacy-shared-runner`)
 
-| Infra key (`infras.json`) | Runner `--tag-list` |
-|---------------------------|---------------------|
-| `node-a` | `node-a` |
-| `node-b` | `node-b` |
-| `kpihx-s25` | `kpihx-s25` |
+GitLab routes a job to the carrier whose runner **tag** matches the job `tags:` / `$CI_RUNNER_TAG`. Fluid `place` / leases remain the control plane for **which** stack runs where after deploy.
 
-GitLab routes a job to the carrier whose runner tag matches the job `tags:`. Fluid `place` / leases remain the control plane for **which** stack runs where after deploy.
+Use **exactly one group runner per infra**, with **name and tags equal to that infra’s identity** (the `assets/infras.json` key, e.g. `node-a`, or a short host label you keep consistent such as `pve-debian`). Never invent a shared pool tag.
 
-### Canonical register (Fluid setup)
+The historical group runner tagged **`legacy-shared-runner`** is obsolete for Fluid CI: it must be **replaced**. Stop registering new hosts against it, unregister/remove it once each infra has its own runner, and point every pipeline at the per-infra tag only.
 
-1. Put `FLUID_GITLAB_RUNNER_TOKEN` in `assets/.env` (see `.env.example`).
-2. `fluid.sh place --soft gitlab-runner` (compose up on this carrier).
-3. `fluid.sh setup` **or** `fluid.sh setup runner` — calls `scripts/ops/runner-register.py` with `--tag-list` = local identity. Soft-skips if token/binary missing; idempotent if tag already present.
+| Infra identity (`infras.json` / tag) | Role |
+|--------------------------------------|------|
+| `node-a` (example short form: `pve-debian`) | PVE Debian carrier |
+| `node-b` | Ubuntu workstation |
+| `kpihx-s25` | Phone / Termux |
 
-Dry-run: `fluid.sh setup runner --dry-run`. Wrapper: `assets/compose/gitlab-runner/register.example.sh`.
+No runner authentication token belongs in Fluid `assets/.env`. Create and register once per carrier with the two-part procedure below.
 
-**On kpihx-s25 (Termux):** if Docker is unavailable, host `gitlab-runner` binary with executor `shell` — still tag = `kpihx-s25` (auto from `infras.json` os=android).
+### Part 1 — Browser (GitLab group `kpihx-labs`)
 
-**Alternative on Linux hosts:** `apt install gitlab-runner` (no compose) — same tag rule; then do not `place` the compose project on that host.
+1. Open the **kpihx-labs** group on GitLab.com.
+2. Go to **Settings → CI/CD → Runners** (equivalently **Build → Runners** on the group).
+3. Click **Create group runner**.
+4. Fill **Runner description** (name) with the infra name (example: `pve-debian`).
+5. Fill **Tags** with the **same** infra name (example: `pve-debian`). Separate multiple tags with commas only if you intentionally need more than one; Fluid CI expects the infra identity as the primary tag.
+6. Leave **Run untagged jobs** unchecked unless you deliberately want this runner to pick untagged jobs.
+7. Click **Create runner**.
+8. **Copy the authentication token** shown once (`glrt-…`). It cannot be retrieved again from the UI in full; store it only long enough to run Part 2 on the matching host.
+
+### Part 2 — Local (on that infra)
+
+1. Ensure the **gitlab-runner** binary is installed from the official repository (Debian/Ubuntu):
+
+```bash
+curl -L https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh | sudo bash
+sudo apt-get install -y gitlab-runner
+gitlab-runner --version
+```
+
+Alternatively you may `fluid.sh place --soft gitlab-runner` (compose) instead of the host package. Prefer **one** of the two install styles on a given host, not both.
+
+2. Register the runner non-interactively with the GitLab URL, the token from Part 1, Docker executor, and the same infra name as description (tags were already set in the UI at create time):
+
+```bash
+sudo gitlab-runner register --non-interactive \
+  --url https://gitlab.com \
+  --token 'glrt-…' \
+  --executor docker \
+  --docker-image docker:24 \
+  --description 'pve-debian'
+```
+
+3. Confirm with `sudo gitlab-runner list` and `sudo gitlab-runner verify`. The runner should appear online for the group and only pick jobs tagged with that infra name.
+
+Example notes: `assets/compose/gitlab-runner/register.example.sh`.
+
+**On kpihx-s25 (Termux):** if Docker is unavailable, install the host `gitlab-runner` binary with executor `shell`, still using tag = that infra’s identity (`kpihx-s25`).
 
 ### CI template (skill-side; app repos include later)
 

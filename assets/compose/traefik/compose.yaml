@@ -1,5 +1,5 @@
 # Sourced from Portainer stack traefik (/data/compose/1) — Fluid bash-first.
-# Secrets: CF_DNS_API_TOKEN, TRAEFIK_BASICAUTH_USERS in .env (never commit).
+# Secrets: CLOUDFLARE_DNS_API_TOKEN, TRAEFIK_BASICAUTH_USERS in .env (never commit).
 # Dynamic file provider: skill assets/traefik-dynamic (was /root/traefik/dynamic).
 # placement=replicated: each Docker carrier runs its own instance; ./letsencrypt is local only.
 services:
@@ -12,11 +12,11 @@ services:
     networks:
       - proxy
     ports:
-      - "80:80"
-      - "443:443"
-      - "8080:8080"
+      - "100.64.0.1:80:80"
+      - "100.64.0.1:443:443"
+      - "100.64.0.1:8080:8080"
     environment:
-      - CF_DNS_API_TOKEN=${CF_DNS_API_TOKEN}
+      - CLOUDFLARE_DNS_API_TOKEN=${CLOUDFLARE_DNS_API_TOKEN}
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -36,7 +36,7 @@ services:
       - "--certificatesresolvers.myresolver.acme.dnschallenge.provider=cloudflare"
       - "--certificatesresolvers.myresolver.acme.email=${ACME_EMAIL:-user@example.com}"
       - "--certificatesresolvers.myresolver.acme.storage=/letsencrypt/acme.json"
-      - "--certificatesresolvers.myresolver.acme.dnschallenge.resolvers=10.10.10.10:53,1.1.1.1:53,8.8.8.8:53"
+      - "--certificatesresolvers.myresolver.acme.dnschallenge.resolvers=100.64.0.1:53,1.1.1.1:53,8.8.8.8:53"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.disablepropagationcheck=true"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.delaybeforecheck=60"
       - "--providers.file.directory=/etc/traefik/dynamic"

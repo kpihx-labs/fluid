@@ -24,14 +24,14 @@ metadata:
 - `assets/stacks.jsonc` — `order`, `carriers`, `placement`, **`replication`**, optional **`ci`**.
 - `assets/infras.json` — MagicDNS / Tailscale IPs (peer discovery) **and GitLab runner tags**.
 - `assets/fluid.jsonc` — API, timings, **`successor_window_k`**, **`auto_adopt`**, snapshot + continuous + backup + **`setup.*`** (no secrets).
-- `assets/.env` — **secrets only** (`FLUID_DEPLOY_TOKEN`, `FLUID_VAULT_PASSPHRASE`, `FLUID_GITLAB_RUNNER_TOKEN`); copy from `assets/.env.example` (gitignored).
+- `assets/.env` — **secrets only** (`FLUID_DEPLOY_TOKEN`, `FLUID_VAULT_PASSPHRASE`); copy from `assets/.env.example` (gitignored).
 - Lifecycle: `scripts/cli/fluid.sh` — **14 groups, git-style, zero aliases**. Doctrine: `AGENTS.md`.
 - Scripts layout: `cli/` · `core/` · `api/` · `replication/` · `backup/` · `ops/` · `validate/` (see `AGENTS.md`).
 - Peer API stack name: **`fluid`** (replicated). UI on by default at `fluid.kpihx-labs.com`.
 - Failover: heartbeat to **K** successors; first living peer in the window relays (epoch bump).
 - Continuous: Syncthing sendonly→receiveonly on `data_path` (`GET /continuous/{stack}`).
-- **Setup:** `fluid.sh setup` is the **sole** installer for systemd timers + Syncthing + GitLab runner register (one pass).
-- **CI:** `assets/ci-templates/docker-compose.yml` + `fluid.sh ci validate` — tag = infra key via `CI_RUNNER_TAG`.
+- **Setup:** `fluid.sh setup` is the **sole** installer for systemd timers + Syncthing (one pass).
+- **CI:** `assets/ci-templates/docker-compose.yml` + `fluid.sh ci validate` — tag = infra key via `CI_RUNNER_TAG`. Runner register = **manual** (GitLab UI + `gitlab-runner register`).
 - Portainer = visual inspection only.
 - Deploy (canonical): `references/deploy-on-infra.md` · host addendum: `references/deploy-pve-debian.md`.
 - P2P doctrine: `references/multi-node-failover.md` · proof: `references/scenario-proof.md` · `AGENTS.md`.
@@ -60,9 +60,8 @@ $F snapshot vaultwarden
 $F continuous apply          # config only — daemon from setup
 $F backup all | schedule     # schedule → setup
 $F deploy                    # .env / vault → git push → POST /deploy → setup
-$F setup                     # SOLE installer: timers + Syncthing + runner register
+$F setup                     # SOLE installer: timers + Syncthing
 $F setup status
-$F setup runner [--dry-run]  # GitLab runner register only
 $F setup --dry-run
 $F ci validate [stack]       # CI contract vs stacks.jsonc + template
 $F ci list
@@ -80,7 +79,7 @@ $F reload
 | 6 | `watch` | Orphan scan + zombie sweep (timer body) |
 | 7 | `auto` | Orphan-take / remote deploy guard |
 | 8 | `deploy` | Secrets + git push + broadcast + **setup** |
-| 9 | `setup` | Sole installer (timers + Syncthing + runner register) |
+| 9 | `setup` | Sole installer (timers + Syncthing) |
 | 10 | `ci` | Validate / list / render GitLab CI contracts |
 | 11 | `reload` | Reload API + notify K successors |
 | 12 | `snapshot` | rsync volume snapshot |
@@ -90,15 +89,35 @@ $F reload
 ## GitLab CI chain (GRAVÉ)
 
 ```text
-git push → GitLab pipeline → runner tag = infras.json key (CI_RUNNER_TAG)
+git push → GitLab pipeline → runner tag = infra name / infras.json key (CI_RUNNER_TAG)
          → docker compose build/test/deploy → job `fluid` (fluid.sh place)
 ```
 
-- **One tag per host** = `assets/infras.json` key (`node-a` | `node-b` | `kpihx-s25`).
-- **Register:** `fluid.sh setup` → `scripts/ops/runner-register.py` (`FLUID_GITLAB_RUNNER_TOKEN` in `.env`).
+- **One runner per infra** — never a shared pool tag. The legacy group runner tagged `legacy-shared-runner` must be **replaced**: delete or stop using it, and create one dedicated group runner per carrier (e.g. `pve-debian`, `node-b`, `kpihx-s25`), with name and tags equal to that infra’s identity (`assets/infras.json` key).
 - **Template:** `assets/ci-templates/docker-compose.yml` — jobs use `$CI_RUNNER_TAG` (never a hard-coded pool tag).
 - **Stack CI meta:** `stacks.jsonc` → `ci.fluid_stack` / `ci.default_infra` / `ci.template` (stock-api, sapient).
 - **Validate:** `fluid.sh ci validate`. App repos **include** the template; Fluid skill does not edit Pro/ repos.
+
+### GitLab Runner — full create procedure (official, manual)
+
+Full detail: `references/deploy-on-infra.md` §6. Summary:
+
+**1) Browser (GitLab group `kpihx-labs`)**  
+Open the group → **Settings → CI/CD → Runners** (or **Build → Runners**). Click **Create group runner**. Set the runner **name/description** and **tags** to the infra name (example: `pve-debian`). Prefer leaving “Run untagged jobs” unchecked. Click **Create runner**, then **copy the authentication token** (`glrt-…`) shown once.
+
+**2) Local (on that infra)**  
+Ensure `gitlab-runner` is installed from the official repo (`packages.gitlab.com` script, then `apt install gitlab-runner`). Register without prompts:
+
+```bash
+sudo gitlab-runner register --non-interactive \
+  --url https://gitlab.com \
+  --token 'glrt-…' \
+  --executor docker \
+  --docker-image docker:24 \
+  --description 'pve-debian'
+```
+
+Use the same infra name for description/tags as in the UI so CI `tags:` / `$CI_RUNNER_TAG` match this host only.
 
 ## Carriers / placement
 
@@ -116,7 +135,7 @@ journalctl -t fluid -f
 journalctl -u fluid-backup.service -n 50
 ```
 
-Secrets (`FLUID_DEPLOY_TOKEN`, `FLUID_VAULT_PASSPHRASE`, `FLUID_GITLAB_RUNNER_TOKEN`, …) are never logged.
+Secrets (`FLUID_DEPLOY_TOKEN`, `FLUID_VAULT_PASSPHRASE`, …) are never logged.
 
 ## Tests
 
@@ -141,3 +160,12 @@ python3 test/test_ci_tool.py
 
 Canonical: `references/deploy-on-infra.md` (from-zero: clone → edit `.env` / jsonc / infras → compose pull/up).  
 pve-debian tools/gates only: `references/deploy-pve-debian.md`. Do **not** auto-deploy on pve-debian until explicit green light.
+
+## Network agnosticism — GRAVÉ (2026-12-12, revised 2026-12-12)
+
+**Fluid is agnostic of the hosting network, not of the public Internet.**
+
+- **Never hardcode as authoritative config** (compose, template, config, script, secret) any hosting-network value: campus/residential DNS (`129.104.x.x`, eduroam-style resolvers), LAN ranges (`10.10.10.x`), or another node's tailnet IP (`100.x.y.z` tied to a specific infra). Inject those at deploy time via env vars or secrets; prefer the node's MagicDNS name over its IP.
+- **Allowed hardcoded**: public network-independent values (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, public hostnames such as `*.kpihx-labs.com`), the MagicDNS resolver `100.100.100.100`, `127.0.0.1`, `0.0.0.0`, and tailnet suffixes (`*.tail<id>.ts.net`).
+- **Markdown docs stay generic**: any hosting-network IP or hostname may appear ONLY as a clearly-labeled *example* / historical illustration (`e.g. 129.104.x.x`, `<lan-ip>`), never as the documented truth or copy-pasteable value.
+- **DNS is per-infra**: each infra runs its own AdGuard; it resolves through MagicDNS and never depends on another infra's resolver. Node IP rewrites use the local node's MagicDNS name or a deploy-time variable.

@@ -287,16 +287,22 @@ class FluidState:
         )
 
     def peer_base(self, name: str) -> str | None:
-        meta = (self.infra.get("infras") or {}).get(name) or {}
+        """Preferred peer API URL (MagicDNS if set, else first Tailscale IP)."""
+        from peer_url import peer_primary_base
+
         port = env_int(
             "FLUID_LISTEN_PORT", int(self.api_cfg().get("listen_port", 7676))
         )
-        magic = meta.get("magicdns")
-        ips = meta.get("tailscale_ips") or []
-        host = magic or (ips[0] if ips else None)
-        if not host:
-            return None
-        return f"http://{host}:{port}"
+        return peer_primary_base(self.infra, name, port)
+
+    def peer_bases(self, name: str) -> list[str]:
+        """MagicDNS then Tailscale IP candidates for HTTP with fallback."""
+        from peer_url import peer_base_candidates
+
+        port = env_int(
+            "FLUID_LISTEN_PORT", int(self.api_cfg().get("listen_port", 7676))
+        )
+        return peer_base_candidates(self.infra, name, port)
 
     def all_peer_names(self) -> list[str]:
         return list((self.infra.get("infras") or {}).keys())
@@ -974,29 +980,58 @@ def signal_fanout(
     for peer in recipients:
         if peer == origin:
             continue
-        base = STATE.peer_base(peer)
-        if not base:
+        bases = STATE.peer_bases(peer)
+        if not bases:
             results.append({"peer": peer, "ok": False, "error": "no_base"})
             continue
-        try:
-            resp = http_json(
-                f"{base}/signal", method="POST", body=payload, timeout=timeout
-            )
-            if resp.get("accepted") is False or resp.get("action") == "step_down_required":
-                results.append(
-                    {
-                        "peer": peer,
-                        "ok": False,
-                        "grace": True,
-                        "action": resp.get("action") or "step_down_required",
-                        "max_epoch": resp.get("max_epoch"),
-                        "reason": resp.get("reason"),
-                        "response": resp,
-                    }
+        last_err: Exception | None = None
+        done = False
+        for base in bases:
+            try:
+                resp = http_json(
+                    f"{base}/signal", method="POST", body=payload, timeout=timeout
                 )
-            else:
-                results.append({"peer": peer, "ok": True, "response": resp})
-        except urllib.error.HTTPError as e:
+                if resp.get("accepted") is False or resp.get("action") == "step_down_required":
+                    results.append(
+                        {
+                            "peer": peer,
+                            "ok": False,
+                            "grace": True,
+                            "action": resp.get("action") or "step_down_required",
+                            "max_epoch": resp.get("max_epoch"),
+                            "reason": resp.get("reason"),
+                            "response": resp,
+                            "peer_base_used": base,
+                        }
+                    )
+                else:
+                    results.append(
+                        {
+                            "peer": peer,
+                            "ok": True,
+                            "response": resp,
+                            "peer_base_used": base,
+                        }
+                    )
+                done = True
+                break
+            except urllib.error.HTTPError as e:
+                last_err = e
+                if e.code in (404, 409) or len(bases) == 1:
+                    break
+                continue
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                json.JSONDecodeError,
+                OSError,
+            ) as e:
+                last_err = e
+                continue
+        if done:
+            continue
+        e = last_err
+        if isinstance(e, urllib.error.HTTPError):
             raw = e.read().decode("utf-8", errors="replace")[:500]
             parsed: dict[str, Any] = {}
             try:
@@ -1026,13 +1061,10 @@ def signal_fanout(
                         "error": parsed.get("error") or raw,
                     }
                 )
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            json.JSONDecodeError,
-            OSError,
-        ) as e:
+        elif e is not None:
             results.append({"peer": peer, "ok": False, "error": str(e)})
+        else:
+            results.append({"peer": peer, "ok": False, "error": "unreachable"})
     return results
 
 
@@ -1051,23 +1083,29 @@ def notify_successor_reload(*, origin: str) -> None:
         "recipients": succs,
     }
     for succ in succs:
-        base = STATE.peer_base(succ)
-        if not base:
+        bases = STATE.peer_bases(succ)
+        if not bases:
             continue
-        try:
-            http_json(
-                f"{base}/signal",
-                method="POST",
-                body=payload_base,
-                timeout=STATE.http_timeout(),
-            )
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            json.JSONDecodeError,
-            OSError,
-        ) as e:
-            print(f"fluid reload notify {succ} failed: {e}", flush=True)
+        last_err: Exception | None = None
+        for base in bases:
+            try:
+                http_json(
+                    f"{base}/signal",
+                    method="POST",
+                    body=payload_base,
+                    timeout=STATE.http_timeout(),
+                )
+                last_err = None
+                break
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                json.JSONDecodeError,
+                OSError,
+            ) as e:
+                last_err = e
+        if last_err is not None:
+            print(f"fluid reload notify {succ} failed: {last_err}", flush=True)
 
 
 def push_loop() -> None:

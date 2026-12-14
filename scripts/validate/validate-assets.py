@@ -25,7 +25,6 @@ BACKUP_METHODS = frozenset({"sqlite-volume", "pg-dump", "docker-volume", "paths"
 ENV_EXAMPLE_KEYS = (
     "FLUID_DEPLOY_TOKEN",
     "FLUID_VAULT_PASSPHRASE",
-    "FLUID_GITLAB_RUNNER_TOKEN",
 )
 
 
@@ -191,8 +190,12 @@ def main() -> int:
     assert "CI_RUNNER_TAG" in ci_body, "CI template must use CI_RUNNER_TAG"
     assert re.search(r"(?m)^fluid:\s*$", ci_body), "CI template must define job 'fluid'"
     assert "$CI_RUNNER_TAG" in ci_body, "CI tags must reference $CI_RUNNER_TAG"
-    assert (ROOT / "scripts" / "ops" / "runner-register.py").is_file()
+    assert not (ROOT / "scripts" / "ops" / "runner-register.py").is_file(), (
+        "runner-register.py removed — register is manual (deploy-on-infra.md §6)"
+    )
     assert (ROOT / "scripts" / "ops" / "ci_tool.py").is_file()
+    env_ex = (ROOT / "assets" / ".env.example").read_text(encoding="utf-8")
+    assert "FLUID_GITLAB_RUNNER_TOKEN" not in env_ex
 
     infra_keys = set((infra.get("infras") or {}).keys())
     for name in ("stock-api", "sapient"):

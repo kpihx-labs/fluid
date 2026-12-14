@@ -3,13 +3,29 @@
 Skill without `k-` prefix. P2P placement of critical stacks on declared carriers only
 (`stacks.jsonc` → `carriers`).
 
+## Delegation to H4 Flash sub-agents — GRAVÉ (2026-12-12, standing rule)
+
+**Explicit instruction for the agent:** for **every task**, always delegate the
+work to one or more sub-agents running the **`hy4-flash`** model. Do not execute
+the substance of a task directly in the parent agent. Parallelise as many
+`hy4-flash` sub-agents as the task needs — split independent investigations,
+edits, verifications and deployments across concurrent sub-agents whenever
+possible, rather than running them sequentially. This applies to **all future
+work**, not only this session or this file: any agent operating under this
+skill must fan out to `hy4-flash` sub-agents by default, and parallelise them
+aggressively.
+
+Scope note: this doctrine governs **how** work is delegated, not **what** is
+done — all other Fluid invariants (ACID cleanliness, HITL, fail-closed, no
+workarounds) remain fully in force inside the delegated sub-agents.
+
 ## Never delete config lines without understanding — GRAVÉ (INVIOLABLE)
 
 Applies to **every** edit of Fluid assets (compose, systemd, jsonc, labels, Traefik
 `command:` / routers, cloudflared, env examples) and scripts that encode operational
 contracts.
 
-1. **Chaque ligne a (eu) une raison.** Redirects HTTPS, resolvers DNS (`10.10.10.10`),
+1. **Chaque ligne a (eu) une raison.** Redirects HTTPS, resolvers DNS (MagicDNS `100.100.100.100` — allowed hardcoded; hosting-network values are examples only),
    labels `wildcard-certs`, ports publiés (`8080`), carriers (`kpihx-s25`), backup
    specs, health ports — **ne pas supprimer** parce qu’un agent « préfère » un autre
    modèle (ex. inventer `HTTP → traefik:80` alors que le tunnel live pointe ailleurs).
@@ -59,21 +75,23 @@ anciennes infra » — every peer in `carriers` stays synchronized and respected
    **compose↔lease alignment** across concerned peers (`p2p.py mesh-align`).
    Misalignment → fail + rollback (or last-resort remote step-down, then fail).
 
-5. **Unreachable = dirty / unknown**  
-   A peer that cannot be probed is **never** treated as clean.
-   `fluid_verify_peer_clean` / mesh probes use three outcomes:
-   - **0** — clean (no `source=local` hold)
-   - **1** — dirty (local hold still present)
-   - **2** — unknown (unreachable / no base) → treated as failure like dirty  
-   Bug fixed: previously unreachable could look “clean”; unknown is now distinct.
-   `mesh-align` fails on any unreachable carrier unless
-   `FLUID_MESH_ALLOW_UNREACHABLE=1` (explicit ops escape — still logged).
+5. **Place vs mesh probing**  
+   **`fluid.sh place`** post-checks **`--scope local` only** (this host’s API on
+   `127.0.0.1`): lease expect=self, ports via `fluid_check`. Unreachable remote
+   carriers **never** roll back a place (warn only if `--scope mesh` is used).
+   Inter-infra probing is for **failover / takeover** (`mesh-align --scope mesh`):
+   dual-writer still fails; unreachable peers are warnings, not dirty.
+   **Peer URL resolution:** MagicDNS first, then Tailscale IPs
+   (`scripts/core/peer_url.py` + `try_get_peer`). No `FLUID_MESH_ALLOW_UNREACHABLE`
+   escape hatch — place does not depend on other infras being online.
+   `fluid_verify_peer_clean` still uses three outcomes for a **named** peer
+   (0 clean / 1 dirty / 2 unknown) during migrate step-down verification.
 
 6. **No workarounds**  
-   No skipping mesh checks to “save time”, no carrying over a live remote writer
+   No skipping **local** post-place checks, no carrying over a live remote writer
    without an explicit successful remote step-down (`place`) or documented
    HITL / `FLUID_HITL_YES=1` / `FLUID_FORCE_UNSAFE=1` path that still gets
-   post-verified (`place` always mesh-aligns; misalign → rollback).
+   local post-verified (`place` mesh-aligns locally; local misalign → rollback).
 
 Helpers: `fluid_place`, `fluid_hitl_confirm`, `fluid_rollback_local`,
 `fluid_acquire_transactional`, `fluid_mesh_align`, `fluid_verify_peer_clean`,
@@ -118,7 +136,7 @@ compose stopped here — no exception, no waiting for manual `release --force`.
   `release --force` (compose + lease) when a returning old holder is fenced —
   the watch sweep covers leftovers if that path was missed.
 - `replicated` stacks (e.g. `fluid`, **`traefik`**, `cloudflared`) are never auto-stopped by the sweep.
-- Public edge heal: every `watch` also runs `fluid_ensure_edge_replicas` (compose up Traefik/cloudflared if down on this carrier) — even when `auto_enabled=false`.
+- Public edge heal: every `watch` also runs `fluid_ensure_edge_replicas` (compose up Traefik/cloudflared/adguard if down on this carrier) — even when `auto_enabled=false`.
 - Test: `test/test_zombie_guard.py` (scenario A loses → B takes → A returns); edge: `test/test_edge_resilience.py`.
 
 ## K successors + replication
@@ -158,7 +176,7 @@ Proof scenarios: `references/scenario-proof.md`.
 | `scripts/api/` | Peer HTTP API (`app.py`) — Docker build copies into the fluid image |
 | `scripts/replication/` | snapshot + continuous Syncthing |
 | `scripts/backup/` | `backup.py` |
-| `scripts/ops/` | `setup.py`, `runner-register.py`, `ci_tool.py`, `ensure-syncthing.py`, `p2p.py`, `window.py`, `zombie_guard.py` |
+| `scripts/ops/` | `setup.py`, `ci_tool.py`, `ensure-syncthing.py`, `p2p.py`, `window.py`, `zombie_guard.py` |
 | `scripts/validate/` | `validate-assets.py` |
 | `assets/ci-templates/` | Shared GitLab CI includes (`docker-compose.yml`) |
 
@@ -171,9 +189,9 @@ What **CLI commands** do, what **systemd --user timers** run automatically, and 
 `assets/systemd/*` / `.env`) **must always match**.
 
 1. **Sole installer:** `fluid.sh setup` (`scripts/ops/setup.py`) is the **only** path that
-   installs timers + Syncthing + GitLab runner register. `place fluid`, `deploy`, and
-   `backup schedule` call it once — no second `ensure-syncthing`, no parallel writers.
-   Runner-only: `fluid.sh setup runner` → same `runner-register.py`.
+   installs timers + Syncthing. `place fluid`, `deploy`, and `backup schedule` call it
+   once — no second `ensure-syncthing`, no parallel writers. GitLab runner register is
+   **manual** (not part of setup) — see § GitLab Runner below.
 2. **JSONC is the source of truth:** intervals, paths, OnBootSec/AccuracySec live in
    `fluid.jsonc` (`sync.*`, `continuous.*`, `snapshot.*`, `backup.*`, `setup.*`). Scripts
    **read** them; they **must not invent defaults**. Missing key → fail with a clear
@@ -190,7 +208,7 @@ What **CLI commands** do, what **systemd --user timers** run automatically, and 
 
 ```text
 git push → GitLab pipeline → job tags: [$CI_RUNNER_TAG]
-        → runner registered with --tag-list = infras.json key
+        → runner registered with tag = infras.json key
         → docker compose build / test / deploy
         → job `fluid` → fluid.sh place --force --yes $FLUID_STACK
 ```
@@ -198,7 +216,7 @@ git push → GitLab pipeline → job tags: [$CI_RUNNER_TAG]
 | Layer | Source of truth |
 |-------|-----------------|
 | Runner tag | `assets/infras.json` key (= local identity) |
-| Register | `fluid.sh setup` → `scripts/ops/runner-register.py` · token `FLUID_GITLAB_RUNNER_TOKEN` |
+| Register | **Manual:** group Runners → Create group runner → `gitlab-runner register --non-interactive` (`deploy-on-infra.md` §6) |
 | CI template | `assets/ci-templates/docker-compose.yml` (variable tag only) |
 | Stack CI meta | `stacks.jsonc` → `ci.fluid_stack` / `default_infra` / `template` |
 | Validate | `fluid.sh ci validate` |
@@ -230,3 +248,12 @@ All unit tests live in **`test/`** at the skill root (`test/test_*.py`). Run via
 | Mesh / auto / fleet | `where` · `auto` · `deploy` · `setup` · `reload` |
 | CI contracts | `ci validate` · `ci list` · `ci render` |
 | Data | `snapshot` · `continuous` · `backup` |
+
+## Network agnosticism — GRAVÉ (2026-12-12, revised 2026-12-12)
+
+**Fluid is agnostic of the hosting network, not of the public Internet.**
+
+- **Never hardcode as authoritative config** (compose, template, config, script, secret) any hosting-network value: campus/residential DNS (`129.104.x.x`, eduroam-style resolvers), LAN ranges (`10.10.10.x`), or another node's tailnet IP (`100.x.y.z` tied to a specific infra). Inject those at deploy time via env vars or secrets; prefer the node's MagicDNS name over its IP.
+- **Allowed hardcoded**: public network-independent values (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, public hostnames such as `*.kpihx-labs.com`), the MagicDNS resolver `100.100.100.100`, `127.0.0.1`, `0.0.0.0`, and tailnet suffixes (`*.tail<id>.ts.net`).
+- **Markdown docs stay generic**: any hosting-network IP or hostname may appear ONLY as a clearly-labeled *example* / historical illustration (`e.g. 129.104.x.x`, `<lan-ip>`), never as the documented truth or copy-pasteable value.
+- **DNS is per-infra**: each infra runs its own AdGuard; it resolves through MagicDNS and never depends on another infra's resolver. Node IP rewrites use the local node's MagicDNS name or a deploy-time variable.

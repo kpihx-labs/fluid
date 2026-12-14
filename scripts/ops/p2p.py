@@ -26,6 +26,11 @@ from pathlib import Path
 from typing import Any
 
 import fluid_logging as fluidlog
+from peer_url import (
+    evaluate_mesh_alignment,
+    peer_base_candidates,
+    peer_primary_base,
+)
 from window import (
     closer_successors,
     decide_relay,
@@ -88,11 +93,76 @@ def ttl_sec(cfg: dict[str, Any]) -> float:
 
 
 def peer_base(infra: dict[str, Any], cfg: dict[str, Any], name: str) -> str | None:
-    meta = (infra.get("infras") or {}).get(name) or {}
-    host = meta.get("magicdns") or ((meta.get("tailscale_ips") or [None])[0])
-    if not host:
-        return None
-    return f"http://{host}:{api_port(cfg)}"
+    """Preferred peer API base (MagicDNS if set, else first Tailscale IP).
+
+    Public signature preserved for lib.sh / callers. HTTP probes must use
+    ``try_get_peer`` / ``http_json_peer`` so MagicDNS failure falls back to IP.
+    """
+    return peer_primary_base(infra, name, api_port(cfg))
+
+
+def peer_bases(infra: dict[str, Any], cfg: dict[str, Any], name: str) -> list[str]:
+    """All peer API bases in preference order (MagicDNS then Tailscale IPs)."""
+    return peer_base_candidates(infra, name, api_port(cfg))
+
+
+def try_get_peer(
+    infra: dict[str, Any],
+    cfg: dict[str, Any],
+    name: str,
+    paths: list[str],
+    timeout: float | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """GET the first successful path across MagicDNS then Tailscale IP bases.
+
+    Returns ``(payload, base_used)``. Both None when no host configured or all
+    candidates fail. ``paths`` are absolute API paths (e.g. ``/status/adguard``).
+    """
+    bases = peer_bases(infra, cfg, name)
+    if not bases:
+        return None, None
+    t = http_timeout(cfg) if timeout is None else timeout
+    for base in bases:
+        for path in paths:
+            rem = try_get(f"{base}{path}", t)
+            if rem is not None:
+                return rem, base
+    return None, None
+
+
+def http_json_peer(
+    infra: dict[str, Any],
+    cfg: dict[str, Any],
+    name: str,
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict | None = None,
+    timeout: float | None = None,
+) -> tuple[dict[str, Any], str]:
+    """HTTP JSON to peer trying MagicDNS then Tailscale IPs.
+
+    Raises the last transport/HTTP error if every candidate fails.
+    Raises ``ValueError`` when the infra has neither magicdns nor tailscale_ips.
+    """
+    bases = peer_bases(infra, cfg, name)
+    if not bases:
+        raise ValueError(f"no_peer_base:{name}")
+    t = http_timeout(cfg) if timeout is None else timeout
+    last_exc: Exception | None = None
+    for base in bases:
+        try:
+            return http_json(f"{base}{path}", method=method, body=body, timeout=t), base
+        except Exception as exc:
+            last_exc = exc
+            fluidlog.debug(
+                "peer %s via %s failed (%s) — trying next base if any",
+                name,
+                base,
+                exc,
+            )
+    assert last_exc is not None
+    raise last_exc
 
 
 def api_token() -> str:
@@ -161,11 +231,12 @@ def mesh_max_epoch(
     for peer in carriers:
         if peer == identity:
             continue
-        base = peer_base(infra, cfg, peer)
-        if not base:
-            continue
-        rem = try_get(f"{base}/leases/{service}", timeout) or try_get(
-            f"{base}/status/{service}", timeout
+        rem, _base = try_get_peer(
+            infra,
+            cfg,
+            peer,
+            [f"/leases/{service}", f"/status/{service}"],
+            timeout,
         )
         if not rem:
             continue
@@ -207,10 +278,9 @@ def cmd_pull_upstream(args: argparse.Namespace) -> int:
     for peer in carriers:
         if peer == args.identity:
             continue
-        base = peer_base(infra, cfg, peer)
-        if not base:
-            continue
-        st_resp = try_get(f"{base}/status/{args.service}", timeout)
+        st_resp, _base = try_get_peer(
+            infra, cfg, peer, [f"/status/{args.service}"], timeout
+        )
         if not st_resp:
             continue
         holder = st_resp.get("holder")
@@ -245,11 +315,12 @@ def cmd_confirm_orphan(args: argparse.Namespace) -> int:
         or (cfg.get("api") or {}).get("pull_confirm_timeout_sec")
         or http_timeout(cfg)
     )
-    base = peer_base(infra, cfg, args.holder)
-    if not base:
+    if not peer_bases(infra, cfg, args.holder):
         print(json.dumps({"orphan": True, "reason": "no_peer_base"}))
         return 0
-    st = try_get(f"{base}/status/{args.service}", timeout)
+    st, _base = try_get_peer(
+        infra, cfg, args.holder, [f"/status/{args.service}"], timeout
+    )
     if (
         st
         and st.get("holder") == args.holder
@@ -270,7 +341,6 @@ def cmd_hold(args: argparse.Namespace) -> int:
     )
     """Acquire via Fluid API only — fencing epoch = mesh max_epoch + 1."""
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
-    base = peer_base(infra, cfg, args.identity) or f"http://127.0.0.1:{api_port(cfg)}"
     local = f"http://127.0.0.1:{api_port(cfg)}"
     # Always ask the API (never invent epoch from a client-side state file)
     lease = fetch_lease(args.service, cfg)
@@ -381,8 +451,7 @@ def cmd_remote_release(args: argparse.Namespace) -> int:
         args.identity,
     )
     cfg, infra = load_cfg(), load_infra()
-    base = peer_base(infra, cfg, args.peer)
-    if not base:
+    if not peer_bases(infra, cfg, args.peer):
         print(json.dumps({"error": "no_peer_base", "peer": args.peer}), file=sys.stderr)
         return 1
     # Compose down can take minutes — do not use the short probe timeout
@@ -393,13 +462,24 @@ def cmd_remote_release(args: argparse.Namespace) -> int:
         "requester": args.identity,
     }
     try:
-        out = http_json(
-            f"{base}/step-down", method="POST", body=body, timeout=timeout
+        out, base = http_json_peer(
+            infra,
+            cfg,
+            args.peer,
+            "/step-down",
+            method="POST",
+            body=body,
+            timeout=timeout,
         )
+        out = dict(out)
+        out["peer_base_used"] = base
         print(json.dumps(out))
         if out.get("ok") is False:
             return 1
         return 0
+    except ValueError as e:
+        print(json.dumps({"error": str(e), "peer": args.peer}), file=sys.stderr)
+        return 1
     except urllib.error.HTTPError as e:
         if e.code != 404:
             detail = e.read().decode("utf-8", errors="replace")[:500]
@@ -420,8 +500,11 @@ def cmd_remote_release(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        out = http_json(
-            f"{base}/release",
+        out, base = http_json_peer(
+            infra,
+            cfg,
+            args.peer,
+            "/release",
             method="POST",
             body={
                 "service": args.service,
@@ -430,86 +513,135 @@ def cmd_remote_release(args: argparse.Namespace) -> int:
             },
             timeout=timeout,
         )
+        out = dict(out)
         out["warning"] = "lease_only_fallback_no_step_down"
+        out["peer_base_used"] = base
         print(json.dumps(out))
         return 0
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as e:
         print(json.dumps({"error": str(e), "peer": args.peer}), file=sys.stderr)
         return 1
 
 
 def cmd_mesh_align(args: argparse.Namespace) -> int:
-    """Report local holders across carriers; exit 1 if dual-writer or unexpected.
+    """Verify lease alignment; exit 1 only on dual-writer / unexpected holder.
 
-    --expect HOLDER: that peer (or none) should be the sole source=local holder.
+    --expect HOLDER|none: required local holder set (or none after release).
+    --scope local (default): probe only this host via 127.0.0.1 — used by
+      ``fluid.sh place``. Other infras are never required to be up.
+    --scope mesh: probe stack carriers (MagicDNS then Tailscale IP). Unreachable
+      peers are warnings only; dual-writer still fails. For failover/takeover.
     """
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
     st = (stacks.get("stacks") or {}).get(args.service) or {}
     carriers = list(st.get("carriers") or [])
     timeout = http_timeout(cfg)
+    scope = (args.scope or "local").strip().lower()
+    if scope not in ("local", "mesh"):
+        print(json.dumps({"error": f"invalid_scope:{scope}"}), file=sys.stderr)
+        return 2
+
     locals_found: list[dict[str, Any]] = []
     probes: list[dict[str, Any]] = []
-    for peer in carriers:
-        base = peer_base(infra, cfg, peer)
-        if not base:
-            probes.append({"peer": peer, "reachable": False, "error": "no_base"})
-            continue
-        rem = try_get(f"{base}/status/{args.service}", timeout) or try_get(
-            f"{base}/leases/{args.service}", timeout
+    unreachable: list[str] = []
+
+    if scope == "local":
+        local = f"http://127.0.0.1:{api_port(cfg)}"
+        rem = try_get(f"{local}/status/{args.service}", timeout) or try_get(
+            f"{local}/leases/{args.service}", timeout
         )
         if not rem:
-            probes.append({"peer": peer, "reachable": False})
-            continue
-        row = {
-            "peer": peer,
-            "reachable": True,
-            "holder": rem.get("holder"),
-            "status": rem.get("status"),
-            "source": rem.get("source"),
-            "epoch": rem.get("epoch"),
-        }
-        probes.append(row)
-        if rem.get("source") == "local" and rem.get("holder") and rem.get(
-            "status"
-        ) in ("running", "starting"):
-            locals_found.append(row)
+            probes.append(
+                {
+                    "peer": args.identity,
+                    "reachable": False,
+                    "base_used": local,
+                    "error": "local_api_unreachable",
+                }
+            )
+            unreachable.append(args.identity)
+        else:
+            row = {
+                "peer": args.identity,
+                "reachable": True,
+                "base_used": local,
+                "holder": rem.get("holder"),
+                "status": rem.get("status"),
+                "source": rem.get("source"),
+                "epoch": rem.get("epoch"),
+            }
+            probes.append(row)
+            if rem.get("source") == "local" and rem.get("holder") and rem.get(
+                "status"
+            ) in ("running", "starting"):
+                locals_found.append(row)
+    else:
+        for peer in carriers:
+            bases = peer_bases(infra, cfg, peer)
+            if not bases:
+                probes.append({"peer": peer, "reachable": False, "error": "no_base"})
+                unreachable.append(peer)
+                fluidlog.warning(
+                    "mesh-align: peer %s has no magicdns/tailscale_ips — skipping",
+                    peer,
+                )
+                continue
+            rem, base_used = try_get_peer(
+                infra,
+                cfg,
+                peer,
+                [f"/status/{args.service}", f"/leases/{args.service}"],
+                timeout,
+            )
+            if not rem:
+                probes.append(
+                    {
+                        "peer": peer,
+                        "reachable": False,
+                        "bases_tried": bases,
+                    }
+                )
+                unreachable.append(peer)
+                fluidlog.warning(
+                    "mesh-align: peer %s unreachable (MagicDNS+IP) — warn only",
+                    peer,
+                )
+                continue
+            row = {
+                "peer": peer,
+                "reachable": True,
+                "base_used": base_used,
+                "holder": rem.get("holder"),
+                "status": rem.get("status"),
+                "source": rem.get("source"),
+                "epoch": rem.get("epoch"),
+            }
+            probes.append(row)
+            if rem.get("source") == "local" and rem.get("holder") and rem.get(
+                "status"
+            ) in ("running", "starting"):
+                locals_found.append(row)
 
     expect = (args.expect or "").strip() or None
-    dual = len(locals_found) > 1
-    unexpected = False
-    if expect == "none":
-        unexpected = len(locals_found) > 0
-    elif expect:
-        unexpected = not (
-            len(locals_found) == 1 and locals_found[0].get("holder") == expect
-        )
-    else:
-        # Default: at most one local holder
-        unexpected = dual
-
-    # Doctrine: unreachable peer = unknown = dirty (never treat as clean).
-    # Escape hatch only: FLUID_MESH_ALLOW_UNREACHABLE=1 (logged in report).
-    unreachable = [p for p in probes if not p.get("reachable")]
-    allow_unreach = (os.environ.get("FLUID_MESH_ALLOW_UNREACHABLE") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
+    decision = evaluate_mesh_alignment(
+        expect=expect,
+        locals_found=locals_found,
+        unreachable=unreachable,
+        scope=scope,
     )
-    unknown_dirty = len(unreachable) > 0 and not allow_unreach
-
+    for w in decision.get("warnings") or []:
+        fluidlog.warning("mesh-align: %s", w)
+        print(f"WARN: mesh-align {w}", file=sys.stderr)
     report = {
         "service": args.service,
-        "expect": expect,
-        "local_holders": locals_found,
+        "identity": args.identity,
         "probes": probes,
-        "unreachable": [p.get("peer") for p in unreachable],
-        "dual_writer": dual,
-        "unknown_dirty": unknown_dirty,
-        "allow_unreachable": allow_unreach,
-        "aligned": (not dual) and (not unexpected) and (not unknown_dirty),
+        **decision,
     }
     print(json.dumps(report, indent=2))
+    # Local API down during place is a real failure (cannot confirm lease).
+    if scope == "local" and args.identity in unreachable:
+        return 1
     return 0 if report["aligned"] else 1
 
 
@@ -517,14 +649,23 @@ def cmd_status(args: argparse.Namespace) -> int:
     cfg, infra = load_cfg(), load_infra()
     target = args.peer or args.identity
     if args.local or target == args.identity:
-        base = f"http://127.0.0.1:{api_port(cfg)}"
-    else:
-        base = peer_base(infra, cfg, target)
-    if not base:
+        st = try_get(
+            f"http://127.0.0.1:{api_port(cfg)}/status/{args.service}",
+            http_timeout(cfg),
+        )
+        print(json.dumps(st or {"error": "unreachable", "peer": target}))
+        return 0 if st else 1
+    if not peer_bases(infra, cfg, target):
         print(json.dumps({"error": "no_peer_base"}))
         return 1
-    st = try_get(f"{base}/status/{args.service}", http_timeout(cfg))
-    print(json.dumps(st or {"error": "unreachable", "peer": target}))
+    st, base = try_get_peer(
+        infra, cfg, target, [f"/status/{args.service}"], http_timeout(cfg)
+    )
+    out = st or {"error": "unreachable", "peer": target}
+    if base and st:
+        out = dict(st)
+        out["peer_base_used"] = base
+    print(json.dumps(out))
     return 0 if st else 1
 
 
@@ -537,17 +678,19 @@ def cmd_where(args: argparse.Namespace) -> int:
     timeout = http_timeout(cfg)
     found: list[dict[str, Any]] = []
     for name in peers:
-        base = peer_base(infra, cfg, name)
-        if not base:
+        if not peer_bases(infra, cfg, name):
             found.append({"peer": name, "error": "no_base"})
             continue
-        st = try_get(f"{base}/status/{args.service}", timeout)
+        st, base = try_get_peer(
+            infra, cfg, name, [f"/status/{args.service}"], timeout
+        )
         if not st:
             found.append({"peer": name, "reachable": False})
             continue
         found.append(
             {
                 "peer": name,
+                "base_used": base,
                 "reachable": True,
                 "holder": st.get("holder"),
                 "status": st.get("status"),
@@ -619,19 +762,19 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # Probe holder
+    # Probe holder (MagicDNS then Tailscale IP)
     holder_alive = False
-    base = peer_base(infra, cfg, holder)
-    if base:
-        remote = try_get(f"{base}/status/{args.service}", timeout)
-        if (
-            remote
-            and remote.get("holder") == holder
-            and remote.get("source") == "local"
-        ):
-            holder_alive = True
-        elif remote and remote.get("holder") == holder and remote.get("fresh") is True:
-            holder_alive = True
+    remote, _hb = try_get_peer(
+        infra, cfg, holder, [f"/status/{args.service}"], timeout
+    )
+    if (
+        remote
+        and remote.get("holder") == holder
+        and remote.get("source") == "local"
+    ):
+        holder_alive = True
+    elif remote and remote.get("holder") == holder and remote.get("fresh") is True:
+        holder_alive = True
 
     # Fresh local signal from holder also means alive path recently
     if (
@@ -644,14 +787,14 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
 
     alive_between: dict[str, bool] = {}
     for peer in closer_successors(carriers, holder, args.identity):
-        pbase = peer_base(infra, cfg, peer)
+        rem, _pb = try_get_peer(
+            infra, cfg, peer, [f"/status/{args.service}"], timeout
+        )
         alive = False
-        if pbase:
-            rem = try_get(f"{pbase}/status/{args.service}", timeout)
-            if rem and rem.get("source") == "local" and rem.get("holder") == peer:
-                alive = True
-            elif rem and rem.get("holder") == peer and rem.get("fresh") is True:
-                alive = True
+        if rem and rem.get("source") == "local" and rem.get("holder") == peer:
+            alive = True
+        elif rem and rem.get("holder") == peer and rem.get("fresh") is True:
+            alive = True
         alive_between[peer] = alive
 
     decision = decide_relay(
@@ -758,16 +901,49 @@ def cmd_deploy_broadcast(args: argparse.Namespace) -> int:
         if name == args.identity and args.skip_self:
             continue
         if name == args.identity:
-            base = f"http://127.0.0.1:{api_port(cfg)}"
-        else:
-            base = peer_base(infra, cfg, name)
-        if not base:
+            try:
+                out = http_json(
+                    f"http://127.0.0.1:{api_port(cfg)}/deploy",
+                    method="POST",
+                    body=body,
+                    timeout=timeout,
+                )
+                results.append(
+                    {"peer": name, "ok": bool(out.get("ok", True)), "result": out}
+                )
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", errors="replace")[:500]
+                results.append(
+                    {
+                        "peer": name,
+                        "ok": False,
+                        "error": detail or str(e),
+                        "http_code": e.code,
+                    }
+                )
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
+                results.append({"peer": name, "ok": False, "error": str(e)})
+            continue
+        if not peer_bases(infra, cfg, name):
             results.append({"peer": name, "ok": False, "error": "no_base"})
             continue
         try:
-            out = http_json(f"{base}/deploy", method="POST", body=body, timeout=timeout)
+            out, base = http_json_peer(
+                infra,
+                cfg,
+                name,
+                "/deploy",
+                method="POST",
+                body=body,
+                timeout=timeout,
+            )
             results.append(
-                {"peer": name, "ok": bool(out.get("ok", True)), "result": out}
+                {
+                    "peer": name,
+                    "ok": bool(out.get("ok", True)),
+                    "result": out,
+                    "peer_base_used": base,
+                }
             )
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace")[:500]
@@ -784,6 +960,7 @@ def cmd_deploy_broadcast(args: argparse.Namespace) -> int:
             TimeoutError,
             json.JSONDecodeError,
             OSError,
+            ValueError,
         ) as e:
             results.append({"peer": name, "ok": False, "error": str(e)})
     print(json.dumps({"stacks": stacks, "results": results}, indent=2))
@@ -830,6 +1007,12 @@ def main() -> None:
         "--expect",
         default="",
         help="Expected sole local holder, or 'none' for fully released",
+    )
+    s.add_argument(
+        "--scope",
+        default="local",
+        choices=("local", "mesh"),
+        help="local=this host only (place); mesh=probe carriers (failover, warn on unreachable)",
     )
     s.set_defaults(func=cmd_mesh_align)
 

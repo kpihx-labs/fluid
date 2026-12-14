@@ -15,7 +15,7 @@
 - **UI:** `fluid.kpihx-labs.com` on by default (`ui.enabled: true`); detach by removing `fluid-ui` service.
 - **placement:** `single-writer` vs `replicated` in `stacks.jsonc`. **traefik** + cloudflared + gitlab-runner = replicated (public edge); postgres/vault/n8n = single-writer.
 - **Public edge (2026-12-12):** Traefik → replicated; watch `fluid_ensure_edge_replicas`; zombie never stops edge replicas; CF multi-connector failover. **Live origin = `https://traefik:443`** (verified API) — never invent `:80`. AGENTS: never purge compose/jsonc lines without knowing their role.
-- **GitLab Runner × Fluid CI (2026-12-12):** one tag per carrier = `infras.json` key. `fluid.sh setup` → `runner-register.py` (`FLUID_GITLAB_RUNNER_TOKEN`). Template `assets/ci-templates/docker-compose.yml` (`$CI_RUNNER_TAG` + job `fluid`). `fluid.sh ci validate|list|render`. stacks.jsonc `ci{}` on stock-api/sapient. App Pro/ repos not touched until migration.
+- **GitLab Runner × Fluid CI (2026-12-12, purge auto-register 2026-12-12):** one tag per carrier = `infras.json` key. Register = **manual** (UI Create group runner → `gitlab-runner register --non-interactive`). No `FLUID_GITLAB_RUNNER_TOKEN` / no `runner-register.py`. Template `assets/ci-templates/docker-compose.yml` (`$CI_RUNNER_TAG` + job `fluid`). `fluid.sh ci validate|list|render`. stacks.jsonc `ci{}` on stock-api/sapient.
 - **Carriers:** list order = P2P chain (`stacks.jsonc`); from-zero deploy on any listed infra.
 - **Identity:** Fluid-only — `FLUID_IDENTITY` or match `assets/infras.json` (never `k-infras` / other skills).
 - **Postgres:** single `postgres:17-alpine` (+ adminer). `stock_ai` / `n8n` / `nextcloud` / `portal` via initdb — no `stock-postgres` stack.

@@ -1,7 +1,7 @@
 {
   // Fluid P2P runtime config — non-secret settings only.
-  // Secrets: assets/.env only (FLUID_DEPLOY_TOKEN, FLUID_VAULT_PASSPHRASE,
-  // FLUID_GITLAB_RUNNER_TOKEN) — never here.
+  // Secrets: assets/.env only (FLUID_DEPLOY_TOKEN, FLUID_VAULT_PASSPHRASE) — never here.
+  // GitLab runner token is NOT stored in Fluid — create via GitLab UI then register on host.
   // Empty FLUID_DEPLOY_TOKEN → mutation auth disabled (unsecured + warning).
   // Identity: assets/infras.json + Tailscale auto-detect (not .env).
   // Override timings at runtime: `fluid.sh auto off|on`.

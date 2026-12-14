@@ -5,9 +5,9 @@
 #     node-a | node-b | kpihx-s25
 #   No shared pool tag. Jobs target an infra by listing that tag in .gitlab-ci.yml.
 #
-# After place: fluid.sh setup (or setup runner) → scripts/ops/runner-register.py
-# (FLUID_GITLAB_RUNNER_TOKEN in assets/.env). See references/deploy-on-infra.md §6.
-# Alternative: host install (gitlab-runner package) — same tag rule.
+# After place (or host apt install gitlab-runner): register MANUALLY —
+# GitLab UI Create group runner (tag = infras.json key) → copy token →
+# gitlab-runner register --non-interactive. See references/deploy-on-infra.md §6.
 services:
   gitlab-runner:
     image: gitlab/gitlab-runner:latest
