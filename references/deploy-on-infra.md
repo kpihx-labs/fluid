@@ -126,7 +126,7 @@ done
 |-------|----------------|
 | traefik | `CF_DNS_API_TOKEN`, `TRAEFIK_BASICAUTH_USERS`, `ACME_EMAIL` |
 | cloudflared | `CF_TUNNEL_TOKEN` |
-| vaultwarden | no `.env` — non-secret `DOMAIN` / `SIGNUPS_ALLOWED` are inlined in `compose.yaml` |
+| vaultwarden | **no `.env`** — non-secret `DOMAIN`/`SIGNUPS_ALLOWED` are inlined in `compose.yaml` |
 | postgres | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=fluid` (also creates `stock_ai` via initdb) |
 | nextcloud | same PG user/pass, `POSTGRES_DB=nextcloud` |
 | n8n | PG creds, `N8N_HOST=n8n.kpihx-labs.com`, `N8N_EDITOR_BASE_URL=https://n8n.kpihx-labs.com`, `WEBHOOK_URL=https://ops-hooks.kpihx-labs.com`, `N8N_ENCRYPTION_KEY` |
