@@ -1,5 +1,5 @@
-# Sourced from Portainer stack database (/data/compose/3) — Fluid upgrades image to Postgres 17.
-# Single shared instance; initdb creates n8n / stock_ai / nextcloud DBs.
+# Fluid unified DB stack — PostgreSQL 17 (SQL) + MongoDB 7 (NoSQL) + Adminer UI.
+# Each app service manages its own database/schema on first deploy.
 services:
   postgres:
     image: postgres:17-alpine
@@ -13,7 +13,20 @@ services:
       - proxy
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./initdb.d:/docker-entrypoint-initdb.d:ro
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+
+  mongo:
+    image: mongo:7
+    container_name: mongo
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD}
+    networks:
+      - proxy
+    volumes:
+      - mongo_data:/data/db
     labels:
       - "com.centurylinklabs.watchtower.enable=false"
 
@@ -33,6 +46,7 @@ services:
 
 volumes:
   pg_data:
+  mongo_data:
 
 networks:
   proxy:
