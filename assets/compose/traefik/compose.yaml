@@ -34,7 +34,7 @@ services:
       - "--entrypoints.web.http.redirections.entryPoint.scheme=https"
       - "--certificatesresolvers.myresolver.acme.dnschallenge=true"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.provider=cloudflare"
-      - "--certificatesresolvers.myresolver.acme.email=${ACME_EMAIL:-user@example.com}"
+      - "--certificatesresolvers.myresolver.acme.email=${ACME_EMAIL:-contact@kpihx-labs.com}"
       - "--certificatesresolvers.myresolver.acme.storage=/letsencrypt/acme.json"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.resolvers=${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:53,1.1.1.1:53,8.8.8.8:53"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.disablepropagationcheck=true"
