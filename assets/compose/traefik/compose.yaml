@@ -12,9 +12,9 @@ services:
     networks:
       - proxy
     ports:
-      - "100.64.0.1:80:80"
-      - "100.64.0.1:443:443"
-      - "100.64.0.1:8080:8080"
+      - "${TAILNET_IP:?set this node tailnet IP at deploy}:80:80"
+      - "${TAILNET_IP:?set this node tailnet IP at deploy}:443:443"
+      - "${TAILNET_IP:?set this node tailnet IP at deploy}:8080:8080"
     environment:
       - CLOUDFLARE_DNS_API_TOKEN=${CLOUDFLARE_DNS_API_TOKEN}
     volumes:
