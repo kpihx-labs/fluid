@@ -251,7 +251,7 @@ def main() -> int:
     assert (ROOT / "scripts" / "ops" / "setup.py").is_file(), (
         "missing scripts/ops/setup.py (sole installer)"
     )
-    assert (ROOT / "scripts" / "cli" / "fluid.sh").is_file(), "missing scripts/cli/fluid.sh"
+    assert (ROOT / "scripts" / "fluid.sh").is_file(), "missing scripts/fluid.sh"
     assert (ROOT / "scripts" / "api" / "app.py").is_file(), "missing scripts/api/app.py"
     assert (ROOT / "scripts" / "core" / "lib.sh").is_file(), "missing scripts/core/lib.sh"
     assert (ROOT / "scripts" / "core" / "paths.py").is_file(), "missing scripts/core/paths.py"

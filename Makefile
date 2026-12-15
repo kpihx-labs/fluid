@@ -3,7 +3,7 @@ SHELL := /bin/zsh
 
 .PHONY: help status check stack-check test push
 
-F := scripts/cli/fluid.sh
+F := scripts/fluid.sh
 
 help: ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -14,7 +14,7 @@ status: ## fluid.sh status
 check: ## Validate assets + run all tests under test/
 	@bash $(F) status >/dev/null
 	@test -x $(F)
-	@chmod +x scripts/ops/p2p.py scripts/cli/fluid.sh
+	@chmod +x scripts/ops/p2p.py scripts/fluid.sh
 	@python3 scripts/validate/validate-assets.py
 	@$(MAKE) test
 

@@ -326,15 +326,15 @@ def apply_plan(
             # Rewrite ExecStart path to this skill root (template may use %h)
             svc = (SYSTEMD_SRC / "fluid-backup.service").read_text(encoding="utf-8")
             svc = svc.replace(
-                "%h/.agents/skills/fluid/scripts/cli/fluid.sh",
-                f"{ROOT}/scripts/cli/fluid.sh",
+                "%h/.agents/skills/fluid/scripts/fluid.sh",
+                f"{ROOT}/scripts/fluid.sh",
             )
             # If template already absolute-ish, still force Environment
             if "ExecStart=" in svc:
                 lines = []
                 for line in svc.splitlines():
                     if line.startswith("ExecStart="):
-                        lines.append(f"ExecStart={ROOT}/scripts/cli/fluid.sh backup all")
+                        lines.append(f"ExecStart={ROOT}/scripts/fluid.sh backup all")
                     elif line.startswith("Environment=FLUID_ROOT="):
                         lines.append(f"Environment=FLUID_ROOT={ROOT}")
                     else:
