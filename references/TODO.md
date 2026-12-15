@@ -61,7 +61,7 @@ Note: le Split DNS Tailscale pour `kpihx-labs.com` passe à `e.g. <node-tailnet-
 This is the final step of the legacy infrastructure → PVE Debian migration. Do NOT execute it before everything else is finished and verified.
 
 1. **Fully disconnect / remove Docker from the stack** — tear down the legacy legacy infrastructure services only once every moved service is deployed and verified on PVE Debian. Keep the legacy resolver reachable until the very end so clients keep resolving during the teardown.
-2. **After the Docker teardown, switch the Tailscale Split DNS entries** for both `<private-domain>` (private-domain) and `kpihx-labs.com` from the legacy resolver (`e.g. <legacy-dns>`) to the PVE Debian AdGuard resolver (`e.g. <node-tailnet-ip>`, port 53 UDP/TCP). This is the FINAL action — do not do it earlier. The `fluid` split entry already targets the PVE resolver.
+2. **After the Docker teardown, switch the Tailscale Split DNS entries** for both `<private-domain>` (private-domain) and `kpihx-labs.com` from the legacy resolver (`e.g. <legacy-dns>`) to the PVE Debian AdGuard resolver (`e.g. <node-tailnet-ip>`, port 53 UDP/TCP), **and remove `e.g. <legacy-dns>` from the `kpihx-labs.com` Split DNS list** (currently both `e.g. <legacy-dns>` and `e.g. <node-tailnet-ip>` are present during the transition). This is the FINAL action — do not do it earlier. The `fluid` split entry already targets the PVE resolver.
 3. **Verification after the switch:**
    - `tailscale dns status` on representative clients — confirm both split entries show the new resolver.
    - `tailscale dns query sentinel.<private-domain>` and `tailscale dns query www.kpihx-labs.com`.
