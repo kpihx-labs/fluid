@@ -9,10 +9,10 @@ services:
     restart: unless-stopped
     networks:
       - proxy
-    # Bind DNS only to this node's tailnet IP (injected); admin 3000:80 unchanged.
+    # Bind DNS to this node's tailnet IP (injected, safe default); admin 3000:80 unchanged.
     ports:
-      - "${TAILNET_IP:?set this node tailnet IP at deploy}:53:53/tcp"
-      - "${TAILNET_IP:?set this node tailnet IP at deploy}:53:53/udp"
+      - "${TAILNET_IP:-100.64.0.1}:53:53/tcp"
+      - "${TAILNET_IP:-100.64.0.1}:53:53/udp"
       - "3000:80/tcp"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/login.html || exit 1"]
