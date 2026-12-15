@@ -628,8 +628,13 @@ s=sys.argv[1]; h=json.load(sys.stdin)["stacks"][s].get("health") or {}
 print(h.get("port") or "")
 ' "$stack")"
       [[ -n "$hport" ]] || { echo "FAIL: health.port missing for $stack"; return 1; }
+      local probe_host="127.0.0.1"
       if (echo >/dev/tcp/127.0.0.1/"$hport") >/dev/null 2>&1; then
         echo "OK: $stack tcp/$hport"; return 0
+      fi
+      local tip="${TAILNET_IP:-$(tailscale ip -4 2>/dev/null | head -n1 || true)}"
+      if [[ -n "$tip" ]] && (echo >/dev/tcp/"$tip"/"$hport") >/dev/null 2>&1; then
+        echo "OK: $stack tcp/$hport ($tip)"; return 0
       fi
       echo "FAIL: $stack tcp/$hport closed"; return 1
       ;;
@@ -675,10 +680,21 @@ fluid_compose_up() {
   fi
   docker network inspect proxy >/dev/null 2>&1 || docker network create proxy
   infra="$(fluid_current_infra | tail -1)"
+  local tailnet_ip="${TAILNET_IP:-}"
+  if [[ -z "$tailnet_ip" && -n "$infra" && -f "$INFRA_FILE" ]]; then
+    tailnet_ip="$(python3 -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+ips=d.get("infras",{}).get(sys.argv[2],{}).get("tailscale_ips",[])
+print(ips[0] if ips else "")
+' "$INFRA_FILE" "$infra" 2>/dev/null || true)"
+  fi
+  [[ -n "$tailnet_ip" ]] || tailnet_ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
   set +e
   if [[ "$stack" == "fluid" ]]; then
     (
       cd "$dir" &&
+      TAILNET_IP="$tailnet_ip" \
       FLUID_IDENTITY="$infra" \
       FLUID_ASSETS_DIR="$FLUID_ROOT/assets" \
       HOSTNAME="$(hostname -s 2>/dev/null || hostname)" \
@@ -686,7 +702,7 @@ fluid_compose_up() {
     )
     rc=$?
   else
-    ( cd "$dir" && docker compose -p "$proj" -f "$file" up -d )
+    ( cd "$dir" && TAILNET_IP="$tailnet_ip" docker compose -p "$proj" -f "$file" up -d )
     rc=$?
   fi
   set -e
