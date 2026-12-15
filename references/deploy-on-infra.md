@@ -357,7 +357,7 @@ bash ~/.agents/skills/fluid/scripts/cli/fluid.sh continuous status
 
 1. Tailscale smoke: peers see this host; `fluid.sh status peers` / leases OK.
 2. Cloudflare tunnel healthy; public URLs respond.
-3. LAN DNS (if used) points at AdGuard on this carrier.
+3. DNS: this carrier runs its own AdGuard; Tailscale Split DNS for its domains points at its local resolver.
 4. CI green on the new gitlab-runner (if carried here).
 5. `fluid.sh backup all` once after data is in place.
 6. `systemctl --user is-active fluid-watch.timer` (and continuous/backup as needed).
