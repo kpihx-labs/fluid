@@ -36,7 +36,7 @@ services:
       - "--certificatesresolvers.myresolver.acme.dnschallenge.provider=cloudflare"
       - "--certificatesresolvers.myresolver.acme.email=${ACME_EMAIL:-user@example.com}"
       - "--certificatesresolvers.myresolver.acme.storage=/letsencrypt/acme.json"
-      - "--certificatesresolvers.myresolver.acme.dnschallenge.resolvers=100.64.0.1:53,1.1.1.1:53,8.8.8.8:53"
+      - "--certificatesresolvers.myresolver.acme.dnschallenge.resolvers=${TAILNET_IP}:53,1.1.1.1:53,8.8.8.8:53"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.disablepropagationcheck=true"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.delaybeforecheck=60"
       - "--providers.file.directory=/etc/traefik/dynamic"
