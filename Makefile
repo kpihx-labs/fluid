@@ -13,6 +13,7 @@ test:
 	python3 tests/test_edge_resilience.py
 	python3 tests/test_ci_tool.py
 	python3 tests/test_peer_url.py
+	python3 tests/test_metrics.py
 
 install:
 	uv tool install --force .

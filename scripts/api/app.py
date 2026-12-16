@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,6 +45,7 @@ else:
     ROOT = Path(os.environ.get("FLUID_SKILL_DIR", "/agents/skills/fluid"))
     SCRIPTS = ROOT / "scripts"
 
+from metrics import collect_metrics  # noqa: E402
 from window import replication_of, successor_window_k, successors_of  # noqa: E402
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
@@ -1443,6 +1445,55 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "service required"})
                 return
             self._send(200, STATE.continuous_status(service))
+            return
+        if path == "/metrics":
+            self._send(200, collect_metrics(STATE.identity))
+            return
+        if path == "/cluster/metrics":
+            infras = STATE.infra.get("infras") or {}
+
+            def _fetch_node(item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+                name, meta = item
+                is_self = name == STATE.identity
+                base_node: dict[str, Any] = {
+                    "name": name,
+                    "magicdns": meta.get("magicdns"),
+                    "tailscale_ips": meta.get("tailscale_ips") or [],
+                    "self": is_self,
+                }
+                if is_self:
+                    base_node["reachable"] = True
+                    base_node["metrics"] = collect_metrics(STATE.identity)
+                    return base_node
+                data = None
+                for base in STATE.peer_bases(name):
+                    try:
+                        with urllib.request.urlopen(f"{base}/metrics", timeout=2.5) as resp:
+                            if resp.status == 200:
+                                data = json.loads(resp.read().decode("utf-8"))
+                                base_node["base_used"] = base
+                                break
+                    except Exception:
+                        continue
+                if data is not None:
+                    base_node["reachable"] = True
+                    base_node["metrics"] = data
+                else:
+                    base_node["reachable"] = False
+                    base_node["error"] = "peer unreachable or /metrics unsupported"
+                return base_node
+
+            items = list(infras.items())
+            with ThreadPoolExecutor(max_workers=max(1, min(8, len(items)))) as pool:
+                nodes = list(pool.map(_fetch_node, items))
+            self._send(
+                200,
+                {
+                    "identity": STATE.identity,
+                    "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "nodes": nodes,
+                },
+            )
             return
         if path == "/continuous":
             stacks = STATE.stacks.get("stacks") or {}
