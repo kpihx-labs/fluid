@@ -102,8 +102,6 @@ deploy:
       if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
         echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
       fi
-      docker compose -p "${COMPOSE_PROJECT}" -f "${APP_DIR}/${COMPOSE_FILE}" up -d --remove-orphans
-      docker compose -p "${COMPOSE_PROJECT}" -f "${APP_DIR}/${COMPOSE_FILE}" ps
       # Auto-register / update external stack entry in Fluid external-stacks.jsonc
       EXT_FILE="${FLUID_EXTERNAL_STACKS:-$HOME/.agents/skills/fluid/assets/external-stacks.jsonc}"
       python3 - "${EXT_FILE}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}" <<'PY'
