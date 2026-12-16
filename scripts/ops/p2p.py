@@ -59,8 +59,10 @@ def load_cfg() -> dict[str, Any]:
 
 
 def load_stacks() -> dict[str, Any]:
+    from paths import load_all_stacks
+
     p = Path(os.environ.get("FLUID_STACKS", ROOT / "assets" / "stacks.jsonc"))
-    return parse_jsonc(p)
+    return load_all_stacks(stacks_path=p)
 
 
 def load_infra() -> dict[str, Any]:

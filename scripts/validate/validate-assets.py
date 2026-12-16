@@ -198,20 +198,22 @@ def main() -> int:
     assert "FLUID_GITLAB_RUNNER_TOKEN" not in env_ex
 
     infra_keys = set((infra.get("infras") or {}).keys())
-    for name in ("stock-api", "sapient"):
-        st = stacks["stacks"][name]
-        ci = st.get("ci")
-        assert isinstance(ci, dict), f"{name}: ci block required"
-        assert ci.get("fluid_stack") == name, f"{name}: ci.fluid_stack == stack key"
-        di = ci.get("default_infra")
-        assert di in infra_keys, f"{name}: ci.default_infra in infras.json"
-        assert di in (st.get("carriers") or []), f"{name}: default_infra in carriers"
-        assert str(ci.get("template") or "").endswith("docker-compose.yml"), (
-            f"{name}: ci.template → docker-compose.yml"
-        )
-        assert ci.get("compose_project") == st.get("project_name"), (
-            f"{name}: ci.compose_project == project_name"
-        )
+    ext_path = ROOT / "assets" / "external-stacks.jsonc"
+    assert ext_path.is_file(), "missing assets/external-stacks.jsonc"
+    ext_stacks = load_jsonc(ext_path)
+    assert "order" not in ext_stacks, "external-stacks.jsonc must not define 'order'"
+    for name, st in (ext_stacks.get("stacks") or {}).items():
+        assert "ci" not in st, f"{name}: no ci block — provenance is external-stacks.jsonc"
+        assert st.get("placement") in ("single-writer", "replicated"), name
+        carriers = st.get("carriers") or []
+        assert carriers, f"{name}: carriers required"
+        for c in carriers:
+            assert c in infra_keys, f"{name}: carrier {c!r} not in infras.json"
+        assert "backup" in st and st["backup"] in (True, False), f"{name}: backup bool required"
+        assert st.get("compose_dir"), f"{name}: compose_dir required"
+        assert st.get("project_name"), f"{name}: project_name required"
+    for name, st in (stacks.get("stacks") or {}).items():
+        assert "ci" not in st, f"{name}: remove ci block from stacks.jsonc"
 
     cont = cfg.get("continuous") or {}
     for key in (

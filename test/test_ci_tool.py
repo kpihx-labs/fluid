@@ -24,26 +24,6 @@ class TestCiTool(unittest.TestCase):
         for stage in ("build", "test", "deploy", "place"):
             self.assertIn(f"- {stage}", body)
 
-    def test_validate_stock_api(self) -> None:
-        r = subprocess.run(
-            [sys.executable, str(CI_TOOL), "validate", "stock-api"],
-            check=False,
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-
-    def test_validate_sapient(self) -> None:
-        r = subprocess.run(
-            [sys.executable, str(CI_TOOL), "validate", "sapient"],
-            check=False,
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-
     def test_validate_all_ci_stacks(self) -> None:
         r = subprocess.run(
             [sys.executable, str(CI_TOOL), "validate"],
@@ -54,19 +34,16 @@ class TestCiTool(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
 
-    def test_render_contains_include(self) -> None:
+    def test_list_ci_stacks(self) -> None:
         r = subprocess.run(
-            [sys.executable, str(CI_TOOL), "render", "stock-api"],
+            [sys.executable, str(CI_TOOL), "list"],
             check=False,
             capture_output=True,
             text=True,
             cwd=str(ROOT),
         )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("include:", r.stdout)
-        self.assertIn("CI_RUNNER_TAG", r.stdout)
-        self.assertIn("node-a", r.stdout)
-        self.assertIn("stock-api", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("external_stacks", r.stdout)
 
 
 class TestManualRunnerDocs(unittest.TestCase):

@@ -1,26 +1,26 @@
-# Fluid CI template — docker compose deploy + fluid place
+# Fluid CI template — build/push + sync ~/.config/fluid/apps/<stack> + fluid place
 #
-# Include from an app repo (Stockline / Sapient / …) — do NOT hardcode runner tags:
+# Include from any external app repo (assets/external-stacks.jsonc):
 #
 #   include:
 #     - project: 'kpihx-labs/skills/fluid'
 #       file: '/assets/ci-templates/docker-compose.yml'
 #
 #   variables:
-#     CI_RUNNER_TAG: "node-a"   # MUST be an assets/infras.json key
-#     FLUID_STACK: "stock-api"            # stacks.jsonc key
-#     COMPOSE_PROJECT: "fluid-stock-api"
-#
-# Chain: push git → pipeline on runner tagged CI_RUNNER_TAG → build/test/deploy
-#         → fluid (fluid.sh place on the same carrier).
+#     CI_RUNNER_TAG: "node-a"        # default carrier (overridable at pipeline launch)
+#     FLUID_CARRIERS: "node-a,node-b"
+#     FLUID_STACK: "sapient"                   # external-stacks.jsonc key
+#     COMPOSE_PROJECT: "fluid-sapient"
+#     COMPOSE_FILE: "docker-compose.yml"
 
 variables:
   CI_RUNNER_TAG: "node-a"
+  FLUID_CARRIERS: "node-a,node-b"
   FLUID_STACK: ""
   COMPOSE_PROJECT: ""
-  COMPOSE_FILE: "compose.yaml"
-  # Path inside the job workspace that contains COMPOSE_FILE (app checkout or Fluid compose)
+  COMPOSE_FILE: "docker-compose.yml"
   COMPOSE_DIR: "."
+  FLUID_APPS_ROOT: "$HOME/.config/fluid/apps"
   GIT_STRATEGY: fetch
   FF_NETWORK_PER_BUILD: "true"
 
@@ -53,7 +53,13 @@ build:
       test -n "${COMPOSE_PROJECT}"
       test -d "${COMPOSE_DIR}"
       cd "${COMPOSE_DIR}"
+      if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
+        echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
+      fi
       docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" build
+      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-main}" ] && [ -n "${CI_REGISTRY_IMAGE:-}" ]; then
+        docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" push || true
+      fi
   interruptible: true
 
 test:
@@ -66,11 +72,10 @@ test:
     - |
       set -euo pipefail
       cd "${COMPOSE_DIR}"
-      # Prefer project test target when present; otherwise compose config validate
       if [ -f Makefile ] && grep -qE '^test:' Makefile; then
         make test
       elif docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" config >/dev/null; then
-        echo "OK: compose config valid (no Makefile test target)"
+        echo "OK: compose config valid"
       fi
   interruptible: true
 
@@ -84,15 +89,50 @@ deploy:
   script:
     - |
       set -euo pipefail
+      test -n "${FLUID_STACK}"
       test -n "${COMPOSE_PROJECT}"
       cd "${COMPOSE_DIR}"
-      docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" up -d --build --remove-orphans
-      docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" ps
+      APP_DIR="${FLUID_APPS_ROOT}/${FLUID_STACK}"
+      mkdir -p "${APP_DIR}"
+      cp -f "${COMPOSE_FILE}" "${APP_DIR}/${COMPOSE_FILE}"
+      if [ -f .env ]; then
+        cp -f .env "${APP_DIR}/.env"
+        chmod 600 "${APP_DIR}/.env"
+      fi
+      if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
+        echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
+      fi
+      docker compose -p "${COMPOSE_PROJECT}" -f "${APP_DIR}/${COMPOSE_FILE}" up -d --remove-orphans
+      docker compose -p "${COMPOSE_PROJECT}" -f "${APP_DIR}/${COMPOSE_FILE}" ps
+      # Auto-register / update external stack entry in Fluid external-stacks.jsonc
+      EXT_FILE="${FLUID_EXTERNAL_STACKS:-$HOME/.agents/skills/fluid/assets/external-stacks.jsonc}"
+      python3 - "${EXT_FILE}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}" <<'PY'
+import json, re, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+stack, carriers_csv, placement, proj, cfile, hcont, desc = sys.argv[2:9]
+data = {"version": 1, "stacks": {}}
+if p.is_file():
+    raw = re.sub(r"(?m)^[ \t]*//.*\n?", "", p.read_text(encoding="utf-8"))
+    data = json.loads(raw)
+data.setdefault("stacks", {})[stack] = {
+    "description": desc,
+    "kind": "container",
+    "placement": placement,
+    "carriers": [c.strip() for c in carriers_csv.split(",") if c.strip()],
+    "compose_dir": f"$HOME/.config/fluid/apps/{stack}",
+    "compose_file": cfile,
+    "project_name": proj,
+    "health": {"type": "docker", "container": hcont},
+    "replication": {"mode": "snapshot", "interval_sec": 300, "keep": 3},
+    "backup": False,
+}
+p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
   environment:
     name: fluid/${CI_RUNNER_TAG}/${FLUID_STACK}
   interruptible: false
 
-# After successful deploy on the infra runner: reconcile Fluid lease/placement
 fluid:
   stage: place
   tags:
@@ -104,12 +144,11 @@ fluid:
     - |
       set -euo pipefail
       test -n "${FLUID_STACK}"
-      F="${FLUID_CLI:-$HOME/.agents/skills/fluid/scripts/cli/fluid.sh}"
+      F="${FLUID_CLI:-$HOME/.agents/skills/fluid/scripts/fluid.sh}"
       if [ ! -x "$F" ]; then
         echo "FAIL: fluid CLI not found at $F — install Fluid skill on the runner host" >&2
         exit 1
       fi
-      # Same carrier as CI_RUNNER_TAG (runner registered with that infras.json key)
       export FLUID_IDENTITY="${FLUID_IDENTITY:-$CI_RUNNER_TAG}"
       "$F" place --force --yes "${FLUID_STACK}"
   interruptible: false

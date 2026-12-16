@@ -4,6 +4,7 @@ set -euo pipefail
 
 FLUID_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STACKS_FILE="${FLUID_ROOT}/assets/stacks.jsonc"
+EXTERNAL_STACKS_FILE="${FLUID_ROOT}/assets/external-stacks.jsonc"
 INFRA_FILE="${FLUID_ROOT}/assets/infras.json"
 CONFIG_FILE="${FLUID_ROOT}/assets/fluid.jsonc"
 FLUID_ENV_FILE="${FLUID_ROOT}/assets/.env"
@@ -104,13 +105,24 @@ PY
 fluid_ensure_secrets 0
 fluid_load_env
 
+fluid_stacks_json() {
+  python3 -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "scripts" / "core"))
+from paths import load_all_stacks
+import json
+print(json.dumps(load_all_stacks(Path(sys.argv[2]), Path(sys.argv[3]))))
+' "$FLUID_ROOT" "$STACKS_FILE" "$EXTERNAL_STACKS_FILE"
+}
+
 fluid_order() {
   fluid_jsonc_strip "$STACKS_FILE" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("\n".join(d.get("order",[])))'
 }
 
 fluid_stack_field() {
   local stack="$1" field="$2"
-  fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
+  fluid_stacks_json | python3 -c '
 import json,sys,os
 stack,field=sys.argv[1],sys.argv[2]
 d=json.load(sys.stdin)["stacks"][stack]
@@ -615,14 +627,14 @@ fluid_continuous() {
 fluid_check() {
   local stack="$1"
   local htype hport cname
-  htype="$(fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
+  htype="$(fluid_stacks_json | python3 -c '
 import json,sys
 s=sys.argv[1]; h=json.load(sys.stdin)["stacks"][s].get("health") or {}
 print(h.get("type") or "docker")
 ' "$stack")"
   case "$htype" in
     tcp)
-      hport="$(fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
+      hport="$(fluid_stacks_json | python3 -c '
 import json,sys
 s=sys.argv[1]; h=json.load(sys.stdin)["stacks"][s].get("health") or {}
 print(h.get("port") or "")
@@ -639,7 +651,7 @@ print(h.get("port") or "")
       echo "FAIL: $stack tcp/$hport closed"; return 1
       ;;
     docker|*)
-      cname="$(fluid_jsonc_strip "$STACKS_FILE" | python3 -c '
+      cname="$(fluid_stacks_json | python3 -c '
 import json,sys
 s=sys.argv[1]; d=json.load(sys.stdin)["stacks"][s]
 h=d.get("health") or {}
@@ -719,6 +731,38 @@ END \$\$;"
   fluid_log_info "postgres provisioned stack=${stack} user=${app_user} dbs=${dbs_list}"
 }
 
+fluid_ensure_mongo_db() {
+  local stack="$1" dir="$2"
+  [[ "$stack" == "mongo" ]] && return 0
+  local env_file="$dir/.env"
+  [[ -f "$env_file" ]] || return 0
+  local app_user app_pass app_db
+  app_user="$(grep -E '^MONGODB_USER=' "$env_file" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  app_pass="$(grep -E '^MONGODB_PASSWORD=' "$env_file" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  app_db="$(grep -E '^MONGODB_DATABASE=' "$env_file" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  [[ -n "$app_user" && -n "$app_pass" && -n "$app_db" ]] || return 0
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'mongo' || return 0
+
+  local mongo_env="$FLUID_ROOT/assets/compose/mongo/.env"
+  [[ -f "$mongo_env" ]] || return 0
+  local root_user root_pass
+  root_user="$(grep -E '^MONGO_INITDB_ROOT_USERNAME=' "$mongo_env" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  root_pass="$(grep -E '^MONGO_INITDB_ROOT_PASSWORD=' "$mongo_env" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  [[ -n "$root_user" && -n "$root_pass" ]] || return 0
+
+  docker exec -i -e ROOT_USER="$root_user" -e ROOT_PASS="$root_pass" -e APP_USER="$app_user" -e APP_PASS="$app_pass" -e APP_DB="$app_db" mongo \
+    mongosh --quiet --tls --tlsAllowInvalidCertificates --authenticationDatabase admin -u "$root_user" -p "$root_pass" --eval '
+      const dbApp = db.getSiblingDB(process.env.APP_DB);
+      const u = dbApp.getUser(process.env.APP_USER);
+      if (!u) {
+        dbApp.createUser({ user: process.env.APP_USER, pwd: process.env.APP_PASS, roles: [{ role: "readWrite", db: process.env.APP_DB }] });
+      } else {
+        dbApp.updateUser(process.env.APP_USER, { pwd: process.env.APP_PASS, roles: [{ role: "readWrite", db: process.env.APP_DB }] });
+      }
+    ' >/dev/null || return 1
+  fluid_log_info "mongo provisioned stack=${stack} user=${app_user} db=${app_db}"
+}
+
 fluid_compose_up() {
   local stack="$1"
   local dir file proj infra rc
@@ -743,6 +787,7 @@ print(ips[0] if ips else "")
   fi
   [[ -n "$tailnet_ip" ]] || tailnet_ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
   fluid_ensure_postgres_db "$stack" "$dir" || { fluid_log_fail "postgres provisioning failed stack=${stack}"; return 1; }
+  fluid_ensure_mongo_db "$stack" "$dir" || { fluid_log_fail "mongo provisioning failed stack=${stack}"; return 1; }
   set +e
   if [[ "$stack" == "fluid" ]]; then
     (

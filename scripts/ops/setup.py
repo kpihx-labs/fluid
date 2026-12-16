@@ -433,8 +433,10 @@ def main() -> int:
             fluidlog.session_end(rc)
         return rc
 
+    from paths import load_all_stacks
+
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
-    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
+    stacks = load_all_stacks()
     infra = load_jsonc(ROOT / "assets" / "infras.json")
     if not ENV_FILE.is_file():
         raise SystemExit(

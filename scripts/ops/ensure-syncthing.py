@@ -199,8 +199,10 @@ def wait_gui(addr: str, seconds: float = 25.0) -> bool:
 
 
 def ensure(*, force_docker: bool = False) -> int:
+    from paths import load_all_stacks
+
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
-    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
+    stacks = load_all_stacks()
     if not continuous_needed(stacks):
         print(json.dumps({"ok": True, "skipped": True, "reason": "no continuous stacks"}))
         return 0

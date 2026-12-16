@@ -1,0 +1,6 @@
+{
+  // Fluid external application stacks (auto-populated by GitLab Runner CI on deploy).
+  // Exact same per-stack schema as assets/stacks.jsonc, without top-level "order".
+  "version": 1,
+  "stacks": {}
+}

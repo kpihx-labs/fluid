@@ -115,10 +115,12 @@ class FluidState:
         self.infra = infra
         self.cfg_path = cfg_path
         self.stacks_path = stacks_path
+        self.external_stacks_path = stacks_path.parent / "external-stacks.jsonc"
         self.infra_path = infra_path
         self._mtimes = {
             "cfg": file_mtime(cfg_path),
             "stacks": file_mtime(stacks_path),
+            "external_stacks": file_mtime(self.external_stacks_path),
             "infra": file_mtime(infra_path),
         }
         self.lock = threading.RLock()
@@ -339,6 +341,13 @@ class FluidState:
                     if self.stacks_path.exists()
                     else self.stacks
                 )
+                ext_path = self.stacks_path.parent / "external-stacks.jsonc"
+                if ext_path.exists():
+                    ext_data = load_json_file(ext_path)
+                    stacks = dict(stacks)
+                    merged = dict(stacks.get("stacks") or {})
+                    merged.update(ext_data.get("stacks") or {})
+                    stacks["stacks"] = merged
                 infra = (
                     load_json_file(self.infra_path)
                     if self.infra_path.exists()
@@ -353,6 +362,7 @@ class FluidState:
             self._mtimes = {
                 "cfg": file_mtime(self.cfg_path),
                 "stacks": file_mtime(self.stacks_path),
+                "external_stacks": file_mtime(self.external_stacks_path),
                 "infra": file_mtime(self.infra_path),
             }
             # Re-detect only if identity empty/unknown
@@ -376,6 +386,7 @@ class FluidState:
         return (
             file_mtime(self.cfg_path) != self._mtimes["cfg"]
             or file_mtime(self.stacks_path) != self._mtimes["stacks"]
+            or file_mtime(self.external_stacks_path) != self._mtimes["external_stacks"]
             or file_mtime(self.infra_path) != self._mtimes["infra"]
         )
 
@@ -1570,6 +1581,12 @@ def main() -> None:
     infra_path = Path(os.environ.get("FLUID_INFRA", "/config/infras.json"))
     cfg = load_json_file(cfg_path) if cfg_path.exists() else {}
     stacks = load_json_file(stacks_path) if stacks_path.exists() else {"stacks": {}}
+    ext_path = stacks_path.parent / "external-stacks.jsonc"
+    if ext_path.exists():
+        ext_data = load_json_file(ext_path)
+        merged = dict(stacks.get("stacks") or {})
+        merged.update(ext_data.get("stacks") or {})
+        stacks["stacks"] = merged
     infra = load_json_file(infra_path) if infra_path.exists() else {"infras": {}}
 
     STATE = FluidState(

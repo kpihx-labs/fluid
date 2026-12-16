@@ -274,7 +274,9 @@ def run_backup(target: str) -> int:
     load_dotenv()
     fluidlog.step("backup run target=%s", target)
     fluidlog.debug("config: loaded stacks.jsonc + fluid.jsonc (secrets from .env, not logged)")
-    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
+    from paths import load_all_stacks
+
+    stacks = load_all_stacks()
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
     bcfg = cfg_backup(cfg)
     if "enabled" not in bcfg:
