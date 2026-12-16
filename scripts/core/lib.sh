@@ -667,6 +667,55 @@ fluid_check_all() {
 
 # ── compose ─────────────────────────────────────────────────────────────────
 
+fluid_ensure_postgres_db() {
+  local stack="$1" dir="$2"
+  [[ "$stack" == "postgres" ]] && return 0
+  local env_file="$dir/.env"
+  [[ -f "$env_file" ]] || return 0
+  local app_user app_pass app_db app_dbs
+  app_user="$(grep -E '^POSTGRES_USER=' "$env_file" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  app_pass="$(grep -E '^POSTGRES_PASSWORD=' "$env_file" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  app_db="$(grep -E '^POSTGRES_DB=' "$env_file" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  app_dbs="$(grep -E '^POSTGRES_DBS=' "$env_file" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+  [[ -n "$app_user" && -n "$app_pass" ]] || return 0
+  [[ -n "$app_db" || -n "$app_dbs" ]] || return 0
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'postgres' || return 0
+
+  local pg_env="$FLUID_ROOT/assets/compose/postgres/.env"
+  local pg_admin="kpihx"
+  if [[ -f "$pg_env" ]]; then
+    local parsed_admin
+    parsed_admin="$(grep -E '^POSTGRES_USER=' "$pg_env" | head -n1 | cut -d= -f2- | tr -d '\r"'\''')"
+    [[ -n "$parsed_admin" ]] && pg_admin="$parsed_admin"
+  fi
+
+  local esc_pass="${app_pass//\'/\'\'}"
+  local esc_user="${app_user//\"/\"\"}"
+  local sql="DO \$\$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${app_user//\'/\'\'}') THEN
+    CREATE ROLE \"${esc_user}\" WITH LOGIN PASSWORD '${esc_pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+  ELSE
+    ALTER ROLE \"${esc_user}\" WITH PASSWORD '${esc_pass}';
+  END IF;
+END \$\$;"
+
+  docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "$pg_admin" -d postgres <<<"$sql" >/dev/null || return 1
+
+  local dbs_list="${app_dbs:-$app_db}"
+  local db
+  IFS=',' read -ra _dbs <<<"$dbs_list"
+  for db in "${_dbs[@]}"; do
+    db="${db// /}"
+    [[ -n "$db" ]] || continue
+    local exists
+    exists="$(docker exec -i postgres psql -U "$pg_admin" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${db//\'/\'\'}'")"
+    if [[ "$exists" != "1" ]]; then
+      docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "$pg_admin" -d postgres -c "CREATE DATABASE \"${db//\"/\"\"}\" OWNER \"${esc_user}\";" >/dev/null || return 1
+    fi
+  done
+  fluid_log_info "postgres provisioned stack=${stack} user=${app_user} dbs=${dbs_list}"
+}
+
 fluid_compose_up() {
   local stack="$1"
   local dir file proj infra rc
@@ -690,6 +739,7 @@ print(ips[0] if ips else "")
 ' "$INFRA_FILE" "$infra" 2>/dev/null || true)"
   fi
   [[ -n "$tailnet_ip" ]] || tailnet_ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+  fluid_ensure_postgres_db "$stack" "$dir" || { fluid_log_fail "postgres provisioning failed stack=${stack}"; return 1; }
   set +e
   if [[ "$stack" == "fluid" ]]; then
     (
