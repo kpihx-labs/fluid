@@ -1,0 +1,43 @@
+# Fluid MongoDB 7 + Mongo Express stack (mongo.kpihx-labs.com).
+services:
+  mongo:
+    image: mongo:7
+    container_name: mongo
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD}
+    networks:
+      - proxy
+    volumes:
+      - mongo_data:/data/db
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+
+  mongo-express:
+    image: mongo-express:latest
+    container_name: mongo-express
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    environment:
+      ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_INITDB_ROOT_USERNAME}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_INITDB_ROOT_PASSWORD}
+      ME_CONFIG_MONGODB_SERVER: mongo
+      ME_CONFIG_BASICAUTH: "false"
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.mongo-trusted.rule=Host(`mongo.kpihx-labs.com`)"
+      - "traefik.http.routers.mongo-trusted.entrypoints=websecure"
+      - "traefik.http.routers.mongo-trusted.tls=true"
+      - "traefik.http.routers.mongo-trusted.tls.certresolver=myresolver"
+      - "traefik.http.routers.mongo-trusted.middlewares=auth"
+
+volumes:
+  mongo_data:
+
+networks:
+  proxy:
+    external: true
