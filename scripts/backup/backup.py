@@ -165,37 +165,52 @@ def tar_dir(src: Path, archive: Path) -> None:
         tf.add(src, arcname=".")
 
 
+def tar_docker_volume(vol: str, archive: Path) -> None:
+    with archive.open("wb") as out:
+        r = subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{vol}:/src:ro", "alpine:latest", "tar", "-C", "/src", "-czf", "-", "."],
+            stdout=out,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"docker volume tar failed for {vol}: {r.stderr.decode(errors='replace').strip()}")
+
+
 def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg: dict) -> Path:
-    _vol, mp = first_volume(list(spec.get("volume_names") or []))
-    tmp = Path(tempfile.mkdtemp(prefix=f"fluid-bak-{name}-"))
-    try:
-        sqlite_db = spec.get("sqlite_db") or "db.sqlite3"
-        db = mp / sqlite_db
-        sqlite3_bin = bcfg.get("sqlite3_bin") or "sqlite3"
-        if shutil.which(sqlite3_bin) and db.is_file():
-            subprocess.run(
-                [sqlite3_bin, str(db), f".backup '{tmp / sqlite_db}'"],
-                check=True,
-            )
-        else:
-            for item in mp.iterdir():
-                target = tmp / item.name
-                if item.is_dir():
-                    shutil.copytree(item, target, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(item, target)
-        for rel in spec.get("extra_files") or []:
-            src = mp / rel
-            if src.is_file():
-                shutil.copy2(src, tmp / Path(rel).name)
-        for rel in spec.get("extra_dirs") or []:
-            src = mp / rel
-            if src.is_dir():
-                shutil.copytree(src, tmp / Path(rel).name, dirs_exist_ok=True)
-        archive = dest / f"{name}_{stamp}.tar.gz"
-        tar_dir(tmp, archive)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    vol, mp = first_volume(list(spec.get("volume_names") or []))
+    archive = dest / f"{name}_{stamp}.tar.gz"
+    if not os.access(mp, os.R_OK | os.X_OK):
+        tar_docker_volume(vol, archive)
+    else:
+        tmp = Path(tempfile.mkdtemp(prefix=f"fluid-bak-{name}-"))
+        try:
+            sqlite_db = spec.get("sqlite_db") or "db.sqlite3"
+            db = mp / sqlite_db
+            sqlite3_bin = bcfg.get("sqlite3_bin") or "sqlite3"
+            if shutil.which(sqlite3_bin) and db.is_file():
+                subprocess.run(
+                    [sqlite3_bin, str(db), f".backup '{tmp / sqlite_db}'"],
+                    check=True,
+                )
+            else:
+                for item in mp.iterdir():
+                    target = tmp / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, target, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(item, target)
+            for rel in spec.get("extra_files") or []:
+                src = mp / rel
+                if src.is_file():
+                    shutil.copy2(src, tmp / Path(rel).name)
+            for rel in spec.get("extra_dirs") or []:
+                src = mp / rel
+                if src.is_dir():
+                    shutil.copytree(src, tmp / Path(rel).name, dirs_exist_ok=True)
+            tar_dir(tmp, archive)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
     if spec.get("encrypt"):
         archive = maybe_encrypt(archive, bcfg)
     maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
@@ -223,9 +238,12 @@ def backup_pg_dump(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg
 
 
 def backup_docker_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg: dict) -> Path:
-    _vol, mp = first_volume(list(spec.get("volume_names") or []))
+    vol, mp = first_volume(list(spec.get("volume_names") or []))
     archive = dest / f"{name}_{stamp}.tar.gz"
-    tar_dir(mp, archive)
+    if not os.access(mp, os.R_OK | os.X_OK):
+        tar_docker_volume(vol, archive)
+    else:
+        tar_dir(mp, archive)
     if spec.get("encrypt"):
         archive = maybe_encrypt(archive, bcfg)
     maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
