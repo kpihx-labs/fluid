@@ -32,6 +32,7 @@ services:
       - ${FLUID_ROOT:-../../..}:/fluid
       - fluid_state:/var/lib/fluid
       - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro
+      - ${FLUID_RUN_DIR:-${HOME}/.local/share/fluid/run}:/run/fluid
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7676/health', timeout=2)"]
       interval: 15s

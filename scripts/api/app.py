@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socketserver
 import subprocess
 import sys
 import threading
@@ -1625,6 +1626,27 @@ def main() -> None:
 
     threading.Thread(target=push_loop, name="fluid-push", daemon=True).start()
     threading.Thread(target=reload_watch_loop, name="fluid-reload", daemon=True).start()
+
+    sock_env = os.environ.get("FLUID_API_SOCKET") or "/run/fluid/api.sock"
+    sock_path = Path(sock_env)
+    if sock_path.parent.is_dir():
+        try:
+            sock_path.unlink(missing_ok=True)
+
+            class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+                daemon_threads = True
+
+                def get_request(self):
+                    req, _ = super().get_request()
+                    return req, ("unix", 0)
+
+            unix_server = ThreadingUnixHTTPServer(str(sock_path), Handler)
+            os.chmod(sock_path, 0o666)
+            threading.Thread(target=unix_server.serve_forever, name="fluid-unix", daemon=True).start()
+            print(f"fluid api unix socket={sock_path}", flush=True)
+        except OSError as exc:
+            print(f"fluid api unix socket skipped ({sock_path}): {exc}", flush=True)
+
     server = ThreadingHTTPServer((host, port), Handler)
     print(
         f"fluid api identity={STATE.identity} listen={host}:{port} "

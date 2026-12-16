@@ -95,7 +95,7 @@ def vol_mount(name: str) -> Path | None:
 def first_volume(names: list[str]) -> tuple[str, Path]:
     for n in names:
         mp = vol_mount(n)
-        if mp and mp.is_dir():
+        if mp:
             return n, mp
     raise FileNotFoundError(f"no docker volume among {names}")
 
@@ -116,7 +116,7 @@ def maybe_encrypt(archive: Path, bcfg: dict) -> Path:
         fluidlog.error("backup.gpg.enabled but FLUID_VAULT_PASSPHRASE empty")
         raise SystemExit(
             "backup.gpg.enabled=true but FLUID_VAULT_PASSPHRASE is empty — "
-            "set it in assets/.env (or run: fluid.sh deploy to be prompted)"
+            "set it in .env (or run: fluid deploy to be prompted)"
         )
     gpg_bin = bcfg.get("gpg_bin") or "gpg"
     out = Path(str(archive) + ".gpg")
