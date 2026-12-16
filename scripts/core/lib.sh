@@ -711,7 +711,10 @@ END \$\$;"
     exists="$(docker exec -i postgres psql -U "$pg_admin" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${db//\'/\'\'}'")"
     if [[ "$exists" != "1" ]]; then
       docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "$pg_admin" -d postgres -c "CREATE DATABASE \"${db//\"/\"\"}\" OWNER \"${esc_user}\";" >/dev/null || return 1
+    else
+      docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "$pg_admin" -d postgres -c "ALTER DATABASE \"${db//\"/\"\"}\" OWNER TO \"${esc_user}\";" >/dev/null || return 1
     fi
+    docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "$pg_admin" -d "$db" -c "GRANT ALL ON SCHEMA public TO \"${esc_user}\";" >/dev/null || return 1
   done
   fluid_log_info "postgres provisioned stack=${stack} user=${app_user} dbs=${dbs_list}"
 }
