@@ -28,7 +28,7 @@ from pathlib import Path
 
 import fluid_logging as fluidlog
 
-ENV_FILE = ROOT / "assets" / ".env"
+ENV_FILE = ROOT / ".env"
 
 
 def load_jsonc(path: Path) -> dict:

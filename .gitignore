@@ -1,10 +1,11 @@
+.env
 **/.env
-# Fluid general secrets (canonical path — sibling of fluid.jsonc)
-assets/.env
-**/letsencrypt/acme.json
-**/work/
-**/conf/AdGuardHome.yaml
-**/n8n_data/
-*.gpg
-.vault_secret
-**/.vault_secret
+*~
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+dist/
+build/
+assets/compose/adguard/work/
+assets/compose/traefik/letsencrypt/

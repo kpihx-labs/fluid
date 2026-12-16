@@ -1,0 +1,16 @@
+[project]
+name = "fluid"
+version = "0.1.0"
+description = "P2P meta-placement orchestrator for Docker Compose stacks across Tailscale nodes"
+authors = [
+    { name = "KpihX", email = "user@example.com" }
+]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+fluid = "fluid.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.10.3,<0.11.0"]
+build-backend = "uv_build"

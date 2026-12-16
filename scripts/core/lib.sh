@@ -2,13 +2,13 @@
 # fluid/scripts/core/lib.sh — P2P + full manual control plane
 set -euo pipefail
 
-FLUID_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+export FLUID_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STACKS_FILE="${FLUID_ROOT}/assets/stacks.jsonc"
-EXTERNAL_STACKS_FILE="${FLUID_ROOT}/assets/external-stacks.jsonc"
+EXTERNAL_STACKS_FILE="${FLUID_EXTERNAL_STACKS:-${HOME}/.config/fluid/external-stacks.jsonc}"
 INFRA_FILE="${FLUID_ROOT}/assets/infras.json"
 CONFIG_FILE="${FLUID_ROOT}/assets/fluid.jsonc"
-FLUID_ENV_FILE="${FLUID_ROOT}/assets/.env"
-FLUID_ENV_EXAMPLE="${FLUID_ROOT}/assets/.env.example"
+FLUID_ENV_FILE="${FLUID_ROOT}/.env"
+FLUID_ENV_EXAMPLE="${FLUID_ROOT}/.env.example"
 P2P_PY="${FLUID_ROOT}/scripts/ops/p2p.py"
 
 # Shared syslog logging (Ubuntu `logger` → journald). Idempotent.

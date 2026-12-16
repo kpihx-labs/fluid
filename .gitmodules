@@ -1,0 +1,4 @@
+[submodule "fluid-board"]
+	path = fluid-board
+	url = ssh://git@altssh.gitlab.com:443/kpihx-labs/fluid-board.git
+	branch = main

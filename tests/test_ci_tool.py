@@ -51,7 +51,7 @@ class TestManualRunnerDocs(unittest.TestCase):
         self.assertFalse((ROOT / "scripts" / "ops" / "runner-register.py").is_file())
 
     def test_env_example_has_no_runner_token(self) -> None:
-        body = (ROOT / "assets" / ".env.example").read_text(encoding="utf-8")
+        body = (ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertNotIn("FLUID_GITLAB_RUNNER_TOKEN", body)
         self.assertIn("Create group runner", body)
 

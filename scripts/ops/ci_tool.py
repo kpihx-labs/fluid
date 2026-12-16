@@ -13,7 +13,7 @@ from pathlib import Path as _Path
 _CORE = _Path(__file__).resolve().parents[1] / "core"
 if str(_CORE) not in sys.path:
     sys.path.insert(0, str(_CORE))
-from paths import ROOT, ensure_import_path, load_jsonc  # noqa: E402
+from paths import ROOT, ensure_import_path, external_stacks_path, load_jsonc  # noqa: E402
 
 ensure_import_path()
 
@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-EXTERNAL_STACKS_FILE = ROOT / "assets" / "external-stacks.jsonc"
+EXTERNAL_STACKS_FILE = external_stacks_path()
 INFRAS_FILE = ROOT / "assets" / "infras.json"
 TEMPLATE_FILE = ROOT / "assets" / "ci-templates" / "docker-compose.yml"
 

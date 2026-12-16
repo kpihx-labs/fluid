@@ -71,3 +71,15 @@ This is the final step of the legacy infrastructure → PVE Debian migration. Do
 4. **Rollback plan:** if anything breaks, revert BOTH split entries in the Tailscale console to the legacy resolver (`e.g. <legacy-dns>`), re-run the verification commands, and undo any post-switch file edits. The legacy resolver must still be reachable for rollback to help — otherwise restore it first.
 
 Keep Markdown docs generic: hosting-network IPs appear only as `e.g. <placeholder>` examples, never as truth values. Public resolvers (`1.1.1.1`, `8.8.8.8`) and public hostnames (`*.kpihx-labs.com`) may be hardcoded.
+
+---
+
+## Architecture & Migration Notes (2026-12-16)
+
+- **Fluid standalone project**: moved to `~/Labs/KpihX-Labs/fluid` (`kpihx-labs/fluid` on GitHub & GitLab); lightweight pointer skill `k-fluid` in `~/.agents/skills/k-fluid`.
+- **Fundamental internal stacks remaining to deploy on `node-a`**: `portainer` (`portainer.kpihx-labs.com`), `proxmox` (`proxmox.kpihx-labs.com` via Traefik dynamic route), and `watchtower`.
+- **External app stacks to migrate later** (via `include: kpihx-labs/fluid /assets/ci-templates/docker-compose.yml` → `~/.config/fluid/external-stacks.jsonc`):
+  - `stock-api`
+  - `kpihx-labs` (portal)
+  - `kpihx-labs-assets`
+- **`sentinel`**: removed from `stacks.jsonc`; will be permanently deleted in favor of **`fluid-board`** (git submodule `~/Labs/KpihX-Labs/fluid/fluid-board/`, `kpihx-labs/fluid-board`, `https://fluid.kpihx-labs.com`).

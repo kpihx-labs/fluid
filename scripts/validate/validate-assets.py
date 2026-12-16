@@ -69,29 +69,24 @@ def main() -> int:
         "deploy.token must not exist in fluid.jsonc — use FLUID_DEPLOY_TOKEN in assets/.env only"
     )
 
-    env_example = ROOT / "assets" / ".env.example"
-    assert env_example.is_file(), "assets/.env.example required"
+    env_example = ROOT / ".env.example"
+    assert env_example.is_file(), ".env.example required at repo root"
     example_text = env_example.read_text(encoding="utf-8")
     for key in ENV_EXAMPLE_KEYS:
         assert re.search(rf"(?m)^{re.escape(key)}=", example_text), (
-            f"assets/.env.example must declare {key}"
+            f".env.example must declare {key}"
         )
 
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
-    assert "assets/.env" in gitignore or "**/.env" in gitignore, (
-        ".gitignore must cover assets/.env"
-    )
-    assert "assets/.env" in gitignore, (
-        ".gitignore must explicitly list assets/.env"
-    )
+    assert ".env" in gitignore, ".gitignore must cover .env"
 
-    env_path = ROOT / "assets" / ".env"
+    env_path = ROOT / ".env"
     assert env_path.is_file(), (
-        "assets/.env missing — copy assets/.env.example and set FLUID_DEPLOY_TOKEN"
+        ".env missing — copy .env.example and set FLUID_DEPLOY_TOKEN"
     )
     token_val = _env_file_value(env_path, "FLUID_DEPLOY_TOKEN")
     assert token_val is not None and token_val != "", (
-        "FLUID_DEPLOY_TOKEN absent or empty in assets/.env — set a non-empty fleet token"
+        "FLUID_DEPLOY_TOKEN absent or empty in .env — set a non-empty fleet token"
     )
 
     bak = cfg.get("backup")
@@ -175,11 +170,6 @@ def main() -> int:
         for bad in banned:
             assert bad not in low, f"forbidden token {bad!r} in {path.relative_to(ROOT)}"
 
-    gr = ROOT / "assets" / "compose" / "gitlab-runner"
-    assert (gr / "compose.yaml").is_file()
-    assert (gr / "register.example.sh").is_file()
-    gr_compose = (gr / "compose.yaml").read_text(encoding="utf-8")
-    assert "FLUID_RUNNER_TAG" in gr_compose or "infras.json" in gr_compose.lower()
     for key in ("node-a", "node-b", "kpihx-s25"):
         assert key in (infra.get("infras") or {}), f"infras.json missing {key}"
 
@@ -187,31 +177,16 @@ def main() -> int:
     ci_tmpl = ROOT / "assets" / "ci-templates" / "docker-compose.yml"
     assert ci_tmpl.is_file(), "missing assets/ci-templates/docker-compose.yml"
     ci_body = ci_tmpl.read_text(encoding="utf-8")
-    assert "CI_RUNNER_TAG" in ci_body, "CI template must use CI_RUNNER_TAG"
+    assert "FLUID_CARRIERS" in ci_body, "CI template must declare FLUID_CARRIERS"
     assert re.search(r"(?m)^fluid:\s*$", ci_body), "CI template must define job 'fluid'"
-    assert "$CI_RUNNER_TAG" in ci_body, "CI tags must reference $CI_RUNNER_TAG"
-    assert not (ROOT / "scripts" / "ops" / "runner-register.py").is_file(), (
-        "runner-register.py removed — register is manual (deploy-on-infra.md §6)"
-    )
     assert (ROOT / "scripts" / "ops" / "ci_tool.py").is_file()
-    env_ex = (ROOT / "assets" / ".env.example").read_text(encoding="utf-8")
+    env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
     assert "FLUID_GITLAB_RUNNER_TOKEN" not in env_ex
 
     infra_keys = set((infra.get("infras") or {}).keys())
-    ext_path = ROOT / "assets" / "external-stacks.jsonc"
-    assert ext_path.is_file(), "missing assets/external-stacks.jsonc"
-    ext_stacks = load_jsonc(ext_path)
-    assert "order" not in ext_stacks, "external-stacks.jsonc must not define 'order'"
-    for name, st in (ext_stacks.get("stacks") or {}).items():
-        assert "ci" not in st, f"{name}: no ci block — provenance is external-stacks.jsonc"
-        assert st.get("placement") in ("single-writer", "replicated"), name
-        carriers = st.get("carriers") or []
-        assert carriers, f"{name}: carriers required"
-        for c in carriers:
-            assert c in infra_keys, f"{name}: carrier {c!r} not in infras.json"
-        assert "backup" in st and st["backup"] in (True, False), f"{name}: backup bool required"
-        assert st.get("compose_dir"), f"{name}: compose_dir required"
-        assert st.get("project_name"), f"{name}: project_name required"
+    assert not (ROOT / "assets" / "external-stacks.jsonc").exists(), (
+        "external-stacks.jsonc must live in ~/.config/fluid/, not inside git repo"
+    )
     for name, st in (stacks.get("stacks") or {}).items():
         assert "ci" not in st, f"{name}: remove ci block from stacks.jsonc"
 

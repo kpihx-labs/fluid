@@ -1,22 +1,24 @@
 # Fluid CI template — build/push + sync ~/.config/fluid/apps/<stack> + fluid place
 #
-# Include from any external app repo (assets/external-stacks.jsonc):
+# Include from any external app repo:
 #
 #   include:
-#     - project: 'kpihx-labs/skills/fluid'
+#     - project: 'kpihx-labs/fluid'
 #       file: '/assets/ci-templates/docker-compose.yml'
 #
 #   variables:
-#     CI_RUNNER_TAG: "node-a"        # default carrier (overridable at pipeline launch)
 #     FLUID_CARRIERS: "node-a,node-b"
-#     FLUID_STACK: "sapient"                   # external-stacks.jsonc key
+#     FLUID_STACK: "sapient"
+#     FLUID_PLACEMENT: "single-writer"
+#     FLUID_HEALTH_CONTAINER: "sapient-api"
 #     COMPOSE_PROJECT: "fluid-sapient"
 #     COMPOSE_FILE: "docker-compose.yml"
 
 variables:
-  CI_RUNNER_TAG: "node-a"
   FLUID_CARRIERS: "node-a,node-b"
+  CI_RUNNER_TAG: "node-a"
   FLUID_STACK: ""
+  FLUID_PLACEMENT: "single-writer"
   COMPOSE_PROJECT: ""
   COMPOSE_FILE: "docker-compose.yml"
   COMPOSE_DIR: "."
@@ -48,7 +50,6 @@ build:
   script:
     - |
       set -euo pipefail
-      test -n "${CI_RUNNER_TAG}"
       test -n "${COMPOSE_PROJECT}"
       test -d "${COMPOSE_DIR}"
       cd "${COMPOSE_DIR}"
@@ -101,8 +102,9 @@ deploy:
       if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
         echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
       fi
-      # Auto-register / update external stack entry in Fluid external-stacks.jsonc
-      EXT_FILE="${FLUID_EXTERNAL_STACKS:-$HOME/.agents/skills/fluid/assets/external-stacks.jsonc}"
+      # Auto-register / update external stack entry in ~/.config/fluid/external-stacks.jsonc (outside git)
+      EXT_FILE="${FLUID_EXTERNAL_STACKS:-$HOME/.config/fluid/external-stacks.jsonc}"
+      mkdir -p "$(dirname "${EXT_FILE}")"
       python3 -c '
       import json, re, sys
       from pathlib import Path
@@ -141,10 +143,10 @@ fluid:
     - |
       set -euo pipefail
       test -n "${FLUID_STACK}"
-      F="${FLUID_CLI:-$HOME/.agents/skills/fluid/scripts/fluid.sh}"
-      if [ ! -x "$F" ]; then
-        echo "FAIL: fluid CLI not found at $F — install Fluid skill on the runner host" >&2
-        exit 1
+      if command -v fluid >/dev/null 2>&1; then
+        F="$(command -v fluid)"
+      else
+        F="${FLUID_CLI:-$HOME/Labs/KpihX-Labs/fluid/scripts/fluid.sh}"
       fi
       export FLUID_IDENTITY="${FLUID_IDENTITY:-$CI_RUNNER_TAG}"
       "$F" place --force --yes "${FLUID_STACK}"

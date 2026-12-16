@@ -495,7 +495,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "stack": name, "error": str(e)}))
             return 1
         path.mkdir(parents=True, exist_ok=True)
-        (path / ".stfolder").mkdir(exist_ok=True)
+        try:
+            (path / ".stfolder").mkdir(exist_ok=True)
+        except PermissionError:
+            pass
         ftype = "sendonly" if args.identity == holder else "receiveonly"
         peers = [p for p in [holder, *window] if p != args.identity]
         write_status(

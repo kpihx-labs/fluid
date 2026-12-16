@@ -1,34 +1,31 @@
-.DEFAULT_GOAL := help
-SHELL := /bin/zsh
+.PHONY: check test install install-dev purge purge-force push
 
-.PHONY: help status check stack-check test push
+SHELL := /usr/bin/env bash
 
-F := scripts/fluid.sh
+check:
+	python3 scripts/validate/validate-assets.py
+	$(MAKE) test
 
-help: ## Show targets
-	@grep -E '^[a-zA-Z_-]+:.*?##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
+test:
+	python3 tests/test_zombie_guard.py
+	python3 tests/test_k_window.py
+	python3 tests/test_continuous_config.py
+	python3 tests/test_edge_resilience.py
+	python3 tests/test_ci_tool.py
+	python3 tests/test_peer_url.py
 
-status: ## fluid.sh status
-	@bash $(F) status
+install:
+	uv tool install --force .
 
-check: ## Validate assets + run all tests under test/
-	@bash $(F) status >/dev/null
-	@test -x $(F)
-	@chmod +x scripts/ops/p2p.py scripts/fluid.sh
-	@python3 scripts/validate/validate-assets.py
-	@$(MAKE) test
+install-dev:
+	uv tool install --force --editable .
 
-test: ## Run unit tests in test/
-	@python3 test/test_zombie_guard.py
-	@python3 test/test_k_window.py
-	@python3 test/test_continuous_config.py
-	@python3 test/test_edge_resilience.py
-	@python3 test/test_ci_tool.py
-	@python3 test/test_peer_url.py
+purge:
+	uv tool uninstall fluid || true
 
-stack-check: ## fluid.sh status STACK=… (health of one stack)
-	@bash $(F) status "$(STACK)"
+purge-force: purge
+	rm -rf "$$HOME/.config/fluid" "$$HOME/.local/share/fluid"
 
-push: ## Push main → gitlab then github (never origin)
-	@branch="$$(git branch --show-current)"; \
-	git push gitlab "$$branch" && git push github "$$branch"
+push:
+	git push gitlab main
+	git push github main

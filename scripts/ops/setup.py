@@ -34,7 +34,7 @@ from typing import Any
 
 SYSTEMD_SRC = ROOT / "assets" / "systemd"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
-ENV_FILE = ROOT / "assets" / ".env"
+ENV_FILE = ROOT / ".env"
 
 try:
     import fluid_logging as fluidlog

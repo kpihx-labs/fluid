@@ -115,7 +115,16 @@ class FluidState:
         self.infra = infra
         self.cfg_path = cfg_path
         self.stacks_path = stacks_path
-        self.external_stacks_path = stacks_path.parent / "external-stacks.jsonc"
+        ext_env = os.environ.get("FLUID_EXTERNAL_STACKS")
+        self.external_stacks_path = (
+            Path(ext_env)
+            if ext_env
+            else (
+                Path("/config-ext/external-stacks.jsonc")
+                if Path("/config-ext").is_dir()
+                else Path.home() / ".config" / "fluid" / "external-stacks.jsonc"
+            )
+        )
         self.infra_path = infra_path
         self._mtimes = {
             "cfg": file_mtime(cfg_path),
@@ -341,9 +350,8 @@ class FluidState:
                     if self.stacks_path.exists()
                     else self.stacks
                 )
-                ext_path = self.stacks_path.parent / "external-stacks.jsonc"
-                if ext_path.exists():
-                    ext_data = load_json_file(ext_path)
+                if self.external_stacks_path.exists():
+                    ext_data = load_json_file(self.external_stacks_path)
                     stacks = dict(stacks)
                     merged = dict(stacks.get("stacks") or {})
                     merged.update(ext_data.get("stacks") or {})
@@ -1581,7 +1589,16 @@ def main() -> None:
     infra_path = Path(os.environ.get("FLUID_INFRA", "/config/infras.json"))
     cfg = load_json_file(cfg_path) if cfg_path.exists() else {}
     stacks = load_json_file(stacks_path) if stacks_path.exists() else {"stacks": {}}
-    ext_path = stacks_path.parent / "external-stacks.jsonc"
+    ext_env = os.environ.get("FLUID_EXTERNAL_STACKS")
+    ext_path = (
+        Path(ext_env)
+        if ext_env
+        else (
+            Path("/config-ext/external-stacks.jsonc")
+            if Path("/config-ext").is_dir()
+            else Path.home() / ".config" / "fluid" / "external-stacks.jsonc"
+        )
+    )
     if ext_path.exists():
         ext_data = load_json_file(ext_path)
         merged = dict(stacks.get("stacks") or {})

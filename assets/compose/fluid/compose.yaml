@@ -1,9 +1,8 @@
 # Fluid P2P peer API — host network for Tailscale :7676.
-# Mounts host ~/.agents for git pull on POST /deploy.
+# Board UI is deployed separately via fluid-board submodule (fluid.kpihx-labs.com).
 services:
   fluid:
     build:
-      # Skill root so Dockerfile can COPY scripts/api + scripts/ops
       context: ../../..
       dockerfile: assets/compose/fluid/Dockerfile
     image: fluid-api:local
@@ -21,15 +20,16 @@ services:
       FLUID_DEPLOY_TOKEN: ${FLUID_DEPLOY_TOKEN:-}
       FLUID_CONFIG: /config/fluid.jsonc
       FLUID_STACKS: /config/stacks.jsonc
+      FLUID_EXTERNAL_STACKS: /config-ext/external-stacks.jsonc
       FLUID_INFRA: /config/infras.json
       FLUID_STATE_DIR: /var/lib/fluid
       FLUID_CONTINUOUS_STATUS_DIR: /var/lib/fluid/continuous
-      FLUID_AGENTS_DIR: /agents
-      FLUID_SKILL_DIR: /agents/skills/fluid
+      FLUID_SKILL_DIR: /fluid
       HOSTNAME: ${HOSTNAME:-}
     volumes:
       - ${FLUID_ASSETS_DIR:-../../}:/config:ro
-      - ${FLUID_AGENTS_DIR:-${HOME}/.agents}:/agents
+      - ${HOME}/.config/fluid:/config-ext:ro
+      - ${FLUID_ROOT:-../../..}:/fluid
       - fluid_state:/var/lib/fluid
       - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro
     healthcheck:
@@ -39,27 +39,5 @@ services:
       retries: 3
       start_period: 10s
 
-  fluid-ui:
-    image: nginx:alpine
-    container_name: fluid-ui
-    restart: unless-stopped
-    volumes:
-      - ./www:/usr/share/nginx/html:ro
-    networks:
-      - proxy
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.fluid-ui.rule=Host(`${FLUID_UI_HOST:-fluid.kpihx-labs.com}`)"
-      - "traefik.http.routers.fluid-ui.entrypoints=websecure"
-      - "traefik.http.routers.fluid-ui.tls=true"
-      - "traefik.http.routers.fluid-ui.tls.certresolver=myresolver"
-      - "traefik.http.services.fluid-ui.loadbalancer.server.port=80"
-    depends_on:
-      - fluid
-
 volumes:
   fluid_state:
-
-networks:
-  proxy:
-    external: true
