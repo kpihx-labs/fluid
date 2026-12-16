@@ -1,7 +1,7 @@
 # Sourced from /root/n8n/docker-compose.yml — DB on Fluid shared postgres.
 services:
   n8n:
-    image: docker.n8n.io/n8nio/n8n:latest
+    image: docker.n8n.io/n8nio/n8n:1.123.5
     container_name: n8n
     restart: unless-stopped
     env_file:
