@@ -14,14 +14,16 @@ services:
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
-        if [ ! -f /data/db/mongo.pem ]; then
-          openssl req -newkey rsa:2048 -nodes -x509 -days 3650 -subj "/CN=mongo" -keyout /tmp/k.pem -out /tmp/c.pem
-          cat /tmp/k.pem /tmp/c.pem > /data/db/mongo.pem
-          rm -f /tmp/k.pem /tmp/c.pem
-          chown mongodb:mongodb /data/db/mongo.pem
-          chmod 600 /data/db/mongo.pem
+        if [ ! -f /data/db/mongo-ca.pem ] || [ ! -f /data/db/mongo.pem ]; then
+          openssl req -newkey rsa:2048 -nodes -x509 -days 3650 -subj "/CN=fluid-mongo-ca" -keyout /tmp/ca.key -out /data/db/mongo-ca.pem
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=mongo" -keyout /tmp/srv.key -out /tmp/srv.csr
+          openssl x509 -req -in /tmp/srv.csr -CA /data/db/mongo-ca.pem -CAkey /tmp/ca.key -CAcreateserial -out /tmp/srv.crt -days 3650
+          cat /tmp/srv.key /tmp/srv.crt > /data/db/mongo.pem
+          rm -f /tmp/ca.key /tmp/srv.key /tmp/srv.csr /tmp/srv.crt /data/db/mongo-ca.srl
+          chown mongodb:mongodb /data/db/mongo.pem /data/db/mongo-ca.pem
+          chmod 600 /data/db/mongo.pem /data/db/mongo-ca.pem
         fi
-        exec docker-entrypoint.sh mongod --tlsMode requireTLS --tlsCertificateKeyFile /data/db/mongo.pem
+        exec docker-entrypoint.sh mongod --tlsMode requireTLS --tlsCertificateKeyFile /data/db/mongo.pem --tlsCAFile /data/db/mongo-ca.pem --tlsAllowConnectionsWithoutCertificates
     labels:
       - "com.centurylinklabs.watchtower.enable=false"
 

@@ -104,29 +104,29 @@ deploy:
       fi
       # Auto-register / update external stack entry in Fluid external-stacks.jsonc
       EXT_FILE="${FLUID_EXTERNAL_STACKS:-$HOME/.agents/skills/fluid/assets/external-stacks.jsonc}"
-      python3 - "${EXT_FILE}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}" <<'PY'
-import json, re, sys
-from pathlib import Path
-p = Path(sys.argv[1])
-stack, carriers_csv, placement, proj, cfile, hcont, desc = sys.argv[2:9]
-data = {"version": 1, "stacks": {}}
-if p.is_file():
-    raw = re.sub(r"(?m)^[ \t]*//.*\n?", "", p.read_text(encoding="utf-8"))
-    data = json.loads(raw)
-data.setdefault("stacks", {})[stack] = {
-    "description": desc,
-    "kind": "container",
-    "placement": placement,
-    "carriers": [c.strip() for c in carriers_csv.split(",") if c.strip()],
-    "compose_dir": f"$HOME/.config/fluid/apps/{stack}",
-    "compose_file": cfile,
-    "project_name": proj,
-    "health": {"type": "docker", "container": hcont},
-    "replication": {"mode": "snapshot", "interval_sec": 300, "keep": 3},
-    "backup": False,
-}
-p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-PY
+      python3 -c '
+      import json, re, sys
+      from pathlib import Path
+      p = Path(sys.argv[1])
+      stack, carriers_csv, placement, proj, cfile, hcont, desc = sys.argv[2:9]
+      data = {"version": 1, "stacks": {}}
+      if p.is_file():
+          raw = re.sub(r"(?m)^[ \t]*//.*\n?", "", p.read_text(encoding="utf-8"))
+          data = json.loads(raw)
+      data.setdefault("stacks", {})[stack] = {
+          "description": desc,
+          "kind": "container",
+          "placement": placement,
+          "carriers": [c.strip() for c in carriers_csv.split(",") if c.strip()],
+          "compose_dir": f"$HOME/.config/fluid/apps/{stack}",
+          "compose_file": cfile,
+          "project_name": proj,
+          "health": {"type": "docker", "container": hcont},
+          "replication": {"mode": "snapshot", "interval_sec": 300, "keep": 3},
+          "backup": False,
+      }
+      p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+      ' "${EXT_FILE}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}"
   environment:
     name: fluid/${CI_RUNNER_TAG}/${FLUID_STACK}
   interruptible: false
