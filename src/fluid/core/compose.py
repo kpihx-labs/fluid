@@ -225,12 +225,13 @@ def check_stack(stack: str) -> int:
     if htype == "tcp":
         port = int(health["port"])
         host = str(health.get("host") or "127.0.0.1")
-        if host == "TAILNET_IP":
-            host = tailnet_ip_for(infra) or "127.0.0.1"
-        if _tcp_open(host, port):
-            suffix = f" ({host})" if host != "127.0.0.1" else ""
-            print(f"OK: {stack} tcp/{port}{suffix}")
-            return 0
+        tip = tailnet_ip_for(infra)
+        candidates = [tip or "127.0.0.1"] if host == "TAILNET_IP" else ([host, tip] if tip and tip != host else [host])
+        for h in candidates:
+            if _tcp_open(h, port):
+                suffix = f" ({h})" if h != "127.0.0.1" else ""
+                print(f"OK: {stack} tcp/{port}{suffix}")
+                return 0
         print(f"FAIL: {stack} tcp/{port} closed")
         return 1
 
