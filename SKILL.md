@@ -169,3 +169,11 @@ pve-debian tools/gates only: `references/deploy-pve-debian.md`. Do **not** auto-
 - **Allowed hardcoded**: public network-independent values (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, public hostnames such as `*.kpihx-labs.com`), the MagicDNS resolver `100.100.100.100`, `127.0.0.1`, `0.0.0.0`, and tailnet suffixes (`*.tail<id>.ts.net`).
 - **Markdown docs stay generic**: any hosting-network IP or hostname may appear ONLY as a clearly-labeled *example* / historical illustration (`e.g. 129.104.x.x`, `<lan-ip>`), never as the documented truth or copy-pasteable value.
 - **DNS is per-infra**: each infra runs its own AdGuard; it resolves through MagicDNS and never depends on another infra's resolver. Node IP rewrites use the local node's MagicDNS name or a deploy-time variable.
+
+## Database Security, Isolation & Internal TLS
+
+- **PostgreSQL (`compose/postgres/compose.yaml`)**:
+  - **Per-service least privilege**: never share the Postgres superuser across app stacks. `fluid_ensure_postgres_db()` in `scripts/core/lib.sh` automatically provisions a dedicated **non-superuser** role (`NOSUPERUSER NOCREATEDB NOCREATEROLE`) and dedicated database(s) (`POSTGRES_DB` or comma-separated `POSTGRES_DBS`, with `OWNER` + `GRANT ALL ON SCHEMA public`) before `docker compose up -d`.
+  - **Internal TLS (`ssl=on`)**: `postgres` auto-generates a self-signed certificate (`/var/lib/postgresql/data/server.{crt,key}`) on first boot and enforces SSL. Client stacks (`nextcloud` via `PGSSLMODE=require`, `n8n` via `DB_POSTGRESDB_SSL_ENABLED=true` + `DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false`) encrypt all traffic to `postgres:5432`.
+- **MongoDB (`compose/mongo/compose.yaml`)**:
+  - **Internal TLS (`--tlsMode requireTLS`)**: `mongo` auto-generates `/data/db/mongo.pem` on first boot and requires TLS on all connections; `mongo-express` connects with `ME_CONFIG_MONGODB_SSL=true` and `ME_CONFIG_MONGODB_SSLVALIDATE=false` (protected externally by Traefik `middlewares=auth`).
