@@ -1,7 +1,7 @@
 # Sourced from Portainer stack vaultwarden (/data/compose/10).
 services:
   vaultwarden:
-    image: vaultwarden/server:1.37.2
+    image: vaultwarden/server:1.37.5
     container_name: vaultwarden
     restart: unless-stopped
     # Non-secret public config inlined: no .env needed for this stack.
