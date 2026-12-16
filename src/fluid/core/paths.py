@@ -40,6 +40,7 @@ def find_root() -> Path:
 
 
 ROOT = find_root()
+os.environ.setdefault("FLUID_ROOT", str(ROOT))
 SRC = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
 ENV_FILE = ROOT / ".env"
