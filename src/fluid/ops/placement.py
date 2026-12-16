@@ -385,7 +385,10 @@ def cmd_ci(action: str = "validate", extra: list[str] | None = None) -> int:
 
 
 def cmd_continuous(action: str = "status", extra: list[str] | None = None) -> int:
-    args = [sys.executable, "-m", "fluid.replication.continuous", action, *(extra or [])]
+    rest = list(extra or [])
+    if action in ("apply", "status", "render") and "--identity" not in rest:
+        rest = ["--identity", current_infra(), *rest]
+    args = [sys.executable, "-m", "fluid.replication.continuous", action, *rest]
     return subprocess.run(args, check=False).returncode
 
 
