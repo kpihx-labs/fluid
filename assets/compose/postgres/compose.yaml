@@ -24,7 +24,7 @@ services:
       - proxy
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.adminer-trusted.rule=Host(`postgres.kpihx-labs.com`)"
+      - "traefik.http.routers.adminer-trusted.rule=Host(`adminer.kpihx-labs.com`)"
       - "traefik.http.routers.adminer-trusted.entrypoints=websecure"
       - "traefik.http.routers.adminer-trusted.tls=true"
       - "traefik.http.routers.adminer-trusted.tls.certresolver=myresolver"
