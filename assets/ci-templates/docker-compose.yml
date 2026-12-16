@@ -20,7 +20,6 @@ variables:
   COMPOSE_PROJECT: ""
   COMPOSE_FILE: "docker-compose.yml"
   COMPOSE_DIR: "."
-  FLUID_APPS_ROOT: "$HOME/.config/fluid/apps"
   GIT_STRATEGY: fetch
   FF_NETWORK_PER_BUILD: "true"
 
@@ -92,7 +91,7 @@ deploy:
       test -n "${FLUID_STACK}"
       test -n "${COMPOSE_PROJECT}"
       cd "${COMPOSE_DIR}"
-      APP_DIR="${FLUID_APPS_ROOT}/${FLUID_STACK}"
+      APP_DIR="${FLUID_APPS_ROOT:-$HOME/.config/fluid/apps}/${FLUID_STACK}"
       mkdir -p "${APP_DIR}"
       cp -f "${COMPOSE_FILE}" "${APP_DIR}/${COMPOSE_FILE}"
       if [ -f .env ]; then
