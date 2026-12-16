@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CI_TOOL = ROOT / "scripts" / "ops" / "ci_tool.py"
+CI_TOOL = ROOT / "src" / "fluid" / "ops" / "ci_tool.py"
 TEMPLATE = ROOT / "assets" / "ci-templates" / "docker-compose.yml"
 
 

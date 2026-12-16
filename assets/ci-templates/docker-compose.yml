@@ -146,7 +146,7 @@ fluid:
       if command -v fluid >/dev/null 2>&1; then
         F="$(command -v fluid)"
       else
-        F="${FLUID_CLI:-$HOME/Labs/KpihX-Labs/fluid/scripts/fluid.sh}"
+        F="${FLUID_CLI:-$HOME/.local/bin/fluid}"
       fi
       export FLUID_IDENTITY="${FLUID_IDENTITY:-$CI_RUNNER_TAG}"
       "$F" place --force --yes "${FLUID_STACK}"

@@ -8,12 +8,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts" / "core"))
-from paths import ensure_import_path  # noqa: E402
+sys.path.insert(0, str(ROOT / "src"))
 
-ensure_import_path()
-
-from window import decide_relay, successors_of  # noqa: E402
+from fluid.ops.window import decide_relay, successors_of  # noqa: E402
 
 
 def run_scenario() -> list[dict]:

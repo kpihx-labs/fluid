@@ -11,17 +11,6 @@ Does not apt-install packages (no root assumption). Writes device keys via
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
-
 import argparse
 import json
 import os
@@ -33,12 +22,10 @@ import time
 import urllib.request
 from pathlib import Path
 
-COMPOSE_DIR = ROOT / "assets" / "compose" / "fluid" / "syncthing"
+from fluid.core import logging as fluidlog
+from fluid.core.paths import ROOT, load_all_stacks
 
-try:
-    import fluid_logging as fluidlog
-except ImportError:  # pragma: no cover
-    fluidlog = None  # type: ignore
+COMPOSE_DIR = ROOT / "assets" / "compose" / "fluid" / "syncthing"
 
 
 def _log(level: str, msg: str, *args: object) -> None:
@@ -199,7 +186,7 @@ def wait_gui(addr: str, seconds: float = 25.0) -> bool:
 
 
 def ensure(*, force_docker: bool = False) -> int:
-    from paths import load_all_stacks
+    # load_all_stacks imported at module level
 
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
     stacks = load_all_stacks()

@@ -29,24 +29,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-# Host: scripts/api/app.py → scripts/{core,ops}. Container: flat /app/{app,window}.py
-_HERE = Path(__file__).resolve().parent
-_SCRIPTS_CAND = _HERE.parent
-if (_SCRIPTS_CAND / "core" / "paths.py").is_file():
-    _CORE = _SCRIPTS_CAND / "core"
-    if str(_CORE) not in sys.path:
-        sys.path.insert(0, str(_CORE))
-    from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-    ensure_import_path()
-else:
-    if str(_HERE) not in sys.path:
-        sys.path.insert(0, str(_HERE))
-    ROOT = Path(os.environ.get("FLUID_SKILL_DIR", "/agents/skills/fluid"))
-    SCRIPTS = ROOT / "scripts"
-
-from metrics import collect_metrics  # noqa: E402
-from window import replication_of, successor_window_k, successors_of  # noqa: E402
+from fluid.api.metrics import collect_metrics
+from fluid.core.paths import ROOT
+from fluid.core.peer_url import peer_base_candidates, peer_primary_base
+from fluid.ops.window import replication_of, successor_window_k, successors_of
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
 CONFIG_RELOAD_SERVICE = "__config__"
@@ -302,7 +288,7 @@ class FluidState:
 
     def peer_base(self, name: str) -> str | None:
         """Preferred peer API URL (MagicDNS if set, else first Tailscale IP)."""
-        from peer_url import peer_primary_base
+        # peer_primary_base imported at module level
 
         port = env_int(
             "FLUID_LISTEN_PORT", int(self.api_cfg().get("listen_port", 7676))
@@ -311,7 +297,7 @@ class FluidState:
 
     def peer_bases(self, name: str) -> list[str]:
         """MagicDNS then Tailscale IP candidates for HTTP with fallback."""
-        from peer_url import peer_base_candidates
+        # peer_base_candidates imported at module level
 
         port = env_int(
             "FLUID_LISTEN_PORT", int(self.api_cfg().get("listen_port", 7676))
@@ -811,12 +797,8 @@ def http_json(
         return json.loads(raw) if raw else {}
 
 
-def _skill_fluid_sh() -> Path:
-    skill = Path(
-        os.environ.get("FLUID_SKILL_DIR")
-        or (Path(os.environ.get("FLUID_AGENTS_DIR", "/agents")) / "skills" / "fluid")
-    )
-    return skill / "scripts" / "fluid.sh"
+def _fluid_cli_cmd(*args: str) -> list[str]:
+    return [sys.executable, "-m", "fluid.cli", *args]
 
 
 def grace_actuation_enabled() -> bool:
@@ -874,18 +856,11 @@ def run_step_down(
         )
         return out
 
-    script = _skill_fluid_sh()
-    if not script.is_file():
-        out["ok"] = False
-        out["error"] = f"missing {script}"
-        print(f"fluid grace step-down FAIL {out['error']}", flush=True)
-        return out
-
     steps: list[dict[str, Any]] = []
-    # release --force: compose down + lease clear (idempotent)
+    # release: compose down + lease clear (idempotent)
     try:
         r = subprocess.run(
-            ["bash", str(script), "release", "--force", service],
+            _fluid_cli_cmd("release", service),
             capture_output=True,
             text=True,
             timeout=300,
@@ -1246,19 +1221,11 @@ def run_git_sync() -> dict[str, Any]:
 
 
 def run_carry_stacks(stacks: list[str]) -> list[dict[str, Any]]:
-    skill = Path(
-        os.environ.get("FLUID_SKILL_DIR")
-        or (Path(os.environ.get("FLUID_AGENTS_DIR", "/agents")) / "skills" / "fluid")
-    )
-    script = skill / "scripts" / "fluid.sh"
     results = []
-    if not script.is_file():
-        # Fallback: only reload happened
-        return [{"stack": s, "ok": False, "error": f"missing {script}"} for s in stacks]
     for stack in stacks:
         try:
             r = subprocess.run(
-                ["bash", str(script), "place", "--force", stack],
+                _fluid_cli_cmd("place", "--force", stack),
                 capture_output=True,
                 text=True,
                 timeout=600,

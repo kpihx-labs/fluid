@@ -1,9 +1,10 @@
 .PHONY: check test install install-dev purge purge-force push
 
 SHELL := /usr/bin/env bash
+export PYTHONPATH := src
 
 check:
-	python3 scripts/validate/validate-assets.py
+	python3 -m fluid.validate.assets
 	$(MAKE) test
 
 test:
@@ -16,10 +17,10 @@ test:
 	python3 tests/test_metrics.py
 
 install:
-	uv tool install --force .
+	uv tool install --force --reinstall .
 
 install-dev:
-	uv tool install --force --editable .
+	uv tool install --force --reinstall --editable .
 
 purge:
 	uv tool uninstall fluid || true

@@ -11,16 +11,6 @@ Used by fluid.sh watch (ensure local edge) and unit tests.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
 from typing import Any
 
 # Stacks that form the public edge (must stay up on every Docker carrier).
@@ -61,7 +51,7 @@ def scenario_traefik_holder_falls_successor_keeps_edge() -> dict[str, Any]:
         "node-a": False,
         "node-b": True,
     }
-    from zombie_guard import should_stop_local_compose
+    from fluid.ops.zombie_guard import should_stop_local_compose
 
     # Replicated Traefik on ubuntu must never be swept as zombie
     stop_ubuntu = should_stop_local_compose(

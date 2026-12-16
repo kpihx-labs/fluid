@@ -3,17 +3,6 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
-
 import argparse
 import json
 import os
@@ -26,7 +15,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-import fluid_logging as fluidlog
+from fluid.core import logging as fluidlog
+from fluid.core.paths import ROOT, load_all_stacks
 
 ENV_FILE = ROOT / ".env"
 
@@ -292,8 +282,6 @@ def run_backup(target: str) -> int:
     load_dotenv()
     fluidlog.step("backup run target=%s", target)
     fluidlog.debug("config: loaded stacks.jsonc + fluid.jsonc (secrets from .env, not logged)")
-    from paths import load_all_stacks
-
     stacks = load_all_stacks()
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
     bcfg = cfg_backup(cfg)
@@ -352,7 +340,7 @@ def install_schedule() -> int:
         file=sys.stderr,
     )
     r = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "ops" / "setup.py"), "install"],
+        [sys.executable, "-m", "fluid.ops.setup", "install"],
         check=False,
     )
     return r.returncode

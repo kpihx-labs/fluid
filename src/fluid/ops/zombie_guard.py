@@ -9,17 +9,6 @@ Used by fluid.sh watch (fluid_sweep_zombies) and unit tests.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
-
 from typing import Any
 
 

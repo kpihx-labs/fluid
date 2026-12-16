@@ -8,18 +8,15 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts" / "core"))
-from paths import ensure_import_path  # noqa: E402
+sys.path.insert(0, str(ROOT / "src"))
 
-ensure_import_path()
-
-from edge_resilience import (  # noqa: E402
+from fluid.ops.edge_resilience import (  # noqa: E402
     EDGE_STACKS,
     public_path_alive,
     scenario_traefik_holder_falls_successor_keeps_edge,
     should_ensure_local_edge,
 )
-from zombie_guard import should_stop_local_compose  # noqa: E402
+from fluid.ops.zombie_guard import should_stop_local_compose  # noqa: E402
 
 
 def test_edge_stacks_declared() -> None:

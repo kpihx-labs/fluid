@@ -11,17 +11,6 @@ see references/deploy-on-infra.md §6. Not part of setup.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
-
 import argparse
 import json
 import os
@@ -32,14 +21,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from fluid.core import logging as fluidlog
+from fluid.core.paths import ROOT, load_all_stacks
+
 SYSTEMD_SRC = ROOT / "assets" / "systemd"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 ENV_FILE = ROOT / ".env"
-
-try:
-    import fluid_logging as fluidlog
-except ImportError:  # pragma: no cover
-    fluidlog = None  # type: ignore
 
 
 def _log(level: str, msg: str) -> None:
@@ -247,7 +234,7 @@ def apply_plan(
         if plan["syncthing"] and not skip_syncthing and not dry_run:
             # Still try Syncthing via docker without user systemd
             r = subprocess.run(
-                [sys.executable, str(ROOT / "scripts" / "ops" / "ensure-syncthing.py")],
+                [sys.executable, "-m", "fluid.ops.syncthing"],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -322,19 +309,13 @@ def apply_plan(
             f"OnBootSec={plan['backup_on_boot']}"
         )
         if not dry_run:
-            copy_service("fluid-backup.service")
-            # Rewrite ExecStart path to this skill root (template may use %h)
+            fluid_bin = shutil.which("fluid") or "%h/.local/bin/fluid"
             svc = (SYSTEMD_SRC / "fluid-backup.service").read_text(encoding="utf-8")
-            svc = svc.replace(
-                "%h/.agents/skills/fluid/scripts/fluid.sh",
-                f"{ROOT}/scripts/fluid.sh",
-            )
-            # If template already absolute-ish, still force Environment
             if "ExecStart=" in svc:
                 lines = []
                 for line in svc.splitlines():
                     if line.startswith("ExecStart="):
-                        lines.append(f"ExecStart={ROOT}/scripts/fluid.sh backup all")
+                        lines.append(f"ExecStart={fluid_bin} backup all")
                     elif line.startswith("Environment=FLUID_ROOT="):
                         lines.append(f"Environment=FLUID_ROOT={ROOT}")
                     else:
@@ -378,7 +359,7 @@ def apply_plan(
         act("SKIP syncthing (no continuous stacks in stacks.jsonc)")
     else:
         r = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "ops" / "ensure-syncthing.py")],
+            [sys.executable, "-m", "fluid.ops.syncthing"],
             check=False,
             capture_output=True,
             text=True,
@@ -433,7 +414,7 @@ def main() -> int:
             fluidlog.session_end(rc)
         return rc
 
-    from paths import load_all_stacks
+    # load_all_stacks imported at module level
 
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
     stacks = load_all_stacks()

@@ -3,17 +3,6 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
-
 import argparse
 import json
 import os
@@ -25,13 +14,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import fluid_logging as fluidlog
-from peer_url import (
+from fluid.core import logging as fluidlog
+from fluid.core.paths import ROOT, load_all_stacks
+from fluid.core.peer_url import (
     evaluate_mesh_alignment,
     peer_base_candidates,
     peer_primary_base,
 )
-from window import (
+from fluid.ops.window import (
     closer_successors,
     decide_relay,
     in_successor_window,
@@ -59,7 +49,7 @@ def load_cfg() -> dict[str, Any]:
 
 
 def load_stacks() -> dict[str, Any]:
-    from paths import load_all_stacks
+    # load_all_stacks imported at module level
 
     p = Path(os.environ.get("FLUID_STACKS", ROOT / "assets" / "stacks.jsonc"))
     return load_all_stacks(stacks_path=p)

@@ -3,21 +3,12 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
-
 import json
 import pathlib
 import re
 import sys
+
+from fluid.core.paths import ROOT
 
 
 BACKUP_METHODS = frozenset({"sqlite-volume", "pg-dump", "docker-volume", "paths"})
@@ -142,7 +133,7 @@ def main() -> int:
     assert "healthcheck:" in traefik_compose, "traefik compose needs healthcheck (additive)"
     assert "wildcard-certs" in traefik_compose, "traefik wildcard-certs labels must remain"
     assert "redirections.entryPoint.to=websecure" in traefik_compose, "HTTPS redirect must remain"
-    assert (ROOT / "scripts" / "ops" / "edge_resilience.py").is_file()
+    assert (ROOT / "src" / "fluid" / "ops" / "edge_resilience.py").is_file()
 
     # Forbidden legacy names (migration): no shared CI pool / old host labels in skill tree
     # Tokens built at runtime so this file does not contain the banned spellings as literals.
@@ -179,7 +170,7 @@ def main() -> int:
     ci_body = ci_tmpl.read_text(encoding="utf-8")
     assert "FLUID_CARRIERS" in ci_body, "CI template must declare FLUID_CARRIERS"
     assert re.search(r"(?m)^fluid:\s*$", ci_body), "CI template must define job 'fluid'"
-    assert (ROOT / "scripts" / "ops" / "ci_tool.py").is_file()
+    assert (ROOT / "src" / "fluid" / "ops" / "ci_tool.py").is_file()
     env_ex = (ROOT / ".env.example").read_text(encoding="utf-8")
     assert "FLUID_GITLAB_RUNNER_TOKEN" not in env_ex
 
@@ -222,16 +213,16 @@ def main() -> int:
     assert (ROOT / "assets" / "compose" / "fluid" / "syncthing" / "compose.yaml").is_file(), (
         "missing assets/compose/fluid/syncthing/compose.yaml"
     )
-    assert (ROOT / "scripts" / "ops" / "ensure-syncthing.py").is_file(), (
-        "missing scripts/ops/ensure-syncthing.py"
+    assert (ROOT / "src" / "fluid" / "ops" / "syncthing.py").is_file(), (
+        "missing src/fluid/ops/syncthing.py"
     )
-    assert (ROOT / "scripts" / "ops" / "setup.py").is_file(), (
-        "missing scripts/ops/setup.py (sole installer)"
+    assert (ROOT / "src" / "fluid" / "ops" / "setup.py").is_file(), (
+        "missing src/fluid/ops/setup.py (sole installer)"
     )
-    assert (ROOT / "scripts" / "fluid.sh").is_file(), "missing scripts/fluid.sh"
-    assert (ROOT / "scripts" / "api" / "app.py").is_file(), "missing scripts/api/app.py"
-    assert (ROOT / "scripts" / "core" / "lib.sh").is_file(), "missing scripts/core/lib.sh"
-    assert (ROOT / "scripts" / "core" / "paths.py").is_file(), "missing scripts/core/paths.py"
+    assert (ROOT / "src" / "fluid" / "cli.py").is_file(), "missing src/fluid/cli.py"
+    assert (ROOT / "src" / "fluid" / "api" / "app.py").is_file(), "missing src/fluid/api/app.py"
+    assert (ROOT / "src" / "fluid" / "ops" / "placement.py").is_file(), "missing src/fluid/ops/placement.py"
+    assert (ROOT / "src" / "fluid" / "core" / "paths.py").is_file(), "missing src/fluid/core/paths.py"
 
     systemd = ROOT / "assets" / "systemd"
     for unit in (

@@ -10,12 +10,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts" / "core"))
-from paths import ensure_import_path  # noqa: E402
+sys.path.insert(0, str(ROOT / "src"))
 
-ensure_import_path()
-
-from continuous import (  # noqa: E402
+from fluid.replication.continuous import (  # noqa: E402
     build_config_xml,
     continuous_stacks,
     load_cfg,
@@ -23,7 +20,7 @@ from continuous import (  # noqa: E402
     load_stacks,
     pretty_xml,
 )
-from window import replication_of  # noqa: E402
+from fluid.ops.window import replication_of  # noqa: E402
 
 
 def main() -> int:

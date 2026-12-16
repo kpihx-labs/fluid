@@ -10,17 +10,6 @@ Doctrine (documented choice):
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, SCRIPTS, ensure_import_path  # noqa: E402
-
-ensure_import_path()
-
-
 import argparse
 import hashlib
 import json
@@ -36,8 +25,9 @@ from pathlib import Path
 from typing import Any
 from xml.dom import minidom
 
-import fluid_logging as fluidlog
-from window import replication_of, successor_window_k, successors_of
+from fluid.core import logging as fluidlog
+from fluid.core.paths import ROOT
+from fluid.ops.window import replication_of, successor_window_k, successors_of
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
 

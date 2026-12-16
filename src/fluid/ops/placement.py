@@ -1,0 +1,403 @@
+"""Fluid P2P control plane operations (replaces legacy scripts/core/lib.sh)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from typing import Any
+
+from fluid.core import logging as fluidlog
+from fluid.core.compose import (
+    api_port,
+    check_all,
+    check_stack,
+    compose_down,
+    compose_is_up,
+    compose_up,
+    current_infra,
+    require_carrier,
+    stack_meta,
+    stack_order,
+)
+from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config, load_root_env
+from fluid.ops.edge_resilience import should_ensure_local_edge
+from fluid.ops.zombie_guard import should_stop_local_compose
+
+
+def _api_request(method: str, path: str, payload: dict[str, Any] | None = None, timeout: float = 5.0) -> tuple[int, Any]:
+    load_root_env()
+    url = f"http://127.0.0.1:{api_port()}{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    token = os.environ.get("FLUID_DEPLOY_TOKEN", "").strip()
+    if token and method != "GET":
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            try:
+                return resp.status, json.loads(body)
+            except Exception:
+                return resp.status, body
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(body)
+        except Exception:
+            return exc.code, body
+    except Exception as exc:
+        return 0, {"error": str(exc)}
+
+
+def _ensure_api() -> bool:
+    code, _ = _api_request("GET", "/health", timeout=2.0)
+    if code == 200:
+        return True
+    print("FAIL: local Fluid API unreachable on 127.0.0.1:" + str(api_port()), file=sys.stderr)
+    return False
+
+
+def _run_p2p(args: list[str], capture: bool = False) -> subprocess.CompletedProcess[str]:
+    load_root_env()
+    return subprocess.run(
+        [sys.executable, "-m", "fluid.ops.p2p", *args],
+        capture_output=capture,
+        text=True,
+        check=False,
+    )
+
+
+def _hitl_confirm(prompt: str) -> bool:
+    if os.environ.get("FLUID_HITL_YES") == "1":
+        return True
+    if not sys.stdin.isatty():
+        return False
+    ans = input(f"CONFIRM ({prompt}) [y/N]: ").strip().lower()
+    return ans in ("y", "yes")
+
+
+def cmd_status_overview() -> int:
+    infra = current_infra()
+    code, health = _api_request("GET", "/health", timeout=2.0)
+    print(f"infra: {infra}")
+    print(f"api:   {'UP' if code == 200 else 'DOWN'} (http://127.0.0.1:{api_port()})")
+    if isinstance(health, dict) and code == 200:
+        print(f"auto:  {health.get('auto_enabled')} | gen={health.get('reload_generation')} | k={health.get('successor_window_k')}")
+    return 0 if code == 200 else 1
+
+
+def cmd_peers() -> int:
+    code, data = _api_request("GET", "/peers")
+    print(json.dumps(data, indent=2))
+    return 0 if code == 200 else 1
+
+
+def cmd_leases() -> int:
+    code, data = _api_request("GET", "/leases")
+    print(json.dumps(data, indent=2))
+    return 0 if code == 200 else 1
+
+
+def cmd_where(stack: str) -> int:
+    infra = current_infra()
+    r = _run_p2p(["where", "--service", stack, "--identity", infra])
+    return r.returncode
+
+
+def cmd_auto(action: str = "status") -> int:
+    if action == "status":
+        code, data = _api_request("GET", "/sync")
+        print(json.dumps(data, indent=2))
+        return 0 if code == 200 else 1
+    if action in ("on", "off"):
+        code, data = _api_request("POST", "/sync", {"auto_enabled": action == "on"})
+        print(json.dumps(data, indent=2))
+        return 0 if code == 200 else 1
+    print("usage: fluid auto [on|off|status]", file=sys.stderr)
+    return 2
+
+
+def cmd_reload() -> int:
+    code, data = _api_request("POST", "/reload", {})
+    print(json.dumps(data, indent=2))
+    return 0 if code == 200 else 1
+
+
+def cmd_deploy(target: str = "") -> int:
+    payload: dict[str, Any] = {}
+    if target:
+        payload["stack"] = target
+    code, data = _api_request("POST", "/deploy", payload, timeout=30.0)
+    print(json.dumps(data, indent=2))
+    return 0 if code == 200 else 1
+
+
+def _acquire_transactional(stack: str, infra: str) -> int:
+    force_unsafe = os.environ.get("FLUID_FORCE_UNSAFE") == "1"
+    args = ["hold", "--service", stack, "--identity", infra, "--status", "starting"]
+    if force_unsafe:
+        args.append("--force")
+    r_hold = _run_p2p(args)
+    if r_hold.returncode != 0:
+        return r_hold.returncode
+
+    if compose_up(stack) != 0:
+        compose_down(stack)
+        _run_p2p(["release", "--service", stack, "--identity", infra])
+        return 1
+
+    check_stack(stack)
+    r_run = _run_p2p(["hold", "--service", stack, "--identity", infra, "--status", "running", "--force"])
+    if r_run.returncode != 0:
+        compose_down(stack)
+        _run_p2p(["release", "--service", stack, "--identity", infra])
+        return r_run.returncode
+    return 0
+
+
+def cmd_place(
+    stack: str,
+    *,
+    soft: bool = False,
+    force: bool = False,
+    yes: bool = False,
+    from_peer: str = "",
+) -> int:
+    if soft and force:
+        print("place: --soft and --force are mutually exclusive", file=sys.stderr)
+        return 2
+    if yes:
+        os.environ["FLUID_HITL_YES"] = "1"
+
+    infra = current_infra()
+    fluidlog.step("place stack=%s infra=%s soft=%s force=%s", stack, infra, soft, force)
+    try:
+        require_carrier(stack, infra)
+    except (KeyError, PermissionError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    st = stack_meta(stack)
+    placement = str(st.get("placement") or "single-writer")
+
+    if stack == "fluid":
+        rc = compose_up("fluid")
+        if rc != 0:
+            return rc
+        check_stack("fluid")
+        rc_setup = cmd_setup("install")
+        if rc_setup != 0:
+            return rc_setup
+        cmd_continuous("apply")
+        fluidlog.notice("place ok stack=fluid infra=%s", infra)
+        return 0
+
+    if placement == "replicated":
+        rc = compose_up(stack)
+        if rc != 0:
+            return rc
+        check_stack(stack)
+        fluidlog.notice("place ok stack=%s infra=%s placement=replicated", stack, infra)
+        return 0
+
+    if not _ensure_api():
+        return 1
+
+    holder = from_peer
+    if not holder:
+        w = _run_p2p(["where", "--service", stack, "--identity", infra, "--holder-only"], capture=True)
+        holder = (w.stdout or "").strip()
+    if holder == "none":
+        holder = ""
+
+    if soft:
+        p = _run_p2p(["pull-upstream", "--service", stack, "--identity", infra], capture=True)
+        if p.stdout.strip():
+            print(f"p2p: {p.stdout.strip()}")
+        if p.returncode == 10:
+            print("skip: upstream holder alive (place --soft)")
+            return 10
+        if p.returncode != 0:
+            print(f"p2p pull failed (rc={p.returncode}) — refuse (fail-closed)", file=sys.stderr)
+            return 1
+        holder = ""
+
+    if holder and holder != infra:
+        print(f"place: remote step-down on {holder} for {stack}")
+        sd = _run_p2p(["remote-release", "--service", stack, "--peer", holder, "--identity", infra])
+        if sd.returncode != 0:
+            if not _hitl_confirm(f"stack={stack} remote_holder={holder} step-down failed; force fencing take?"):
+                print(f"FAIL: place aborted — remote holder {holder} unclean", file=sys.stderr)
+                return 1
+            force = True
+            os.environ["FLUID_FORCE_UNSAFE"] = "1"
+    elif force:
+        p = _run_p2p(["pull-upstream", "--service", stack, "--identity", infra], capture=True)
+        if p.returncode == 10:
+            if not _hitl_confirm(f"stack={stack} pull-upstream conflict; force fencing take?"):
+                return 1
+            os.environ["FLUID_FORCE_UNSAFE"] = "1"
+
+    print(f"place {stack} on {infra} (fencing hold max_epoch+1, placement={placement})")
+    if (holder and holder != infra) or force:
+        os.environ["FLUID_FORCE_UNSAFE"] = "1"
+
+    rc = _acquire_transactional(stack, infra)
+    if rc != 0:
+        print(f"FAIL: place acquire failed (rc={rc})", file=sys.stderr)
+        return rc
+
+    ma = _run_p2p(["mesh-align", "--service", stack, "--identity", infra, "--expect", infra, "--scope", "local"])
+    if ma.returncode != 0:
+        print("FAIL: mesh not aligned after place — rolling back local", file=sys.stderr)
+        compose_down(stack)
+        _run_p2p(["release", "--service", stack, "--identity", infra])
+        return 1
+
+    print(f"placed {stack} → {infra} (clean)")
+    fluidlog.notice("place done stack=%s infra=%s placement=%s", stack, infra, placement)
+    return 0
+
+
+def cmd_place_all(*, soft: bool = False, force: bool = False, yes: bool = False) -> int:
+    infra = current_infra()
+    rc = 0
+    for stack in stack_order():
+        st = stack_meta(stack)
+        carriers = list(st.get("carriers") or [])
+        if carriers and infra not in carriers:
+            continue
+        r = cmd_place(stack, soft=soft, force=force, yes=yes)
+        if r not in (0, 10):
+            rc = 1
+    return rc
+
+
+def cmd_hold_only(stack: str) -> int:
+    infra = current_infra()
+    if not _ensure_api():
+        return 1
+    r = _run_p2p(["hold", "--service", stack, "--identity", infra, "--status", "running", "--force"])
+    return r.returncode
+
+
+def cmd_adopt(stack: str) -> int:
+    if not compose_is_up(stack):
+        print(f"FAIL: adopt requires {stack} compose already running locally", file=sys.stderr)
+        return 1
+    return cmd_hold_only(stack)
+
+
+def cmd_release(stack: str) -> int:
+    infra = current_infra()
+    fluidlog.step("release stack=%s infra=%s", stack, infra)
+    st = stack_meta(stack)
+    rc = compose_down(stack)
+    if str(st.get("placement") or "single-writer") != "replicated" and _ensure_api():
+        _run_p2p(["release", "--service", stack, "--identity", infra])
+    print(f"released {stack} from {infra}")
+    return rc
+
+
+def cmd_release_all() -> int:
+    rc = 0
+    for stack in reversed(stack_order()):
+        if stack == "fluid":
+            continue
+        if compose_is_up(stack):
+            if cmd_release(stack) != 0:
+                rc = 1
+    return rc
+
+
+def cmd_watch() -> int:
+    infra = current_infra()
+    cfg = load_fluid_config()
+    stacks = load_all_stacks().get("stacks") or {}
+    code, health = _api_request("GET", "/health", timeout=2.0)
+    if code != 200 or not isinstance(health, dict):
+        return 0
+
+    # 1. Sweep zombie single-writer compose stacks
+    for name, st in stacks.items():
+        if name == "fluid":
+            continue
+        placement = str(st.get("placement") or "single-writer")
+        is_up = compose_is_up(name)
+        if placement == "single-writer" and is_up:
+            _, lease = _api_request("GET", f"/status/{name}", timeout=2.0)
+            if should_stop_local_compose(
+                placement=placement,
+                identity=infra,
+                lease=lease if isinstance(lease, dict) else None,
+                compose_up=True,
+            ):
+                fluidlog.warning("watch zombie stop stack=%s infra=%s", name, infra)
+                compose_down(name)
+
+    # 2. Ensure local public-edge replicas (traefik, cloudflared)
+    for name, st in stacks.items():
+        placement = str(st.get("placement") or "single-writer")
+        carriers = list(st.get("carriers") or [])
+        if should_ensure_local_edge(
+            stack=name,
+            placement=placement,
+            is_carrier=(infra in carriers),
+            compose_up=compose_is_up(name),
+        ):
+            fluidlog.notice("watch ensure local edge stack=%s infra=%s", name, infra)
+            compose_up(name)
+
+    if not health.get("auto_enabled"):
+        return 0
+
+    # 3. Auto-adopt orphaned single-writer stacks in K-window
+    auto_adopt = bool((cfg.get("sync") or {}).get("auto_adopt", True))
+    if not auto_adopt:
+        return 0
+    for name, st in stacks.items():
+        if name == "fluid" or str(st.get("placement") or "single-writer") != "single-writer":
+            continue
+        carriers = list(st.get("carriers") or [])
+        if infra not in carriers:
+            continue
+        r = _run_p2p(["decide-relay", "--service", name, "--identity", infra], capture=True)
+        if r.returncode == 0 and "take" in (r.stdout or ""):
+            fluidlog.notice("watch auto-adopt stack=%s infra=%s", name, infra)
+            cmd_place(name, force=True, yes=True)
+    return 0
+
+
+def cmd_setup(action: str = "install", extra: list[str] | None = None) -> int:
+    load_root_env()
+    args = [sys.executable, "-m", "fluid.ops.setup", action, *(extra or [])]
+    return subprocess.run(args, check=False).returncode
+
+
+def cmd_ci(action: str = "validate", extra: list[str] | None = None) -> int:
+    args = [sys.executable, "-m", "fluid.ops.ci_tool", action, *(extra or [])]
+    return subprocess.run(args, check=False).returncode
+
+
+def cmd_continuous(action: str = "status", extra: list[str] | None = None) -> int:
+    args = [sys.executable, "-m", "fluid.replication.continuous", action, *(extra or [])]
+    return subprocess.run(args, check=False).returncode
+
+
+def cmd_backup(target: str = "all", extra: list[str] | None = None) -> int:
+    load_root_env()
+    args = [sys.executable, "-m", "fluid.backup.backup", target, *(extra or [])]
+    return subprocess.run(args, check=False).returncode
+
+
+def cmd_check(stack: str) -> int:
+    return check_stack(stack)
+
+
+def cmd_check_all() -> int:
+    return check_all()

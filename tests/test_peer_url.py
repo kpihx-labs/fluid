@@ -8,12 +8,9 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts" / "core"))
-from paths import ensure_import_path  # noqa: E402
+sys.path.insert(0, str(ROOT / "src"))
 
-ensure_import_path()
-
-from peer_url import (  # noqa: E402
+from fluid.core.peer_url import (  # noqa: E402
     evaluate_mesh_alignment,
     peer_base_candidates,
     peer_host_candidates,
@@ -133,8 +130,7 @@ def test_mesh_scope_dual_writer_fails() -> None:
 
 def test_try_get_peer_falls_back_to_ip() -> None:
     """MagicDNS URL fails; Tailscale IP succeeds."""
-    sys.path.insert(0, str(ROOT / "scripts" / "ops"))
-    import p2p  # noqa: E402
+    from fluid.ops import p2p
 
     cfg = {"api": {"listen_port": 7676, "http_timeout_sec": 0.5}}
     calls: list[str] = []
@@ -164,8 +160,7 @@ def test_try_get_peer_falls_back_to_ip() -> None:
 
 
 def test_try_get_peer_magicdns_success_skips_ip() -> None:
-    sys.path.insert(0, str(ROOT / "scripts" / "ops"))
-    import p2p  # noqa: E402
+    from fluid.ops import p2p
 
     cfg = {"api": {"listen_port": 7676}}
     calls: list[str] = []

@@ -1,16 +1,9 @@
 [Unit]
 Description=Fluid snapshot push for stack %i
-After=network-online.target docker.service
-Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=oneshot
-Environment=FLUID_ROOT=%h/.agents/skills/fluid
-ExecStart=%h/.agents/skills/fluid/scripts/replication/snapshot-push.sh %i
-Nice=10
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=fluid-snapshot
-
-[Install]
-WantedBy=multi-user.target
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FLUID_ROOT=%h/Labs/KpihX-Labs/fluid
+ExecStart=%h/.local/bin/fluid snapshot %i

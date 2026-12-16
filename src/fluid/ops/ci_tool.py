@@ -7,21 +7,14 @@ Same per-stack schema as stacks.jsonc (no ci{} block, no order).
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path as _Path
-
-_CORE = _Path(__file__).resolve().parents[1] / "core"
-if str(_CORE) not in sys.path:
-    sys.path.insert(0, str(_CORE))
-from paths import ROOT, ensure_import_path, external_stacks_path, load_jsonc  # noqa: E402
-
-ensure_import_path()
-
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+from fluid.core.paths import ROOT, external_stacks_path, load_jsonc
 
 EXTERNAL_STACKS_FILE = external_stacks_path()
 INFRAS_FILE = ROOT / "assets" / "infras.json"

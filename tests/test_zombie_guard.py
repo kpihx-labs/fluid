@@ -8,12 +8,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts" / "core"))
-from paths import ensure_import_path  # noqa: E402
+sys.path.insert(0, str(ROOT / "src"))
 
-ensure_import_path()
-
-from zombie_guard import (  # noqa: E402
+from fluid.ops.zombie_guard import (  # noqa: E402
     scenario_a_loses_b_takes_a_returns,
     should_stop_local_compose,
 )
