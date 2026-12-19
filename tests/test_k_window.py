@@ -14,11 +14,11 @@ from fluid.ops.window import decide_relay, successors_of  # noqa: E402
 
 
 def run_scenario() -> list[dict]:
-    carriers = ["node-a", "node-b", "kpihx-s25"]
+    carriers = ["node-a", "node-b", "node-c"]
     k = 2
     holder = "node-a"
     window = successors_of(carriers, holder, k)
-    assert window == ["node-b", "kpihx-s25"], window
+    assert window == ["node-b", "node-c"], window
 
     results = []
 
@@ -49,50 +49,50 @@ def run_scenario() -> list[dict]:
 
     d2 = decide_relay(
         carriers=carriers,
-        identity="kpihx-s25",
+        identity="node-c",
         holder=holder,
         k=k,
         holder_alive=False,
         alive_between={"node-b": True},
     )
-    results.append({"case": "holder_dead_s1_alive", "identity": "kpihx-s25", **d2})
+    results.append({"case": "holder_dead_s1_alive", "identity": "node-c", **d2})
     assert d2["action"] == "wait" and d2["reason"] == "closer_successor_alive", d2
 
     # Case C: holder dead AND #1 dead — #2 takes relay (K=2 window)
     d3 = decide_relay(
         carriers=carriers,
-        identity="kpihx-s25",
+        identity="node-c",
         holder=holder,
         k=k,
         holder_alive=False,
         alive_between={"node-b": False},
     )
-    results.append({"case": "holder_and_s1_dead", "identity": "kpihx-s25", **d3})
+    results.append({"case": "holder_and_s1_dead", "identity": "node-c", **d3})
     assert d3["action"] == "take", d3
     assert d3["from"] == holder
 
-    # Case D: K=1 — s25 outside window even if ubuntu dead
+    # Case D: K=1 — android outside window even if ubuntu dead
     d4 = decide_relay(
         carriers=carriers,
-        identity="kpihx-s25",
+        identity="node-c",
         holder=holder,
         k=1,
         holder_alive=False,
         alive_between={"node-b": False},
     )
-    results.append({"case": "k1_s25_outside", "identity": "kpihx-s25", **d4})
+    results.append({"case": "k1_android_outside", "identity": "node-c", **d4})
     assert d4["action"] == "noop" and d4["reason"] == "outside_window", d4
 
-    # Case E: after ubuntu takes (new holder), s25 is in ubuntu's K=2 window
+    # Case E: after ubuntu takes (new holder), android is in ubuntu's K=2 window
     d5 = decide_relay(
         carriers=carriers,
-        identity="kpihx-s25",
+        identity="node-c",
         holder="node-b",
         k=2,
         holder_alive=False,
         alive_between={},
     )
-    results.append({"case": "new_holder_ubuntu_dead", "identity": "kpihx-s25", **d5})
+    results.append({"case": "new_holder_ubuntu_dead", "identity": "node-c", **d5})
     assert d5["action"] == "take", d5
 
     return results

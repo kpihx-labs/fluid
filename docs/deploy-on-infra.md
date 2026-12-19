@@ -198,7 +198,7 @@ The historical group runner tagged **`legacy-shared-runner`** is obsolete for Fl
 |--------------------------------------|------|
 | `node-a` (example short form: `pve-debian`) | PVE Debian carrier |
 | `node-b` | Ubuntu workstation |
-| `kpihx-s25` | Phone / Termux |
+| `node-c` | Phone / Termux |
 
 No runner authentication token belongs in Fluid `assets/.env`. Create and register once per carrier with the two-part procedure below.
 
@@ -240,7 +240,7 @@ sudo gitlab-runner register --non-interactive \
 
 Example notes: `assets/compose/gitlab-runner/register.example.sh`.
 
-**On kpihx-s25 (Termux):** if Docker is unavailable, install the host `gitlab-runner` binary with executor `shell`, still using tag = that infra’s identity (`kpihx-s25`).
+**On node-c (Termux):** if Docker is unavailable, install the host `gitlab-runner` binary with executor `shell`, still using tag = that infra’s identity (`node-c`).
 
 ### CI template (skill-side; app repos include later)
 
@@ -266,7 +266,7 @@ App repos (Stockline / Sapient) are **not** modified by Fluid skill work until a
 
 ## 7. Public edge (Traefik replicated + cloudflared)
 
-Traefik is **`placement: replicated`** (`node-a`, `node-b`, `kpihx-s25`).  
+Traefik is **`placement: replicated`** (`node-a`, `node-b`, `node-c`).  
 cloudflared stays **replicated** (same tunnel token on every connector).
 
 **Live tunnel origin (do not invent):** Cloudflare Tunnel ingress → **`https://traefik:443`** with `noTLSVerify: true`  
@@ -284,7 +284,7 @@ cloudflared stays **replicated** (same tunnel token on every connector).
 
 **Watch heal:** `fluid_ensure_edge_replicas` on every `watch` (even if `auto_enabled=false`).
 
-**On kpihx-s25:** carriers list keeps s25; runtime may use Termux `cloudflared` and/or Docker when available — do not drop the carrier from jsonc without an explicit ops decision.
+**On node-c:** carriers list keeps android; runtime may use Termux `cloudflared` and/or Docker when available — do not drop the carrier from jsonc without an explicit ops decision.
 
 **Do not** publish Tailscale `100.x` IPs in public DNS.
 

@@ -152,8 +152,8 @@ class FluidState:
             return "node-a"
         if "ubuntu" in host_l:
             return "node-b"
-        if "s25" in host_l:
-            return "kpihx-s25"
+        if "android" in host_l:
+            return "node-c"
         return host_l or "unknown"
 
     def _load(self) -> None:

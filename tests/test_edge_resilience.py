@@ -99,7 +99,7 @@ def test_stacks_jsonc_traefik_replicated() -> None:
     stacks = json.loads(text)
     st = stacks["stacks"]["traefik"]
     assert st["placement"] == "replicated", st["placement"]
-    assert "kpihx-s25" in st["carriers"], "kpihx-s25 must stay in traefik carriers"
+    assert "node-c" in st["carriers"], "node-c must stay in traefik carriers"
     assert int((st.get("health") or {}).get("port") or 0) == 443
     assert stacks["stacks"]["cloudflared"]["placement"] == "replicated"
 

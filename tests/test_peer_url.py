@@ -81,7 +81,7 @@ def test_place_scope_local_ok_even_if_remotes_listed_unreachable() -> None:
         locals_found=[
             {"holder": "node-a", "peer": "node-a"},
         ],
-        unreachable=["kpihx-s25", "node-b"],
+        unreachable=["node-c", "node-b"],
         scope="local",
     )
     assert decision["aligned"] is True
@@ -106,12 +106,12 @@ def test_mesh_scope_unreachable_warns_only() -> None:
         locals_found=[
             {"holder": "node-a", "peer": "node-a"},
         ],
-        unreachable=["kpihx-s25"],
+        unreachable=["node-c"],
         scope="mesh",
     )
     assert decision["aligned"] is True
     assert decision["unknown_dirty"] is False
-    assert "unreachable:kpihx-s25" in decision["warnings"]
+    assert "unreachable:node-c" in decision["warnings"]
 
 
 def test_mesh_scope_dual_writer_fails() -> None:

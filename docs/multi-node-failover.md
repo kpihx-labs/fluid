@@ -35,8 +35,8 @@ Path (verified live Cloudflare tunnel `kpihx-labs`, API GET configurations +
 
 | Stack | Placement | Carriers | Role |
 |-------|-----------|----------|------|
-| `traefik` | **replicated** | `node-a`, `node-b`, `kpihx-s25` | Reverse proxy per carrier; stack health TCP **443** |
-| `cloudflared` | **replicated** | same + Termux OK on s25 | Same `CF_TUNNEL_TOKEN`; Cloudflare multi-connector |
+| `traefik` | **replicated** | `node-a`, `node-b`, `node-c` | Reverse proxy per carrier; stack health TCP **443** |
+| `cloudflared` | **replicated** | same + Termux OK on android | Same `CF_TUNNEL_TOKEN`; Cloudflare multi-connector |
 
 Rules:
 
@@ -87,11 +87,11 @@ Mutations (`/hold`, `/release`, `/signal`, `/sync`, `/reload`, `/deploy`) use
 Unset/empty → auth disabled (unsecured + warning). Secrets setup is **not** documented
 here — see `deploy-on-infra.md` §0b.
 
-Example carriers `[pve-debian, ubuntu, s25]` with **K=2**:
+Example carriers `[pve-debian, ubuntu, android]` with **K=2**:
 
-- Holder = pve-debian → signals ubuntu **and** s25.
-- Kill pve-debian only → ubuntu takes; s25 waits.
-- Kill pve-debian **and** ubuntu → s25 takes.
+- Holder = pve-debian → signals ubuntu **and** android.
+- Kill pve-debian only → ubuntu takes; android waits.
+- Kill pve-debian **and** ubuntu → android takes.
 
 ## Replication (per stack)
 

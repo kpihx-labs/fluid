@@ -123,7 +123,7 @@ def main() -> int:
     # (k-cloudflare: https://traefik:443) — do not invent :80 in validators.
     tr = stacks["stacks"]["traefik"]
     assert tr.get("placement") == "replicated", "traefik must be placement=replicated"
-    assert "kpihx-s25" in (tr.get("carriers") or []), "traefik carriers must keep kpihx-s25"
+    assert "node-c" in (tr.get("carriers") or []), "traefik carriers must keep node-c"
     assert int((tr.get("health") or {}).get("port") or 0) == 443, "traefik health.port=443"
     cf = stacks["stacks"]["cloudflared"]
     assert cf.get("placement") == "replicated", "cloudflared must stay replicated"
@@ -161,7 +161,7 @@ def main() -> int:
         for bad in banned:
             assert bad not in low, f"forbidden token {bad!r} in {path.relative_to(ROOT)}"
 
-    for key in ("node-a", "node-b", "kpihx-s25"):
+    for key in ("node-a", "node-b", "node-c"):
         assert key in (infra.get("infras") or {}), f"infras.json missing {key}"
 
     # CI template + ops tools (GitLab Runner × Fluid)

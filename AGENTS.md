@@ -26,7 +26,7 @@ Applies to **every** edit of Fluid assets (compose, systemd, jsonc, labels, Trae
 contracts.
 
 1. **Chaque ligne a (eu) une raison.** Redirects HTTPS, resolvers DNS (MagicDNS `100.100.100.100` — allowed hardcoded; hosting-network values are examples only),
-   labels `wildcard-certs`, ports publiés (`8080`), carriers (`kpihx-s25`), backup
+   labels `wildcard-certs`, ports publiés (`8080`), carriers (`node-c`), backup
    specs, health ports — **ne pas supprimer** parce qu’un agent « préfère » un autre
    modèle (ex. inventer `HTTP → traefik:80` alors que le tunnel live pointe ailleurs).
 2. **Si tu ne connais pas le rôle d’une ligne : ne la touche pas.** Lis le contexte
