@@ -8,4 +8,6 @@ __pycache__/
 dist/
 build/
 assets/compose/adguard/work/
+assets/compose/adguard/conf/AdGuardHome.yaml
 assets/compose/traefik/letsencrypt/
+assets/traefik-dynamic/mesh-fallback.yml

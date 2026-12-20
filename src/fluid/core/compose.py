@@ -167,7 +167,7 @@ def compose_up(stack: str) -> int:
 
     env = dict(os.environ)
     env["TAILNET_IP"] = tip
-    cmd = ["docker", "compose", "-p", proj, "-f", cfile, "up", "-d"]
+    cmd = ["docker", "compose", "-p", proj, "-f", cfile, "up", "-d", "--remove-orphans"]
     if stack == "fluid":
         env["FLUID_IDENTITY"] = infra
         env["FLUID_ASSETS_DIR"] = str(ROOT / "assets")
@@ -188,9 +188,12 @@ def compose_down(stack: str) -> int:
     fluidlog.step("compose down stack=%s project=%s", stack, proj)
     if not cdir.is_dir() or not shutil.which("docker"):
         return 0
+    env = dict(os.environ)
+    env["TAILNET_IP"] = tailnet_ip_for(current_infra())
     r = subprocess.run(
         ["docker", "compose", "-p", proj, "-f", cfile, "down"],
         cwd=str(cdir),
+        env=env,
         check=False,
     )
     if r.returncode != 0:
@@ -204,9 +207,12 @@ def compose_is_up(stack: str) -> bool:
     cdir, cfile, proj = stack_compose_paths(stack)
     if not cdir.is_dir() or not shutil.which("docker"):
         return False
+    env = dict(os.environ)
+    env["TAILNET_IP"] = tailnet_ip_for(current_infra())
     r = subprocess.run(
         ["docker", "compose", "-p", proj, "-f", cfile, "ps", "-q", "--status", "running"],
         cwd=str(cdir),
+        env=env,
         capture_output=True,
         text=True,
         check=False,

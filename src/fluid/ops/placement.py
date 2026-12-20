@@ -24,7 +24,11 @@ from fluid.core.compose import (
     stack_order,
 )
 from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config, load_root_env
-from fluid.ops.edge_resilience import should_ensure_local_edge
+from fluid.ops.edge_resilience import (
+    should_ensure_local_edge,
+    sync_traefik_acme_from_peer,
+    write_traefik_mesh_fallback,
+)
 from fluid.ops.zombie_guard import should_stop_local_compose
 
 
@@ -195,6 +199,9 @@ def cmd_place(
         return 0
 
     if placement == "replicated":
+        if stack == "traefik":
+            write_traefik_mesh_fallback(identity=infra)
+            sync_traefik_acme_from_peer(identity=infra)
         rc = compose_up(stack)
         if rc != 0:
             return rc
@@ -256,6 +263,9 @@ def cmd_place(
         _run_p2p(["release", "--service", stack, "--identity", infra])
         return 1
 
+    if stack == "nextcloud":
+        write_traefik_mesh_fallback(identity=infra, nextcloud_local=True)
+
     print(f"placed {stack} → {infra} (clean)")
     fluidlog.notice("place done stack=%s infra=%s placement=%s", stack, infra, placement)
     return 0
@@ -297,6 +307,8 @@ def cmd_release(stack: str) -> int:
     rc = compose_down(stack)
     if str(st.get("placement") or "single-writer") != "replicated" and _ensure_api():
         _run_p2p(["release", "--service", stack, "--identity", infra])
+    if stack == "nextcloud":
+        write_traefik_mesh_fallback(identity=infra, nextcloud_local=False)
     print(f"released {stack} from {infra}")
     return rc
 
@@ -350,7 +362,9 @@ def cmd_watch() -> int:
                 except Exception:
                     pass
 
-    # 2. Ensure local public-edge replicas (traefik, cloudflared)
+    # 2. Ensure local public-edge replicas (traefik, cloudflared) + mesh-fallback config
+    if infra in list((stacks.get("traefik") or {}).get("carriers") or []):
+        write_traefik_mesh_fallback(identity=infra)
     for name, st in stacks.items():
         placement = str(st.get("placement") or "single-writer")
         carriers = list(st.get("carriers") or [])

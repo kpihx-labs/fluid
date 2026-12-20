@@ -164,6 +164,17 @@ class FluidState:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.held = data.get("held") or {}
             self.signals = data.get("signals") or {}
+            # Reconcile stale local holds against replicated placement or higher-epoch peer signals
+            stacks_cfg = (self.stacks.get("stacks") or {}) if isinstance(self.stacks, dict) else {}
+            for k in list(self.held.keys()):
+                st_meta = stacks_cfg.get(k) or {}
+                if str(st_meta.get("placement") or "") == "replicated":
+                    self.held.pop(k, None)
+                    continue
+                sig = self.signals.get(k)
+                if sig and sig.get("holder") and sig.get("holder") != self.identity:
+                    if int(sig.get("epoch") or 0) > int((self.held[k] or {}).get("epoch") or 0):
+                        self.held.pop(k, None)
             raw_max = data.get("max_epoch") or {}
             self.max_epoch = {str(k): int(v) for k, v in raw_max.items()}
             # Raise max_epoch to at least any persisted held/signal epoch

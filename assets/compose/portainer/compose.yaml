@@ -12,8 +12,7 @@ services:
       - proxy
     ports:
       - "9443:9443"
-    # Traefik routing also via assets/traefik-dynamic/portainer-proxy.yml (file provider).
-    # Labels kept as alternate path if dynamic file is disabled.
+    # Traefik routing via Docker labels on the active carrier; other carriers forward via mesh-fallback.
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.portainer.rule=Host(`portainer.kpihx-labs.com`)"

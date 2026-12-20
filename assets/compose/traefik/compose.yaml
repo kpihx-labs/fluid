@@ -64,6 +64,7 @@ services:
       - "traefik.http.routers.api.tls.certresolver=myresolver"
       - "traefik.http.routers.api.middlewares=auth"
       - "traefik.http.routers.wildcard-certs.rule=Host(`kpihx-labs.com`)"
+      - "traefik.http.routers.wildcard-certs.priority=1"
       - "traefik.http.routers.wildcard-certs.entrypoints=websecure"
       - "traefik.http.routers.wildcard-certs.tls=true"
       - "traefik.http.routers.wildcard-certs.tls.certresolver=myresolver"
