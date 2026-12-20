@@ -18,6 +18,8 @@ services:
       FLUID_HTTP_TIMEOUT_SEC: ${FLUID_HTTP_TIMEOUT_SEC:-}
       FLUID_RELOAD_POLL_SEC: ${FLUID_RELOAD_POLL_SEC:-}
       FLUID_DEPLOY_TOKEN: ${FLUID_DEPLOY_TOKEN:-}
+      TELEGRAM_FLUID_TOKEN: ${TELEGRAM_FLUID_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       FLUID_CONFIG: /config/fluid.jsonc
       FLUID_STACKS: /config/stacks.jsonc
       FLUID_EXTERNAL_STACKS: /config-ext/external-stacks.jsonc
@@ -33,7 +35,7 @@ services:
       - fluid_state:/var/lib/fluid
       - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro
       - ${FLUID_RUN_DIR:-${HOME}/.local/share/fluid/run}:/run/fluid
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7676/health', timeout=2)"]
       interval: 15s

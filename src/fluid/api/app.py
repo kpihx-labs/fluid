@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from fluid.api import v1 as api_v1
 from fluid.api.metrics import collect_metrics
 from fluid.core.paths import ROOT
 from fluid.core.peer_url import peer_base_candidates, peer_primary_base
@@ -1341,6 +1342,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         assert STATE is not None
         path = urlparse(self.path).path.rstrip("/") or "/"
+        if path.startswith("/api/v1") and api_v1.handle_get(self, STATE, self.path):
+            return
         if path == "/health":
             self._send(
                 200,
@@ -1487,6 +1490,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": str(e)})
             return
         try:
+            if path.startswith("/api/v1") and api_v1.handle_post(
+                self, STATE, self.path, body, auth_checker=require_mutation_auth
+            ):
+                return
             if path == "/sync":
                 if not require_mutation_auth(self):
                     self._send(401, {"error": "invalid token"})

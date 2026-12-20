@@ -16,6 +16,8 @@ BACKUP_METHODS = frozenset({"sqlite-volume", "pg-dump", "docker-volume", "paths"
 ENV_EXAMPLE_KEYS = (
     "FLUID_DEPLOY_TOKEN",
     "FLUID_VAULT_PASSPHRASE",
+    "TELEGRAM_FLUID_TOKEN",
+    "TELEGRAM_CHAT_ID",
 )
 
 

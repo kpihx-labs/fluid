@@ -1,4 +1,5 @@
 FROM python:3.12-alpine
+RUN apk add --no-cache docker-cli docker-cli-compose git
 WORKDIR /app
 # Build context = project root (see compose.yaml).
 COPY src/fluid /app/fluid

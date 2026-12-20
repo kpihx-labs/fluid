@@ -33,6 +33,7 @@ Groups:
   snapshot <stack>       Snapshot volumes and rsync to K successors [--dry-run]
   continuous [action]    Manage Syncthing continuous replication (status|apply|list|render)
   backup [stack|all]     Run GPG-encrypted backup(s) (see fluid.jsonc)
+  notify test [msg]      Send a test notification via centralized Telegram notifier
 """
 
 
@@ -189,6 +190,20 @@ def main(argv: list[str] | None = None) -> int:
     if group == "backup":
         target = rest[0] if rest else "all"
         return placement.cmd_backup(target, rest[1:])
+
+    if group == "notify":
+        from fluid.ops.registry import run_operation
+
+        action = rest[0] if rest else "test"
+        if action != "test":
+            return _usage_error("notify actions: test [message]")
+        body = " ".join(rest[1:]).strip() or "Test notification from fluid CLI."
+        res = run_operation("notify.test", {"body": body})
+        if res.get("ok"):
+            print(f"OK: telegram notification sent ({res.get('sent_chunks', 1)} chunk(s))")
+            return 0
+        print(f"FAIL: {res.get('error') or res.get('reason') or 'notify failed'}", file=sys.stderr)
+        return 1
 
     return _usage_error(f"unknown group '{group}'")
 

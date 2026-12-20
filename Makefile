@@ -15,6 +15,8 @@ test:
 	python3 tests/test_ci_tool.py
 	python3 tests/test_peer_url.py
 	python3 tests/test_metrics.py
+	python3 tests/test_notify.py
+	python3 tests/test_parity.py
 
 install:
 	uv tool install --force --reinstall .

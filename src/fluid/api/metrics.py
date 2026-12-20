@@ -63,7 +63,12 @@ def _read_memory() -> dict[str, Any]:
     except OSError:
         pass
     total_kb = info.get("MemTotal", 0)
-    avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+    free_kb = info.get("MemFree", 0)
+    buffers_kb = info.get("Buffers", 0)
+    cached_kb = info.get("Cached", 0)
+    sreclaimable_kb = info.get("SReclaimable", 0)
+    cache_kb = buffers_kb + cached_kb + sreclaimable_kb
+    avail_kb = info.get("MemAvailable", free_kb)
     used_kb = max(0, total_kb - avail_kb)
     swap_total_kb = info.get("SwapTotal", 0)
     swap_free_kb = info.get("SwapFree", 0)
@@ -72,6 +77,8 @@ def _read_memory() -> dict[str, Any]:
     return {
         "total_mb": round(total_kb / 1024, 1),
         "used_mb": round(used_kb / 1024, 1),
+        "cache_mb": round(cache_kb / 1024, 1),
+        "free_mb": round(free_kb / 1024, 1),
         "available_mb": round(avail_kb / 1024, 1),
         "usage_pct": pct,
         "swap_total_mb": round(swap_total_kb / 1024, 1),
