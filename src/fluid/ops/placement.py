@@ -35,7 +35,7 @@ def _api_request(method: str, path: str, payload: dict[str, Any] | None = None, 
     headers = {"Content-Type": "application/json"} if data is not None else {}
     token = os.environ.get("FLUID_DEPLOY_TOKEN", "").strip()
     if token and method != "GET":
-        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Fluid-Token"] = token
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
