@@ -9,4 +9,4 @@ tcp:
     nextcloud-sftp:
       loadBalancer:
         servers:
-          - address: "100.64.0.1:2224"
+          - address: "nextcloud-sftp:22"
