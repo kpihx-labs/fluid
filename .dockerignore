@@ -1,0 +1,9 @@
+*
+!src/
+!src/fluid/**
+!assets/
+!assets/compose/
+!assets/compose/fluid/
+!assets/compose/fluid/Dockerfile
+**/__pycache__/
+**/*.pyc
