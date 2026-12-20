@@ -28,6 +28,19 @@ services:
       - "traefik.http.services.nextcloud.loadbalancer.server.port=80"
       - "com.centurylinklabs.watchtower.enable=false"
 
+  nextcloud-sftp:
+    image: atmoz/sftp:alpine
+    container_name: nextcloud-sftp
+    restart: unless-stopped
+    ports:
+      - "2223:22"
+    environment:
+      - SFTP_USERS=kpihx:${NEXTCLOUD_SFTP_PASSWORD:-${POSTGRES_PASSWORD}}:33:33
+    volumes:
+      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}/data/kpihx/files:/home/user/files
+    networks:
+      - proxy
+
 networks:
   proxy:
     external: true
