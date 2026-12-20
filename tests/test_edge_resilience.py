@@ -141,6 +141,15 @@ def test_render_mesh_fallback_anti_loop_and_sftp_routing() -> None:
     assert 'url: "https://100.64.0.2:443"' in local_yml
     assert 'address: "nextcloud-sftp:22"' in local_yml
     assert "100.64.0.2:2223" not in local_yml
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        parsed_remote = yaml.safe_load(remote_yml)
+        parsed_local = yaml.safe_load(local_yml)
+        assert parsed_remote["http"]["routers"]["mesh-fallback"]["priority"] == 5
+        assert parsed_local["tcp"]["services"]["nextcloud-sftp"]["loadBalancer"]["servers"][0]["address"] == "nextcloud-sftp:22"
+    except ImportError:
+        pass
 
 
 def test_write_mesh_fallback_idempotent() -> None:

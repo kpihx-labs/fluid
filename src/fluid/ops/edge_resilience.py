@@ -100,8 +100,8 @@ def render_traefik_mesh_fallback(
                 "  routers:",
                 "    mesh-fallback:",
                 (
-                    f'      rule: "(Host(`{domain}`) || HostRegexp(`^.+\\.{escaped_domain}$`))'
-                    f' && !Header(`{MESH_HOP_HEADER}`, `1`)"'
+                    f"      rule: '(Host(`{domain}`) || HostRegexp(`^.+\\.{escaped_domain}$`))"
+                    f" && !Header(`{MESH_HOP_HEADER}`, `1`)'"
                 ),
                 "      priority: 5",
                 "      entryPoints:",
