@@ -18,20 +18,22 @@ def should_stop_local_compose(
     identity: str,
     lease: dict[str, Any] | None,
     compose_up: bool,
+    auto_adopt: bool = False,
 ) -> bool:
     """Return True if this node must compose-down the stack (zombie / waste).
 
     - replicated: never auto-stop (multi-node OK)
     - compose not up: nothing to stop
     - active local holder (us): keep running
-    - otherwise: stop (other holder, signal-only, absent, expired, wrong holder)
+    - absent/no-holder lease with auto_adopt=True: keep running so watch can adopt
+    - otherwise: stop (other holder, signal-only, absent without auto_adopt, wrong holder)
     """
     if (placement or "single-writer") == "replicated":
         return False
     if not compose_up:
         return False
     if not lease:
-        return True
+        return not auto_adopt
     source = lease.get("source")
     holder = lease.get("holder")
     status = lease.get("status")
@@ -40,6 +42,8 @@ def should_stop_local_compose(
         and holder == identity
         and status in ("running", "starting")
     ):
+        return False
+    if auto_adopt and not holder and status in (None, "", "absent"):
         return False
     return True
 

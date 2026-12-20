@@ -333,9 +333,22 @@ def cmd_watch() -> int:
                 identity=infra,
                 lease=lease if isinstance(lease, dict) else None,
                 compose_up=True,
+                auto_adopt=bool((cfg.get("sync") or {}).get("auto_adopt", True)),
             ):
                 fluidlog.warning("watch zombie stop stack=%s infra=%s", name, infra)
                 compose_down(name)
+                try:
+                    from fluid.core import notify as fluid_notify
+
+                    fluid_notify.send_event(
+                        title=f"Zombie guard stopped {name}",
+                        body=f"Stack {name} was stopped on {infra} because another holder owns the lease.",
+                        severity="warn",
+                        infra=infra,
+                        op="watch.zombie_stop",
+                    )
+                except Exception:
+                    pass
 
     # 2. Ensure local public-edge replicas (traefik, cloudflared)
     for name, st in stacks.items():

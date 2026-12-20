@@ -102,6 +102,33 @@ def test_scenario_a_loses_b_takes_a_returns() -> None:
     print(json.dumps({"ok": True, "scenario": "A_loses_B_takes_A_returns", **r}, indent=2))
 
 
+def test_keep_when_no_lease_and_auto_adopt_enabled() -> None:
+    assert not should_stop_local_compose(
+        placement="single-writer",
+        identity="node-a",
+        lease=None,
+        compose_up=True,
+        auto_adopt=True,
+    )
+    assert not should_stop_local_compose(
+        placement="single-writer",
+        identity="node-a",
+        lease={"holder": None, "source": "none", "status": "absent"},
+        compose_up=True,
+        auto_adopt=True,
+    )
+
+
+def test_stop_when_other_holder_even_with_auto_adopt() -> None:
+    assert should_stop_local_compose(
+        placement="single-writer",
+        identity="node-b",
+        lease={"holder": "node-a", "source": "signal", "status": "running"},
+        compose_up=True,
+        auto_adopt=True,
+    )
+
+
 def main() -> int:
     tests = [
         test_keep_when_we_are_holder,
@@ -112,6 +139,8 @@ def main() -> int:
         test_replicated_never_auto_stop,
         test_compose_already_down,
         test_scenario_a_loses_b_takes_a_returns,
+        test_keep_when_no_lease_and_auto_adopt_enabled,
+        test_stop_when_other_holder_even_with_auto_adopt,
     ]
     for t in tests:
         t()
