@@ -1,0 +1,12 @@
+tcp:
+  routers:
+    nextcloud-sftp:
+      entryPoints:
+        - sftp
+      rule: "HostSNI(`*`)"
+      service: nextcloud-sftp
+  services:
+    nextcloud-sftp:
+      loadBalancer:
+        servers:
+          - address: "100.64.0.1:2224"

@@ -15,6 +15,7 @@ services:
       - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:80:80"
       - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:443:443"
       - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:8080:8080"
+      - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:2223:2223"
     environment:
       - CLOUDFLARE_DNS_API_TOKEN=${CLOUDFLARE_DNS_API_TOKEN}
     volumes:
@@ -30,6 +31,7 @@ services:
       - "--providers.docker.exposedbydefault=false"
       - "--entrypoints.web.address=:80"
       - "--entrypoints.websecure.address=:443"
+      - "--entrypoints.sftp.address=:2223"
       - "--entrypoints.web.http.redirections.entryPoint.to=websecure"
       - "--entrypoints.web.http.redirections.entryPoint.scheme=https"
       - "--certificatesresolvers.myresolver.acme.dnschallenge=true"

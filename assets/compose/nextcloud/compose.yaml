@@ -33,7 +33,7 @@ services:
     container_name: nextcloud-sftp
     restart: unless-stopped
     ports:
-      - "2223:22"
+      - "2224:22"
     environment:
       - SFTP_USERS=kpihx:${NEXTCLOUD_SFTP_PASSWORD:-${POSTGRES_PASSWORD}}:33:33
     volumes:
