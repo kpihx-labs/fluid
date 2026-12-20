@@ -203,8 +203,25 @@ def compose_down(stack: str) -> int:
     return 0
 
 
-def compose_is_up(stack: str) -> bool:
+def running_compose_projects() -> set[str] | None:
+    """Return set of running compose project names via a single `docker ps` call."""
+    if not shutil.which("docker"):
+        return None
+    r = subprocess.run(
+        ["docker", "ps", "--format", '{{.Label "com.docker.compose.project"}}'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+
+def compose_is_up(stack: str, running_projects: set[str] | None = None) -> bool:
     cdir, cfile, proj = stack_compose_paths(stack)
+    if running_projects is not None:
+        return proj in running_projects
     if not cdir.is_dir() or not shutil.which("docker"):
         return False
     env = dict(os.environ)

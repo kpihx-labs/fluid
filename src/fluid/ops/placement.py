@@ -20,6 +20,7 @@ from fluid.core.compose import (
     compose_up,
     current_infra,
     require_carrier,
+    running_compose_projects,
     stack_meta,
     stack_order,
 )
@@ -332,12 +333,13 @@ def cmd_watch() -> int:
     if code != 200 or not isinstance(health, dict):
         return 0
 
-    # 1. Sweep zombie single-writer compose stacks
+    # 1. Sweep zombie single-writer compose stacks (single `docker ps` for all stacks)
+    running_projects = running_compose_projects()
     for name, st in stacks.items():
         if name == "fluid":
             continue
         placement = str(st.get("placement") or "single-writer")
-        is_up = compose_is_up(name)
+        is_up = compose_is_up(name, running_projects)
         if placement == "single-writer" and is_up:
             _, lease = _api_request("GET", f"/status/{name}", timeout=2.0)
             if should_stop_local_compose(
@@ -372,7 +374,7 @@ def cmd_watch() -> int:
             stack=name,
             placement=placement,
             is_carrier=(infra in carriers),
-            compose_up=compose_is_up(name),
+            compose_up=compose_is_up(name, running_projects),
         ):
             fluidlog.notice("watch ensure local edge stack=%s infra=%s", name, infra)
             compose_up(name)

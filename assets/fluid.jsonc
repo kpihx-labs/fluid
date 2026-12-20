@@ -21,7 +21,7 @@
     "ttl_sec": 45,
     "orphan_pull_confirm": true,
     // Interval for fluid-watch.timer → fluid.sh watch (no-op if auto_enabled=false)
-    "watch_sec": 5,
+    "watch_sec": 15,
     "reload_poll_sec": 2,
     // Heartbeat + failover window: holder signals the next K carriers
     "successor_window_k": 1
@@ -35,7 +35,7 @@
   "continuous": {
     // Defaults for stacks with replication.mode=continuous (Syncthing).
     // Daemon: setup.py → ensure-syncthing.py (host syncthing.service OR docker fluid-syncthing).
-    "resync_interval_sec": 30,
+    "resync_interval_sec": 60,
     "config_dir": "$HOME/.local/share/fluid/syncthing",
     "status_dir": "$HOME/.local/share/fluid/continuous",
     "data_root": "$HOME/.local/share/fluid/data",
