@@ -43,7 +43,8 @@ ROOT = find_root()
 os.environ.setdefault("FLUID_ROOT", str(ROOT))
 SRC = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
-ENV_FILE = ROOT / ".env"
+CONFIG_DIR = Path(os.environ.get("FLUID_CONFIG_DIR", Path.home() / ".config" / "fluid"))
+ENV_FILE = Path(os.environ.get("FLUID_ENV_FILE", CONFIG_DIR / ".env"))
 ENV_EXAMPLE = ROOT / ".env.example"
 
 

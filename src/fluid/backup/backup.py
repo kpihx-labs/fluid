@@ -16,9 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fluid.core import logging as fluidlog
-from fluid.core.paths import ROOT, load_all_stacks
-
-ENV_FILE = ROOT / ".env"
+from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
 
 
 def load_jsonc(path: Path) -> dict:
@@ -106,7 +104,7 @@ def maybe_encrypt(archive: Path, bcfg: dict) -> Path:
         fluidlog.error("backup.gpg.enabled but FLUID_VAULT_PASSPHRASE empty")
         raise SystemExit(
             "backup.gpg.enabled=true but FLUID_VAULT_PASSPHRASE is empty — "
-            "set it in .env (or run: fluid deploy to be prompted)"
+            f"set it in {ENV_FILE} (or run: fluid deploy to be prompted)"
         )
     gpg_bin = bcfg.get("gpg_bin") or "gpg"
     out = Path(str(archive) + ".gpg")

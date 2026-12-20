@@ -8,7 +8,7 @@ import pathlib
 import re
 import sys
 
-from fluid.core.paths import ROOT
+from fluid.core.paths import ENV_FILE, ROOT
 
 
 BACKUP_METHODS = frozenset({"sqlite-volume", "pg-dump", "docker-volume", "paths"})
@@ -71,13 +71,13 @@ def main() -> int:
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert ".env" in gitignore, ".gitignore must cover .env"
 
-    env_path = ROOT / ".env"
+    env_path = ENV_FILE
     assert env_path.is_file(), (
-        ".env missing — copy .env.example and set FLUID_DEPLOY_TOKEN"
+        f"{env_path} missing — copy .env.example to ~/.config/fluid/.env and set FLUID_DEPLOY_TOKEN"
     )
     token_val = _env_file_value(env_path, "FLUID_DEPLOY_TOKEN")
     assert token_val is not None and token_val != "", (
-        "FLUID_DEPLOY_TOKEN absent or empty in .env — set a non-empty fleet token"
+        f"FLUID_DEPLOY_TOKEN absent or empty in {env_path} — set a non-empty fleet token"
     )
 
     bak = cfg.get("backup")

@@ -22,11 +22,10 @@ from pathlib import Path
 from typing import Any
 
 from fluid.core import logging as fluidlog
-from fluid.core.paths import ROOT, load_all_stacks
+from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
 
 SYSTEMD_SRC = ROOT / "assets" / "systemd"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
-ENV_FILE = ROOT / ".env"
 
 
 def _log(level: str, msg: str) -> None:
