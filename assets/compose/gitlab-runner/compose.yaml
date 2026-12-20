@@ -1,0 +1,13 @@
+# Fluid — containerized GitLab Runner (one per carrier, tag = infra identity).
+# Register once into the named volume before starting (see docs/deploy-on-infra.md §6).
+services:
+  gitlab-runner:
+    image: gitlab/gitlab-runner:alpine
+    container_name: gitlab-runner
+    restart: unless-stopped
+    volumes:
+      - gitlab_runner_config:/etc/gitlab-runner
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  gitlab_runner_config:
