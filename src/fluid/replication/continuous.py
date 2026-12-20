@@ -253,6 +253,7 @@ def build_config_xml(
     infra: dict[str, Any],
     holder_of: dict[str, str | None],
     peer_device_ids: dict[str, str] | None = None,
+    require_real_ids: bool = False,
 ) -> tuple[ET.Element, dict[str, Any]]:
     """Build Syncthing configuration element + meta for status."""
     cc = continuous_cfg(cfg)
@@ -296,15 +297,19 @@ def build_config_xml(
     # Devices
     known_ids = peer_device_ids or {}
 
-    def _dev_id(peer_name: str) -> str:
+    def _dev_id(peer_name: str) -> str | None:
         if peer_name == identity and real_local:
             return real_local
         if known_ids.get(peer_name):
             return known_ids[peer_name]
+        if require_real_ids:
+            return None
         return device_id_for(peer_name)
 
     for peer in sorted(needed):
         did = _dev_id(peer)
+        if not did:
+            continue
         host = peer_host(infra, peer)
         dev = ET.SubElement(
             configuration,
@@ -400,10 +405,13 @@ def build_config_xml(
         for peer in shared_with:
             if peer == identity:
                 continue
+            pdid = _dev_id(peer)
+            if not pdid:
+                continue
             ET.SubElement(
                 folder,
                 "device",
-                id=_dev_id(peer),
+                id=pdid,
                 introducedBy="",
             )
 
@@ -544,6 +552,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
         infra=infra,
         holder_of=holder_of,
         peer_device_ids=peer_ids,
+        require_real_ids=True,
     )
     xml_text = pretty_xml(root)
     ET.fromstring(xml_text)  # syntax check
