@@ -87,6 +87,12 @@ def tailscale_ready() -> int:
         return 1
     ip = tailnet_ip_for(current_infra())
     print(f"OK: tailscale ready ({current_infra()} {ip})")
+    try:
+        socket.getaddrinfo("registry-1.docker.io", 443, type=socket.SOCK_STREAM)
+        print("OK: host DNS resolver working")
+    except OSError as exc:
+        print(f"FAIL: host DNS resolver broken ({exc})")
+        return 1
     return 0
 
 
