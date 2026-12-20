@@ -138,10 +138,7 @@ def cmd_deploy(target: str = "") -> int:
 
 
 def _acquire_transactional(stack: str, infra: str) -> int:
-    force_unsafe = os.environ.get("FLUID_FORCE_UNSAFE") == "1"
     args = ["hold", "--service", stack, "--identity", infra, "--status", "starting"]
-    if force_unsafe:
-        args.append("--force")
     r_hold = _run_p2p(args)
     if r_hold.returncode != 0:
         return r_hold.returncode
@@ -152,7 +149,7 @@ def _acquire_transactional(stack: str, infra: str) -> int:
         return 1
 
     check_stack(stack)
-    r_run = _run_p2p(["hold", "--service", stack, "--identity", infra, "--status", "running", "--force"])
+    r_run = _run_p2p(["hold", "--service", stack, "--identity", infra, "--status", "running"])
     if r_run.returncode != 0:
         compose_down(stack)
         _run_p2p(["release", "--service", stack, "--identity", infra])
@@ -282,7 +279,7 @@ def cmd_hold_only(stack: str) -> int:
     infra = current_infra()
     if not _ensure_api():
         return 1
-    r = _run_p2p(["hold", "--service", stack, "--identity", infra, "--status", "running", "--force"])
+    r = _run_p2p(["hold", "--service", stack, "--identity", infra, "--status", "running"])
     return r.returncode
 
 
