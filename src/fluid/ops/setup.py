@@ -98,7 +98,9 @@ def timer_body(
     on_active: str,
     accuracy: str,
     unit: str,
+    randomized_delay: str = "",
 ) -> str:
+    extra = f"RandomizedDelaySec={randomized_delay}\n" if randomized_delay else ""
     return f"""[Unit]
 Description={description}
 
@@ -106,7 +108,7 @@ Description={description}
 OnBootSec={on_boot}
 OnUnitActiveSec={on_active}
 AccuracySec={accuracy}
-Persistent=true
+{extra}Persistent=true
 Unit={unit}
 
 [Install]
@@ -296,6 +298,7 @@ def apply_plan(
                 on_active=f"{plan['snapshot_sec']}s",
                 accuracy=plan["snapshot_accuracy"],
                 unit="fluid-snapshot@%i.service",
+                randomized_delay="45s",
             ),
         )
 
@@ -347,6 +350,21 @@ def apply_plan(
         unit = f"fluid-snapshot@{name}.timer"
         r = systemctl_user("enable", "--now", unit)
         act(f"enable --now {unit} rc={r.returncode}")
+    # Prune obsolete fluid-snapshot@*.timer units not in snapshot_stacks
+    wanted_snaps = set(plan["snapshot_stacks"])
+    listed = systemctl_user("list-unit-files", "fluid-snapshot@*.timer", "--no-legend")
+    active_list = systemctl_user("list-timers", "fluid-snapshot@*.timer", "--all", "--no-legend")
+    seen_timers: set[str] = set()
+    for out_txt in (listed.stdout or "", active_list.stdout or ""):
+        for ln in out_txt.splitlines():
+            for tok in ln.split():
+                if tok.startswith("fluid-snapshot@") and tok.endswith(".timer"):
+                    seen_timers.add(tok)
+    for unit in sorted(seen_timers):
+        stack_name = unit[len("fluid-snapshot@") : -len(".timer")]
+        if stack_name and stack_name != "" and stack_name not in wanted_snaps:
+            r = systemctl_user("disable", "--now", unit)
+            act(f"prune stale {unit} rc={r.returncode}")
     if not skip_backup:
         r = systemctl_user("enable", "--now", "fluid-backup.timer")
         act(f"enable --now fluid-backup.timer rc={r.returncode}")

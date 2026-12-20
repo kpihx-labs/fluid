@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fluid.core import logging as fluidlog
-from fluid.core.compose import current_infra, stack_meta
+from fluid.core.compose import compose_is_up, current_infra, stack_meta
 from fluid.core.paths import expand_path, load_fluid_config, load_infras
 from fluid.ops.window import replication_of, successors_of
 
@@ -90,6 +90,9 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
     if placement == "replicated":
         print(f"skip {stack}: replicated (no snapshot push)")
         return 0
+    if not compose_is_up(stack):
+        print(f"skip {stack}: not running locally on {identity}")
+        return 0
 
     rep = replication_of(st, cfg)
     mode = rep.get("mode")
@@ -139,14 +142,49 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
         print("warn: rsync not installed — local snapshot kept only", file=sys.stderr)
         return 0
 
+    fluid_key = Path.home() / ".ssh" / "id_ed25519_fluid"
+    ssh_cmd = (
+        f"ssh -i {fluid_key} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
+        if fluid_key.is_file()
+        else "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10"
+    )
+
+    failed_peers: list[str] = []
     for peer in dests:
         host = _peer_ssh_host(infras, peer)
         remote_dir = f"~/.local/share/fluid/snapshots/{stack}/{identity}/"
         r = subprocess.run(
-            ["rsync", "-az", "--delete", f"{stack_dir}/", f"{host}:{remote_dir}"],
+            [
+                "rsync",
+                "-az",
+                "--delete",
+                "-e",
+                ssh_cmd,
+                "--rsync-path",
+                f"mkdir -p {remote_dir} && rsync",
+                f"{stack_dir}/",
+                f"{host}:{remote_dir}",
+            ],
             check=False,
         )
         if r.returncode != 0:
-            fluidlog.warning("snapshot rsync failed stack=%s peer=%s rc=%s", stack, peer, r.returncode)
+            failed_peers.append(f"{peer}(rc={r.returncode})")
+            fluidlog.error("snapshot rsync failed stack=%s peer=%s rc=%s", stack, peer, r.returncode)
+
+    if failed_peers:
+        try:
+            from fluid.core import notify as fluid_notify
+
+            fluid_notify.send_event(
+                title=f"Snapshot push failed: {stack}",
+                body=f"rsync from {identity} failed for: {', '.join(failed_peers)}",
+                severity="error",
+                infra=identity,
+                op="snapshot.push",
+            )
+        except Exception:
+            pass
+        return 1
+
     fluidlog.info("snapshot ok stack=%s dests=%s", stack, ",".join(dests))
     return 0

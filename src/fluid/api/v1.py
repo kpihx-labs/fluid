@@ -432,7 +432,8 @@ def _list_stacks(state: Any) -> dict[str, Any]:
 
 def _list_backups(state: Any) -> dict[str, Any]:
     bak_cfg = state.cfg.get("backup") or {}
-    raw_dir = str(bak_cfg.get("dir") or "").replace("$HOME", str(Path.home()))
+    env_dir = (os.environ.get("FLUID_BACKUPS_DIR") or "").strip()
+    raw_dir = env_dir or str(bak_cfg.get("dir") or "").replace("$HOME", str(Path.home()))
     bak_dir = Path(raw_dir) if raw_dir else Path.home() / ".local" / "share" / "fluid" / "backups"
     files = []
     if bak_dir.is_dir():
@@ -558,7 +559,9 @@ def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
         return True
 
     if sub == "/leases":
-        handler._send(200, state.leases_view())
+        payload = state.leases_view()
+        payload["auto_enabled"] = bool(state.auto_enabled())
+        handler._send(200, payload)
         return True
 
     if sub == "/peers":
@@ -583,10 +586,17 @@ def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
             for name, st in stacks.items()
             if replication_of(st, state.cfg).get("mode") == "continuous"
         ]
+        dev_id_file = state.continuous_status_dir() / "device-id.txt"
+        syncthing_device_id = (
+            dev_id_file.read_text(encoding="utf-8").strip()
+            if dev_id_file.is_file()
+            else None
+        )
         handler._send(
             200,
             {
                 "identity": state.identity,
+                "syncthing_device_id": syncthing_device_id,
                 "continuous": items,
                 "snapshot_cfg": state.cfg.get("snapshot") or {},
             },

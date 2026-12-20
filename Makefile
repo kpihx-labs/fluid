@@ -17,6 +17,7 @@ test:
 	python3 tests/test_metrics.py
 	python3 tests/test_notify.py
 	python3 tests/test_parity.py
+	python3 tests/test_api_contract.py
 
 install:
 	uv tool install --force --reinstall .

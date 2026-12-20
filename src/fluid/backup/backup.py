@@ -142,10 +142,12 @@ def maybe_rclone(archive: Path, bcfg: dict, subdir: str) -> None:
         return
     dest = f"{remote.rstrip('/')}/{subdir.strip('/')}/"
     fluidlog.step("backup rclone upload archive=%s dest=%s", archive.name, dest)
-    subprocess.run(
+    res = subprocess.run(
         ["rclone", "--config", conf, "copy", str(archive), dest, "--stats-one-line"],
         check=False,
     )
+    if res.returncode != 0:
+        raise RuntimeError(f"rclone upload failed for {archive.name} → {dest} (rc={res.returncode})")
 
 
 def tar_dir(src: Path, archive: Path) -> None:
@@ -205,9 +207,26 @@ def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str
     return archive
 
 
+def _pg_user_from_stack(st: dict, spec: dict) -> str:
+    if spec.get("pg_user"):
+        return str(spec["pg_user"]).strip()
+    compose_dir = str(st.get("compose_dir") or "")
+    if compose_dir:
+        cdir = Path(expand(compose_dir.replace("$FLUID_ROOT", str(ROOT))))
+        env_file = cdir / ".env"
+        if env_file.is_file():
+            for raw in env_file.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if line.startswith("POSTGRES_USER="):
+                    val = line.split("=", 1)[1].strip().strip("'").strip('"')
+                    if val:
+                        return val
+    return (os.environ.get("POSTGRES_USER") or "postgres").strip()
+
+
 def backup_pg_dump(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg: dict) -> Path:
     container = spec.get("container") or name
-    user = spec.get("pg_user") or "fluid"
+    user = _pg_user_from_stack(st, spec)
     archive = dest / f"{name}_{stamp}.sql.gz"
     with archive.open("wb") as out:
         dump = subprocess.Popen(
@@ -218,7 +237,11 @@ def backup_pg_dump(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg
         gz = subprocess.Popen(["gzip", "-c"], stdin=dump.stdout, stdout=out)
         dump.stdout.close()
         if gz.wait() != 0 or dump.wait() != 0:
-            raise RuntimeError(f"{name}: pg_dumpall failed")
+            archive.unlink(missing_ok=True)
+            raise RuntimeError(f"{name}: pg_dumpall failed (user={user})")
+    if not archive.is_file() or archive.stat().st_size < 100:
+        archive.unlink(missing_ok=True)
+        raise RuntimeError(f"{name}: pg_dumpall produced empty archive")
     if spec.get("encrypt"):
         archive = maybe_encrypt(archive, bcfg)
     maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
@@ -309,12 +332,22 @@ def run_backup(target: str) -> int:
             fluidlog.error("no backupable stack matching %r", target)
             return 2
     rc = 0
+    failed_stacks: list[str] = []
     for name, st, spec in selected:
+        placement = str(st.get("placement") or "single-writer")
+        if target in ("all", "") and placement == "single-writer":
+            from fluid.core.compose import compose_is_up
+
+            if not compose_is_up(name):
+                print(f"SKIP {name}: single-writer not running locally")
+                fluidlog.info("backup skip stack=%s reason=not_local", name)
+                continue
         method = spec.get("method")
         fn = METHODS.get(method)
         if not fn:
             print(f"{name}: unknown method {method!r}", file=sys.stderr)
             fluidlog.error("%s: unknown backup method %r", name, method)
+            failed_stacks.append(f"{name}(unknown method)")
             rc = 1
             continue
         fluidlog.step("backup stack=%s method=%s", name, method)
@@ -326,7 +359,22 @@ def run_backup(target: str) -> int:
         except Exception as e:
             print(f"FAIL {name}: {e}", file=sys.stderr)
             fluidlog.fail(f"backup stack={name}: {e}", rc=1)
+            failed_stacks.append(f"{name}({e})")
             rc = 1
+    if failed_stacks:
+        try:
+            from fluid.core import notify as fluid_notify
+            from fluid.core.compose import current_infra
+
+            fluid_notify.send_event(
+                title=f"Fluid backup failed ({len(failed_stacks)})",
+                body="; ".join(failed_stacks),
+                severity="error",
+                infra=current_infra(),
+                op="backup",
+            )
+        except Exception:
+            pass
     fluidlog.notice("backup run done target=%s rc=%s", target, rc)
     return rc
 

@@ -120,23 +120,91 @@ def device_id_for(name: str) -> str:
 
 
 def local_device_id_from_home(home: Path) -> str | None:
-    """Read this peer's Syncthing device ID from an existing config if any."""
-    cfg_path = home / "config.xml"
-    if not cfg_path.is_file():
-        return None
+    """Read this peer's real Syncthing device ID (container CLI first, then config.xml)."""
     try:
-        root = ET.parse(cfg_path).getroot()
-    except ET.ParseError:
-        return None
-    # Prefer <device> that matches folder introducer / first device with name
-    for dev in root.findall("device"):
-        did = (dev.get("id") or "").strip()
-        if did and len(did.replace("-", "")) >= 40:
-            # Syncthing local device is usually listed; use first long id as fallback
-            name = (dev.get("name") or "").strip()
-            if name:
-                return did.replace("-", "")[:56] if "-" in did else did
+        out = subprocess.check_output(
+            ["docker", "exec", "fluid-syncthing", "syncthing", "--device-id", "--home", "/var/syncthing/config"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).strip()
+        if out and len(out.replace("-", "")) >= 40:
+            return out
+    except Exception:
+        pass
+    for cfg_path in (home / "config" / "config.xml", home / "config.xml"):
+        if not cfg_path.is_file():
+            continue
+        try:
+            root = ET.parse(cfg_path).getroot()
+        except ET.ParseError:
+            continue
+        for dev in root.findall("device"):
+            did = (dev.get("id") or "").strip()
+            if did and len(did.replace("-", "")) >= 40:
+                name = (dev.get("name") or "").strip()
+                if name:
+                    return did
     return None
+
+
+def _api_port(cfg: dict[str, Any]) -> int:
+    return int(os.environ.get("FLUID_LISTEN_PORT") or (cfg.get("api") or {}).get("listen_port") or 7676)
+
+
+def discover_holder(stack: str, cfg: dict[str, Any], carriers: list[str], fallback: str) -> str:
+    """Query local Fluid API /status/<stack> for authoritative holder."""
+    url = f"http://127.0.0.1:{_api_port(cfg)}/status/{stack}"
+    try:
+        with urllib.request.urlopen(url, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            holder = (data.get("holder") or "").strip()
+            if holder and (not carriers or holder in carriers):
+                return holder
+    except Exception:
+        pass
+    return carriers[0] if carriers else fallback
+
+
+def discover_peer_device_ids(
+    *,
+    identity: str,
+    peers: set[str],
+    infra: dict[str, Any],
+    cfg: dict[str, Any],
+    status_dir: Path,
+) -> dict[str, str]:
+    """Fetch real Syncthing device IDs from peer Fluid APIs (/api/v1/replication), cached on disk."""
+    cache_path = status_dir / "peer-devices.json"
+    cached: dict[str, str] = {}
+    if cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            cached = {}
+    port = _api_port(cfg)
+    changed = False
+    for peer in sorted(peers):
+        if peer == identity:
+            continue
+        meta = (infra.get("infras") or {}).get(peer) or {}
+        hosts = [h for h in [meta.get("magicdns"), *((meta.get("tailscale_ips") or []))] if h]
+        for h in hosts:
+            try:
+                with urllib.request.urlopen(f"http://{h}:{port}/api/v1/replication", timeout=2.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    did = (data.get("syncthing_device_id") or "").strip()
+                    if did and len(did.replace("-", "")) >= 40:
+                        if cached.get(peer) != did:
+                            cached[peer] = did
+                            changed = True
+                        break
+            except Exception:
+                continue
+    if changed:
+        status_dir.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cached, indent=2) + "\n", encoding="utf-8")
+    return cached
 
 
 def peer_host(infra: dict[str, Any], name: str) -> str | None:
@@ -184,6 +252,7 @@ def build_config_xml(
     stacks: dict[str, Any],
     infra: dict[str, Any],
     holder_of: dict[str, str | None],
+    peer_device_ids: dict[str, str] | None = None,
 ) -> tuple[ET.Element, dict[str, Any]]:
     """Build Syncthing configuration element + meta for status."""
     cc = continuous_cfg(cfg)
@@ -225,11 +294,17 @@ def build_config_xml(
     real_local = local_device_id_from_home(home)
 
     # Devices
+    known_ids = peer_device_ids or {}
+
+    def _dev_id(peer_name: str) -> str:
+        if peer_name == identity and real_local:
+            return real_local
+        if known_ids.get(peer_name):
+            return known_ids[peer_name]
+        return device_id_for(peer_name)
+
     for peer in sorted(needed):
-        if peer == identity and real_local:
-            did = real_local
-        else:
-            did = device_id_for(peer)
+        did = _dev_id(peer)
         host = peer_host(infra, peer)
         dev = ET.SubElement(
             configuration,
@@ -328,7 +403,7 @@ def build_config_xml(
             ET.SubElement(
                 folder,
                 "device",
-                id=device_id_for(peer),
+                id=_dev_id(peer),
                 introducedBy="",
             )
 
@@ -443,8 +518,24 @@ def cmd_apply(args: argparse.Namespace) -> int:
         return 0
 
     holder_of: dict[str, str | None] = {}
-    for name in cont:
-        holder_of[name] = args.holder or args.identity
+    all_peers: set[str] = set()
+    for name, info in cont.items():
+        carriers = list(info["stack"].get("carriers") or [])
+        holder_of[name] = args.holder or discover_holder(name, cfg, carriers, args.identity)
+        all_peers.update(carriers)
+
+    # Persist our real Syncthing device ID so peer carriers can discover it via /api/v1/replication
+    real_local = local_device_id_from_home(config_dir)
+    if real_local:
+        (status_dir / "device-id.txt").write_text(real_local + "\n", encoding="utf-8")
+
+    peer_ids = discover_peer_device_ids(
+        identity=args.identity,
+        peers=all_peers,
+        infra=infra,
+        cfg=cfg,
+        status_dir=status_dir,
+    )
 
     root, meta = build_config_xml(
         identity=args.identity,
@@ -452,16 +543,34 @@ def cmd_apply(args: argparse.Namespace) -> int:
         stacks=stacks,
         infra=infra,
         holder_of=holder_of,
+        peer_device_ids=peer_ids,
     )
     xml_text = pretty_xml(root)
     ET.fromstring(xml_text)  # syntax check
 
-    config_path = config_dir / "config.xml"
-    # Reconcile: write new config; drop status for stacks no longer continuous
-    config_path.write_text(xml_text, encoding="utf-8")
+    # Write into Syncthing's active config dir (/var/syncthing/config/config.xml for Docker container)
+    active_config_path = (
+        config_dir / "config" / "config.xml"
+        if (config_dir / "config").is_dir()
+        else config_dir / "config.xml"
+    )
+    old_xml = active_config_path.read_text(encoding="utf-8") if active_config_path.is_file() else ""
+    config_changed = old_xml != xml_text
+    if config_changed:
+        active_config_path.write_text(xml_text, encoding="utf-8")
+        if active_config_path != config_dir / "config.xml":
+            (config_dir / "config.xml").write_text(xml_text, encoding="utf-8")
+        # Reload fluid-syncthing container so it picks up updated devices/folders/apikey
+        subprocess.run(
+            ["docker", "restart", "fluid-syncthing"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
     (config_dir / "fluid-meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
+    config_path = active_config_path
 
     # Ensure data paths + .stfolder markers for local folders
     for name, info in cont.items():
@@ -491,23 +600,35 @@ def cmd_apply(args: argparse.Namespace) -> int:
             pass
         ftype = "sendonly" if args.identity == holder else "receiveonly"
         peers = [p for p in [holder, *window] if p != args.identity]
+        gui = cc["gui_addr"]
+        apikey = hashlib.sha256(f"fluid-gui:{args.identity}".encode()).hexdigest()[:32]
+        fid = folder_id(name)
+        latencies: dict[str, Any] = {p: None for p in peers}
+        completions: dict[str, Any] = {p: None for p in peers}
+        comp = probe_syncthing(gui, apikey, fid)
+        reachable = comp is not None
+        if comp is not None:
+            for p in peers:
+                completions[p] = comp.get("completion")
+                need = float(comp.get("needBytes") or 0)
+                latencies[p] = 0.0 if need == 0 else None
         write_status(
             status_dir,
             name,
             {
                 "stack": name,
                 "mode": "continuous",
-                "folder_id": folder_id(name),
+                "folder_id": fid,
                 "data_path": str(path),
                 "folder_type": ftype,
                 "holder": holder,
                 "successors": window,
                 "peers": peers,
                 "interval_sec": rep.get("interval_sec"),
-                "latency_sec": {p: None for p in peers},
-                "completion_pct": {p: None for p in peers},
+                "latency_sec": latencies,
+                "completion_pct": completions,
+                "syncthing_reachable": reachable,
                 "updated_at": utc_now(),
-                "note": "latencies filled by `continuous-sync.sh status` when Syncthing GUI is up",
             },
         )
 

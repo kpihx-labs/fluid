@@ -26,6 +26,8 @@ services:
       FLUID_INFRA: /config/infras.json
       FLUID_STATE_DIR: /var/lib/fluid
       FLUID_CONTINUOUS_STATUS_DIR: /var/lib/fluid/continuous
+      FLUID_BACKUPS_DIR: /var/lib/fluid/backups
+      FLUID_SNAPSHOTS_DIR: /var/lib/fluid/snapshots
       FLUID_SKILL_DIR: /fluid
       HOSTNAME: ${HOSTNAME:-}
     volumes:
@@ -34,6 +36,8 @@ services:
       - ${FLUID_ROOT:-../../..}:/fluid
       - fluid_state:/var/lib/fluid
       - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro
+      - ${FLUID_BACKUPS_HOST_DIR:-${HOME}/.local/share/fluid/backups}:/var/lib/fluid/backups:ro
+      - ${FLUID_SNAPSHOTS_HOST_DIR:-${HOME}/.local/share/fluid/snapshots}:/var/lib/fluid/snapshots:ro
       - ${FLUID_RUN_DIR:-${HOME}/.local/share/fluid/run}:/run/fluid
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
