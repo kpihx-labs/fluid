@@ -54,6 +54,9 @@ Note: le Split DNS Tailscale pour `kpihx-labs.com` passe à `e.g. <node-tailnet-
 
 ---
 
+## Future AI Gateway (`ai.kpihx-labs.com`)
+- Créer un service `ai.kpihx-labs.com` dans Fluid dédié aux services IA locaux (OpenVINO, Ollama, etc.) une fois `node-b` intégré à la stack Fluid (`node-b` comme carrier par défaut pour les workloads IA).
+
 ## Final migration step — Docker teardown then Split DNS cutover (2026-12-15)
 
 > All IPs below are illustrative examples (`e.g. <legacy-dns>`, `e.g. <node-tailnet-ip>`), not authoritative values. Inject real values at deploy time. This section is the LAST step of the current migration work.
