@@ -1,81 +1,76 @@
 # Deploy Fluid on a carrier infra (canonical playbook)
 
-**Single source of truth for deploy steps.** Clean **from-zero** on any infra that
-will be a Fluid carrier. Host addenda (tools + identity gates only):
-[`deploy-pve-debian.md`](deploy-pve-debian.md). Failover doctrine:
-[`multi-node-failover.md`](multi-node-failover.md).
+**Single source of truth for bringing up any Fluid carrier infra from zero.**
+Host addenda (OS packages + identity gates): [`deploy-pve-debian.md`](deploy-pve-debian.md).
+Failover doctrine: [`multi-node-failover.md`](multi-node-failover.md).
 
-Carriers: only what each stack lists in `stacks.jsonc` (`carriers`). List order = P2P upstream chain.  
-Discovery: `assets/infras.json`. Timings + backup schedule: `assets/fluid.jsonc` (no secrets).  
-Skill: `$HOME/.agents/skills/fluid` · CLI: `scripts/cli/fluid.sh` (`--help`, `help <cmd>`, `<cmd> -h`)  
-Priority: `stacks.jsonc` → `order` (first = **`fluid`** P2P API + UI).
-
----
-
-## First-time setup (any infra) — summary
-
-1. Clone / update the skill under `$HOME/.agents` (submodule `skills/fluid`).
-2. Edit `assets/infras.json` (this host’s MagicDNS / Tailscale IPs) and `assets/fluid.jsonc` if needed.
-3. Copy `assets/.env.example` → `assets/.env`; set secrets (or leave deploy token empty = unsecured).
-4. Install Docker + compose; `docker network create proxy`.
-5. Fill each stack `assets/compose/<stack>/.env` from its `.env.example`.
-6. `fluid.sh ready` then `fluid.sh place` stacks in `order` — images come from **`docker compose pull`** / registry (or local `build:` when declared). No manual image export/import.
+- **Repo**: `$HOME/Labs/KpihX-Labs/fluid` (autonomous git repo; `fluid-board/` is a decoupled submodule).
+- **CLI**: `fluid` (100% Python, installed via `make install` / `uv tool install --force --reinstall .`).
+- **Control Plane**: Unified `fluid.ops` registry (`CLI ⇄ /api/v1 ⇄ fluid-board UI`).
+- **Config (non-secret)**: `assets/infras.json`, `assets/fluid.jsonc`, `assets/stacks.jsonc`, `~/.config/fluid/external-stacks.jsonc`.
+- **Secrets (XDG, gitignored)**: `~/.config/fluid/.env` (fleet) and `assets/compose/<stack>/.env` (per-stack).
+- **Priority order**: `stacks.jsonc` → `order` (always **`fluid`** first).
 
 ---
 
-## 0. Verify before install (Tailscale detectability)
+## 0. Prerequisites & Network/Boot Readiness
 
-A node is deployable only if peers can reach its Fluid API over Tailscale.
+A carrier node must have Tailscale up, working DNS, and clean boot ordering before Docker starts.
 
 ```bash
 hostname -s
 tailscale status
 tailscale status --json | python3 -c 'import json,sys; s=json.load(sys.stdin)["Self"]; print(s.get("DNSName"), s.get("TailscaleIPs"))'
-test -d "$HOME/.agents/skills/fluid" || {
-  cd "$HOME/.agents" && git pull && git submodule update --init skills/fluid
-}
-bash "$HOME/.agents/skills/fluid/scripts/cli/fluid.sh" ready
-bash "$HOME/.agents/skills/fluid/scripts/cli/fluid.sh" status
 df -h /
 ```
 
 Checklist:
-
-- [ ] Tailscale up; MagicDNS resolves this host
-- [ ] This infra exists in `assets/infras.json` (name + MagicDNS + IPs match `tailscale status`)
-- [ ] Port **7676** will be published (Fluid API) — open on Tailscale / no host firewall block
-- [ ] Skill submodule present @ expected tip
-- [ ] Enough disk (≥40G free recommended before data restore)
-- [ ] Host tools ready (see carrier addendum, e.g. `deploy-pve-debian.md` prerequisites)
-- [ ] `assets/.env` created (next section)
-
----
-
-## 0b. Secrets (`assets/.env`)
-
-General secrets live **only** in `assets/.env` (never `fluid.jsonc`, never `.vault_secret`).
-
-```bash
-F="$HOME/.agents/skills/fluid"
-test -f "$F/assets/.env" || cp "$F/assets/.env.example" "$F/assets/.env"
-chmod 600 "$F/assets/.env"
-```
-
-| Variable | Behavior |
-|----------|----------|
-| `FLUID_DEPLOY_TOKEN` | Shared fleet secret for `X-Fluid-Token` on mutations. **Optional:** if absent/empty → mutation auth **disabled**, comms **unsecured by design**, warning at API start / deploy. Same non-empty value on every carrier when used. |
-| `FLUID_VAULT_PASSPHRASE` | GPG symmetric passphrase for backups. Leave empty to be **prompted interactively** on first `fluid.sh deploy` (`fluid_ensure_secrets`); or set now. |
-
-```bash
-bash "$F/scripts/cli/fluid.sh" deploy
-# → ensures .env exists; prompts vault passphrase if empty; git push + POST /deploy
-```
-
-Stack-specific secrets remain under `assets/compose/<stack>/.env` (from each `.env.example`).
+- [ ] Tailscale running (`tailscale ip -4` returns this node's `100.x` IP; MagicDNS enabled).
+- [ ] Node declared in `assets/infras.json` (key, MagicDNS, `tailscale_ips`).
+- [ ] Port **7676** reachable over Tailscale (Fluid P2P API `/api/v1`).
+- [ ] Host DNS is agnostic and persistent across reboots:
+  - On VMs behind Proxmox (`node-a`): host DNS points to the `kpihx-pve` `dnsmasq` relay (`10.10.10.1`), `cloud-init` network override is disabled (`/etc/cloud/cloud-init.disabled`), and Docker waits for network/DNS (`wait-network-dns.conf` systemd drop-in).
+  - On workstations (`node-b`): `systemd-resolved` + Tailscale MagicDNS active.
+- [ ] Enough free disk (≥40 GB recommended if carrying stateful stacks).
 
 ---
 
-## 1. Install Docker (if absent)
+## 1. Clone Fluid & Install CLI
+
+```bash
+mkdir -p "$HOME/Labs/KpihX-Labs"
+cd "$HOME/Labs/KpihX-Labs"
+git clone git@gitlab.com:kpihx-labs/fluid.git
+cd fluid
+git remote add github git@github.com:kpihx-labs/fluid.git 2>/dev/null || true
+make check
+make install
+fluid --version
+fluid ready
+```
+
+---
+
+## 2. Fleet Secrets (`~/.config/fluid/.env`)
+
+General fleet secrets live **only** in `~/.config/fluid/.env` (mode `600`, never inside git or `fluid.jsonc`).
+
+```bash
+mkdir -p "$HOME/.config/fluid"
+cp "$HOME/Labs/KpihX-Labs/fluid/.env.example" "$HOME/.config/fluid/.env"
+chmod 600 "$HOME/.config/fluid/.env"
+```
+
+| Variable | Role |
+|---|---|
+| `FLUID_DEPLOY_TOKEN` | Shared fleet secret (`X-Fluid-Token`) for all P2P `/api/v1` mutations. **Same non-empty value on every carrier.** |
+| `FLUID_VAULT_PASSPHRASE` | Symmetric GPG passphrase for encrypted backups (`fluid backup`). |
+| `TELEGRAM_FLUID_TOKEN` | Centralized Telegram bot token for Fluid alerts (`fluid notify test`, job failures, `zombie_guard` stops). |
+| `TELEGRAM_CHAT_ID` | Target Telegram chat ID for Fluid notifications. |
+
+---
+
+## 3. Install Docker & Create `proxy` Network
 
 ```bash
 if ! command -v docker >/dev/null; then
@@ -89,297 +84,164 @@ docker compose version
 docker network create proxy 2>/dev/null || true
 ```
 
-Also install backup tools if missing (`gpg`, `sqlite3`, `rclone`) — roles listed in the host addendum prerequisites.
+Also ensure backup/sync tools are installed (`gpg`, `sqlite3`, `rclone`, `uv`).
 
 ---
 
-## 2. Images — registry pull (normal bring-up)
+## 4. Per-Stack `.env` Files
 
-Stacks use images declared in `assets/compose/<stack>/compose.yaml`. On first
-`fluid.sh place --soft <stack>` (or equivalent `docker compose pull` + `up`), Docker
-pulls from the configured registries. Local `build:` contexts rebuild on the
-carrier when an image is not published yet — that is still **on this infra**,
-not an import from another host.
+Copy each `.env.example` to `.env` (`chmod 600`) for the stacks this carrier will run:
 
 ```bash
-# Optional explicit pull before place (example: fluid API stack)
-cd "$HOME/.agents/skills/fluid/assets/compose/fluid"
-docker compose pull
-# Prefer: fluid.sh place --soft <stack>  (compose up pulls/builds as needed)
-```
-
----
-
-## 3. Fill `.env` for every stack that has `.env.example`
-
-```bash
-F="$HOME/.agents/skills/fluid/assets/compose"
-for s in traefik cloudflared postgres nextcloud n8n portal assets stock-api sapient sentinel; do
+F="$HOME/Labs/KpihX-Labs/fluid/assets/compose"
+for s in traefik cloudflared postgres mongo nextcloud n8n; do
   if [[ -f "$F/$s/.env.example" && ! -f "$F/$s/.env" ]]; then
     cp "$F/$s/.env.example" "$F/$s/.env"
+    chmod 600 "$F/$s/.env"
     echo "EDIT $F/$s/.env"
   fi
 done
 ```
 
 | Stack | Keys to fill |
-|-------|----------------|
-| traefik | `CF_DNS_API_TOKEN`, `TRAEFIK_BASICAUTH_USERS`, `ACME_EMAIL` |
-| cloudflared | `CF_TUNNEL_TOKEN` |
-| vaultwarden | **no `.env`** — non-secret `DOMAIN`/`SIGNUPS_ALLOWED` are inlined in `compose.yaml` |
-| postgres | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=fluid` (also creates `stock_ai` via initdb) |
-| nextcloud | same PG user/pass, `POSTGRES_DB=nextcloud` |
-| n8n | PG creds, `N8N_HOST=n8n.kpihx-labs.com`, `N8N_EDITOR_BASE_URL=https://n8n.kpihx-labs.com`, `WEBHOOK_URL=https://ops-hooks.kpihx-labs.com`, `N8N_ENCRYPTION_KEY` |
-| stock-api | same PG user/pass as postgres, `POSTGRES_DB=stock_ai` — **no** separate `stock-postgres` |
-| sapient | `SAPIENT_*`, `JWT_SECRET`, `MONGODB_*`, optional Google/NVIDIA — see `compose/sapient/.env.example` |
-| portal / sentinel | app secrets + image tags from vault / CI |
+|---|---|
+| `traefik` | `CLOUDFLARE_DNS_API_TOKEN` (Zone Read + DNS Edit), `TRAEFIK_BASICAUTH_USERS` (`htpasswd -nB`, `$` doubled as `$$`), `ACME_EMAIL` |
+| `cloudflared` | `CF_TUNNEL_TOKEN` (shared Zero Trust tunnel `fluid` connector token) |
+| `adguard` | Configure `conf/AdGuardHome.yaml` (`upstream_dns: [100.100.100.100]`, rewrites `*.kpihx-labs.com` → local `TAILNET_IP`) |
+| `vaultwarden` | No `.env` required (`DOMAIN`/`SIGNUPS_ALLOWED` in `compose.yaml`) |
+| `postgres` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=fluid` (TLS enabled; apps use their own DBs: `kpihx_labs`, `stockline`, `n8n`, `nextcloud`) |
+| `mongo` | `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD` (TLS + CA) |
+| `nextcloud` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=nextcloud` (also used by `nextcloud-sftp` sidecar on `:2224`, or set `NEXTCLOUD_SFTP_PASSWORD`) |
+| `n8n` | Postgres creds, `N8N_HOST`, `N8N_EDITOR_BASE_URL`, `WEBHOOK_URL`, `N8N_ENCRYPTION_KEY` |
 
-Never commit `.env`.
+Never commit any `.env` file.
 
 ---
 
-## 4. Data restore (optional, before public exposure)
+## 5. Bring Up Fluid & Core Stacks (Priority Order)
 
-If migrating existing data onto this carrier, restore volumes/dumps **on this
-host** before cutover (PG dump/restore, volume tar, bind copies). PG major
-upgrades: **always dump/restore**, never copy the data directory.
+Always place **`fluid` first** (P2P API on `:7676` + Unix socket `/run/fluid/api.sock` + systemd user timers + Syncthing):
 
 ```bash
-# Examples — adapt paths/creds to this infra
-docker volume create vaultwarden_data
-gunzip -c pg_dumpall.sql.gz | docker exec -i postgres psql -U fluid
-# AdGuard: place conf/ + work/ under assets/compose/adguard/
-# Traefik: place acme.json under assets/compose/traefik/letsencrypt/ (chmod 600)
+fluid ready
+fluid setup              # installs systemd --user timers + Syncthing
+fluid place fluid        # builds/starts fluid-api:local (:7676 + /api/v1)
+fluid status peers
 ```
 
----
-
-## 5. Carry stacks (priority order)
-
-Always place **`fluid` first** (P2P API on :7676 + UI `fluid.kpihx-labs.com`).  
-`single-writer` stacks pull upstream peers before `compose up` (skip if held elsewhere).
+Then place the **replicated edge stacks** (safe on every carrier; `TAILNET_IP` is injected dynamically by Fluid):
 
 ```bash
-F="$HOME/.agents/skills/fluid/scripts/cli/fluid.sh"
-$F ready
-$F place fluid              # API :7676 + UI + fluid setup (timers + Syncthing)
-$F peers
-$F place --soft traefik
-$F place --soft cloudflared        # replicated — OK parallel
-$F place --soft adguard
-$F place --soft vaultwarden
-$F place --soft postgres
-$F place --soft nextcloud
-$F place --soft n8n
-$F place --soft kpihx-labs         # compose dir: portal/
-$F place --soft kpihx-labs-assets  # compose dir: assets/
-$F place --soft stock-api            # after postgres; DB=stock_ai on shared PG
-$F place --soft sapient              # mongo+api+wa+frontend (carriers: pve-debian + ubuntu)
-$F place --soft sentinel
-$F place --soft portainer
-$F place --soft gitlab-runner      # replicated — then register (see §6)
-$F place --soft watchtower
-$F status
+fluid place traefik      # :80, :443, :8080, TCP :2223 (SFTP) on $TAILNET_IP
+fluid place cloudflared  # multi-connector tunnel 'fluid' -> https://traefik:443
+fluid place adguard      # local DNS :53 on $TAILNET_IP + admin :3000
 ```
+
+Then place **single-writer / stateful stacks** (only on the intended active holder; `--soft` skips if another peer already holds the lease):
+
+```bash
+fluid place --soft vaultwarden
+fluid place --soft postgres
+fluid place --soft mongo
+fluid place --soft nextcloud    # includes nextcloud-sftp (:2224 -> Traefik TCP :2223)
+fluid place --soft n8n
+fluid place --soft portainer
+fluid place --soft watchtower
+fluid status
+```
+
+> **Zombie Guard & Auto-Adopt**: When `sync.auto_adopt=true` in `fluid.jsonc`, `fluid watch` never stops a healthy local stack whose lease is absent (`holder=None`, e.g. after a daemon restart) — it adopts it. It only stops a local stack when **another peer** holds the lease, sending a Telegram alert via `fluid.core.notify`.
 
 ---
 
-## 6. Integrate gitlab-runner
+## 6. External CI Stacks & GitLab Runner
 
-### Policy — one runner per infra (replace `legacy-shared-runner`)
-
-GitLab routes a job to the carrier whose runner **tag** matches the job `tags:` / `$CI_RUNNER_TAG`. Fluid `place` / leases remain the control plane for **which** stack runs where after deploy.
-
-Use **exactly one group runner per infra**, with **name and tags equal to that infra’s identity** (the `assets/infras.json` key, e.g. `node-a`, or a short host label you keep consistent such as `pve-debian`). Never invent a shared pool tag.
-
-The historical group runner tagged **`legacy-shared-runner`** is obsolete for Fluid CI: it must be **replaced**. Stop registering new hosts against it, unregister/remove it once each infra has its own runner, and point every pipeline at the per-infra tag only.
-
-| Infra identity (`infras.json` / tag) | Role |
-|--------------------------------------|------|
-| `node-a` (example short form: `pve-debian`) | PVE Debian carrier |
-| `node-b` | Ubuntu workstation |
-| `node-c` | Phone / Termux |
-
-No runner authentication token belongs in Fluid `assets/.env`. Create and register once per carrier with the two-part procedure below.
-
-### Part 1 — Browser (GitLab group `kpihx-labs`)
-
-1. Open the **kpihx-labs** group on GitLab.com.
-2. Go to **Settings → CI/CD → Runners** (equivalently **Build → Runners** on the group).
-3. Click **Create group runner**.
-4. Fill **Runner description** (name) with the infra name (example: `pve-debian`).
-5. Fill **Tags** with the **same** infra name (example: `pve-debian`). Separate multiple tags with commas only if you intentionally need more than one; Fluid CI expects the infra identity as the primary tag.
-6. Leave **Run untagged jobs** unchecked unless you deliberately want this runner to pick untagged jobs.
-7. Click **Create runner**.
-8. **Copy the authentication token** shown once (`glrt-…`). It cannot be retrieved again from the UI in full; store it only long enough to run Part 2 on the matching host.
-
-### Part 2 — Local (on that infra)
-
-1. Ensure the **gitlab-runner** binary is installed from the official repository (Debian/Ubuntu):
+### Policy — One Group Runner per Infra
+Each carrier that runs GitLab CI deploys gets **one group runner** on `gitlab.com/groups/kpihx-labs/-/runners` with description and tag equal to its `assets/infras.json` key (e.g. `node-a`, `node-b`).
 
 ```bash
 curl -L https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh | sudo bash
 sudo apt-get install -y gitlab-runner
-gitlab-runner --version
-```
-
-Alternatively you may `fluid.sh place --soft gitlab-runner` (compose) instead of the host package. Prefer **one** of the two install styles on a given host, not both.
-
-2. Register the runner non-interactively with the GitLab URL, the token from Part 1, Docker executor, and the same infra name as description (tags were already set in the UI at create time):
-
-```bash
 sudo gitlab-runner register --non-interactive \
   --url https://gitlab.com \
   --token 'glrt-…' \
   --executor docker \
   --docker-image docker:24 \
-  --description 'pve-debian'
+  --description 'node-b'
+sudo gitlab-runner verify
 ```
 
-3. Confirm with `sudo gitlab-runner list` and `sudo gitlab-runner verify`. The runner should appear online for the group and only pick jobs tagged with that infra name.
-
-Example notes: `assets/compose/gitlab-runner/register.example.sh`.
-
-**On node-c (Termux):** if Docker is unavailable, install the host `gitlab-runner` binary with executor `shell`, still using tag = that infra’s identity (`node-c`).
-
-### CI template (skill-side; app repos include later)
-
-Single template: `assets/ci-templates/docker-compose.yml`  
-Validate: `fluid.sh ci validate stock-api` · `fluid.sh ci render sapient`
+### Shared CI Template
+External app repos (`fluid-board`, `kpihx-labs`, `kpihx-labs-assets`, `stock-api`, `sapient-ai`, `cursor-go-proxy`) include:
 
 ```yaml
-# App repo .gitlab-ci.yml — include only (do not hardcode tags in the template)
 include:
-  - project: 'kpihx-labs/skills/fluid'
+  - project: 'kpihx-labs/fluid'
     file: '/assets/ci-templates/docker-compose.yml'
 
 variables:
-  CI_RUNNER_TAG: "node-a"   # infras.json key
-  FLUID_STACK: "stock-api"
-  COMPOSE_PROJECT: "fluid-stock-api"
+  FLUID_CARRIERS: "node-a,node-b"
+  CI_RUNNER_TAG: "node-a"
+  FLUID_STACK: "fluid-board"
+  FLUID_PLACEMENT: "replicated"
+  COMPOSE_PROJECT: "fluid-board"
+  COMPOSE_FILE: "docker-compose.yml"
 ```
 
-Chain: **push → pipeline → runner `$CI_RUNNER_TAG` → docker compose → job `fluid`**.  
-App repos (Stockline / Sapient) are **not** modified by Fluid skill work until an explicit migration.
+### `fluid-board` Control Plane CI/CD Variables
+Before deploying `fluid-board`, set these project CI/CD variables on `kpihx-labs/fluid-board`:
+- `FLUID_BOARD_ADMIN_USER` (e.g. `kpihx`)
+- `FLUID_BOARD_ADMIN_PASSWORD` (masked)
+- `FLUID_BOARD_SESSION_SECRET` (64-char random hex, masked)
+- `FLUID_DEPLOY_TOKEN` is automatically inherited from `~/.config/fluid/.env` on the carrier host during the `deploy` job (`umask 077`).
 
 ---
 
-## 7. Public edge (Traefik replicated + cloudflared)
+## 7. Timers, Syncthing Replication & Backups
 
-Traefik is **`placement: replicated`** (`node-a`, `node-b`, `node-c`).  
-cloudflared stays **replicated** (same tunnel token on every connector).
+`fluid setup` is the sole installer for systemd `--user` timers and Syncthing (`fluid-syncthing`):
 
-**Live tunnel origin (do not invent):** Cloudflare Tunnel ingress → **`https://traefik:443`** with `noTLSVerify: true`  
-(source: live API GET `…/cfd_tunnel/…/configurations` + `k-cloudflare/references/tunnel-ingress-traefik.md`).
+| Timer | Command | Role |
+|---|---|---|
+| `fluid-watch.timer` | `fluid watch` | Zombie sweep (respecting `auto_adopt`), edge replica heal (`traefik`, `cloudflared`, `adguard`), orphan adoption |
+| `fluid-continuous.timer` | `fluid continuous apply` | Syncthing continuous replication (`nextcloud` under `~/.local/share/fluid/data/nextcloud`) |
+| `fluid-snapshot@<stack>.timer` | `fluid snapshot <stack>` | Periodic volume snapshot rsync to K successors (`vaultwarden`, `postgres`, `mongo`, `n8n`) |
+| `fluid-backup.timer` | `fluid backup all` | GPG-encrypted backups + optional `rclone` upload (`gdrive-x:Backups/PVE/Fluid`) |
 
-1. Put Traefik secrets in `compose/traefik/.env` (`CF_DNS_API_TOKEN`, `TRAEFIK_BASICAUTH_USERS`, `ACME_EMAIL`).
-2. Put `CF_TUNNEL_TOKEN` in `compose/cloudflared/.env`.
-3. On each edge carrier that should serve public HTTP:
-   ```bash
-   $F place traefik      # compose up only (replicated — no fencing)
-   $F place cloudflared
-   ```
-4. Confirm **multiple connectors** healthy in Zero Trust → smoke `*.kpihx-labs.com`.
-5. Failover check: stop Traefik on one host — public must survive via another connector with local Traefik on `:443`.
-
-**Watch heal:** `fluid_ensure_edge_replicas` on every `watch` (even if `auto_enabled=false`).
-
-**On node-c:** carriers list keeps android; runtime may use Termux `cloudflared` and/or Docker when available — do not drop the carrier from jsonc without an explicit ops decision.
-
-**Do not** publish Tailscale `100.x` IPs in public DNS.
-
----
-
-## 8. Volumes & backup
-
-| Volume / bind | Method |
-|---------------|--------|
-| `vaultwarden_data` | volume tar, or restore from `fluid.sh backup vaultwarden` GPG archive |
-| PG | `pg_dumpall` → `psql` into Fluid Postgres |
-| `n8n_data` | tar volume ↔ volume |
-| AdGuard `conf`/`work` | rsync binds into `assets/compose/adguard/` |
-| Traefik `letsencrypt/` / `acme.json` | per-replica local dir; `fluid.sh backup traefik` when backup=true |
-| `portainer_data` | optional; can re-init empty |
-| portal static/media | named volumes / restore from backup |
-
-### Backup model
-
-- **Per-stack flag:** `assets/stacks.jsonc` → `"backup": true|false`. Only `true` stacks are selected by `fluid.sh backup`.
-- **Retention:** `assets/fluid.jsonc` → `backup.keep` default **`1`**.
-- **Schedule:** `backup.interval_sec` via `fluid.sh setup` (or `backup schedule` → setup).
-- **Encrypt:** GPG via `FLUID_VAULT_PASSPHRASE` in `assets/.env`.
-- **Cloud upload:** when `backup.rclone.enabled=true`, upload `.gpg` to `backup.rclone.remote`.
-
+Verification:
 ```bash
-bash ~/.agents/skills/fluid/scripts/cli/fluid.sh backup all
-bash ~/.agents/skills/fluid/scripts/cli/fluid.sh setup             # sole installer (timers + Syncthing)
-# fluid.sh backup schedule  →  redirects to setup
-```
-
-### Systemd timers (user)
-
-**Sole installer:** `fluid.sh setup` (`scripts/ops/setup.py`). Also invoked by `place fluid` and `deploy`
-(once each — no double Syncthing ensure). Units under `assets/systemd/`; intervals and
-OnBoot/Accuracy from `fluid.jsonc` (`sync.*` / `continuous.*` / `snapshot.*` / `backup.*` / `setup.*`).
-
-| Timer | Body | Interval key | Behavior |
-|-------|------|--------------|----------|
-| `fluid-watch.timer` | `fluid.sh watch` | `sync.watch_sec` | Orphan no-op if `auto_enabled=false`; `place --force --yes` if `auto_adopt=true` |
-| `fluid-continuous.timer` | `continuous-sync.sh apply` | `continuous.resync_interval_sec` | Render Syncthing config; restart daemon if already up |
-| `fluid-snapshot@<stack>.timer` | `snapshot-push.sh <stack>` | `snapshot.interval_sec` | Enabled per stack with `replication.mode=snapshot` |
-| `fluid-backup.timer` | `fluid.sh backup all` | `backup.interval_sec` | Stacks with `backup=true` |
-
-### Syncthing (continuous stacks)
-
-Required when any stack has `replication.mode=continuous` (live: **nextcloud**).
-
-- Config: `continuous.py` → `continuous.config_dir` / `config.xml`
-- Data path: must be a **host bind** under `continuous.data_root` (see nextcloud compose + `replication.data_path`)
-- Daemon: `scripts/ops/ensure-syncthing.py` — called **only** by `fluid.sh setup` (not by `continuous apply`)
-  1. Host `syncthing.service` (user) if already installed
-  2. Else Docker Compose sidecar `assets/compose/fluid/syncthing` → container `fluid-syncthing` (`network_mode: host`)
-
-Optional OS package: `syncthing` + `systemctl --user enable --now syncthing` — otherwise Docker is enough.
-
-```bash
-bash ~/.agents/skills/fluid/scripts/cli/fluid.sh setup
-bash ~/.agents/skills/fluid/scripts/cli/fluid.sh setup status
+fluid setup status
 systemctl --user list-timers 'fluid-*'
-journalctl --user -t fluid-watch -n 50
-journalctl --user -t fluid-snapshot -n 50
-docker ps --filter name=fluid-syncthing
-bash ~/.agents/skills/fluid/scripts/cli/fluid.sh continuous status
+fluid continuous status
+fluid notify test "Carrier online"
 ```
 
 ---
 
-## 9. Go-live checklist
+## 8. Go-Live Checklist & Live URLs
 
-1. Tailscale smoke: peers see this host; `fluid.sh status peers` / leases OK.
-2. Cloudflare tunnel healthy; public URLs respond.
-3. DNS: this carrier runs its own AdGuard; Tailscale Split DNS for its domains points at its local resolver.
-4. CI green on the new gitlab-runner (if carried here).
-5. `fluid.sh backup all` once after data is in place.
-6. `systemctl --user is-active fluid-watch.timer` (and continuous/backup as needed).
-
----
-
-## 10. URLs after success
+1. `fluid status` → API UP, peers reachable, leases clean.
+2. `curl -s http://127.0.0.1:7676/api/v1/ops` → 20 operations registered.
+3. Cloudflare Zero Trust → tunnel **`fluid`** connector Healthy.
+4. `https://fluid.kpihx-labs.com/health` → `HTTP 200` (`auth_configured: true`).
+5. `fluid backup all` once after initial data restore.
+6. Cold reboot test → verify `systemd-resolved`, Tailscale, Docker and all containers recover automatically with zero manual commands.
 
 | Service | URL |
-|---------|-----|
-| Site | https://kpihx-labs.com |
+|---|---|
+| Portal | https://kpihx-labs.com |
 | Assets | https://assets.kpihx-labs.com |
-| Vault | https://vault.kpihx-labs.com |
-| DNS admin | https://dns.kpihx-labs.com |
-| DB UI | https://db.kpihx-labs.com |
+| Fluid Board (Control Plane) | https://fluid.kpihx-labs.com |
+| Vaultwarden | https://vault.kpihx-labs.com |
+| AdGuard DNS | https://dns.kpihx-labs.com |
+| Adminer (PostgreSQL) | https://adminer.kpihx-labs.com |
+| Mongo Express | https://mongo.kpihx-labs.com |
+| Nextcloud (Web + SFTP `:2223`) | https://cloud.kpihx-labs.com |
 | n8n | https://n8n.kpihx-labs.com |
-| Webhooks | https://ops-hooks.kpihx-labs.com |
-| Nextcloud | https://cloud.kpihx-labs.com |
-| Stock | https://stock-api.kpihx-labs.com |
-| Sapient UI | https://sapient-ai.kpihx-labs.com |
-| Sapient API | https://sapient-api.kpihx-labs.com |
-| Sentinel | https://sentinel.kpihx-labs.com |
+| n8n Webhooks | https://ops-hooks.kpihx-labs.com |
+| Stockline API | https://stock-api.kpihx-labs.com |
+| Sapient AI UI / API | https://sapient-ai.kpihx-labs.com · https://sapient-api.kpihx-labs.com |
+| Cursor Go Proxy | https://cursor-go.kpihx-labs.com |
 | Portainer | https://portainer.kpihx-labs.com |
-| Fluid board | https://fluid.kpihx-labs.com |
-| Proxmox (file provider) | https://proxmox.kpihx-labs.com |
+| Proxmox VE | https://proxmox.kpihx-labs.com |
+| Traefik Dashboard | https://traefik.kpihx-labs.com |
