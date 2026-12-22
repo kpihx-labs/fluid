@@ -448,7 +448,7 @@ OPERATIONS: dict[str, OperationSpec] = {
         OperationSpec(
             name="snapshot",
             group="snapshot",
-            summary="Snapshot volumes and rsync to K successors",
+            summary="Snapshot volumes and stream to K successors over HTTP (+Restic)",
             cli_usage="fluid snapshot <stack> [--dry-run]",
             mutating=True,
             danger="confirm",

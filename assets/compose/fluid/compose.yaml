@@ -5,6 +5,8 @@ services:
     build:
       context: ../../..
       dockerfile: assets/compose/fluid/Dockerfile
+      # apk index fetch needs the host resolver (Docker build DNS is unreliable here)
+      network: host
     image: fluid-api:local
     container_name: fluid
     restart: unless-stopped
@@ -37,7 +39,8 @@ services:
       - fluid_state:/var/lib/fluid
       - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro
       - ${FLUID_BACKUPS_HOST_DIR:-${HOME}/.local/share/fluid/backups}:/var/lib/fluid/backups:ro
-      - ${FLUID_SNAPSHOTS_HOST_DIR:-${HOME}/.local/share/fluid/snapshots}:/var/lib/fluid/snapshots:ro
+      # rw: the HTTP snapshot ingest endpoint writes peer snapshots here.
+      - ${FLUID_SNAPSHOTS_HOST_DIR:-${HOME}/.local/share/fluid/snapshots}:/var/lib/fluid/snapshots:rw
       - ${FLUID_RUN_DIR:-${HOME}/.local/share/fluid/run}:/run/fluid
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:

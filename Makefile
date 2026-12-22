@@ -16,6 +16,7 @@ test:
 	python3 tests/test_peer_url.py
 	python3 tests/test_metrics.py
 	python3 tests/test_notify.py
+	python3 tests/test_snapshot_http.py
 	python3 tests/test_parity.py
 	python3 tests/test_api_contract.py
 

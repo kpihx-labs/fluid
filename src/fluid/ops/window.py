@@ -107,7 +107,7 @@ def replication_of(
     """Normalize replication block.
 
     Modes:
-      snapshot   — periodic rsync to K successors (default if replication absent)
+      snapshot   — periodic HTTP tar.zst push to K successors (+Restic) (default if replication absent)
       native     — service-owned HA (streaming, raft, …)
       continuous — Syncthing sendonly→receiveonly on data_path to K successors
 

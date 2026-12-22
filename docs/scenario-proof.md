@@ -191,8 +191,8 @@ compose cleanup if containers up without `running`.
 
 | Step | What runs | Expected |
 |------|-----------|----------|
-| 1 | `snapshot-push.sh` writes `$ts.partial/` | Staging dir |
-| 2 | rsync fails (ENOSPC) | `failed=1`, partial **not** renamed to complete |
+| 1 | `fluid snapshot <stack>` writes `$ts.partial/` | Staging dir |
+| 2 | HTTP upload fails (ENOSPC / 413) | `failed=1`, partial **not** renamed to complete |
 | 3 | Exit non-zero | No false COMPLETE marker |
 
 **Résultat :** incomplete snapshots stay `.partial`.  

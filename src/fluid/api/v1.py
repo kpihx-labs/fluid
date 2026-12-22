@@ -5,7 +5,9 @@ Provides:
 - Operations catalog & OpenAPI 3.1 schema (`GET /api/v1/ops`, `GET /api/v1/openapi.json`)
 - Unified sync/async execution (`POST /api/v1/ops/{name}`)
 - Background Job manager with live SSE log streaming (`GET /api/v1/jobs`, `/jobs/{id}`, `/jobs/{id}/stream`, `POST /jobs/{id}/cancel`)
-- Fleet telemetry & state (`GET /api/v1/infras`, `/stacks`, `/stacks/{s}`, `/leases`, `/peers`, `/replication`, `/backups`, `/ci/contracts`, `/config/{file}`)
+- Fleet telemetry & state (`GET /api/v1/infras`, `/stacks`, `/stacks/{s}`, `/leases`, `/peers`, `/replication`, `/snapshots`, `/backups`, `/ci/contracts`, `/config/{file}`)
+- Authenticated HTTP snapshot ingest (`POST /api/v1/snapshot/upload`) with optional Restic retention
+- Notification feed for UI/Telegram parity (`GET /api/v1/notify/feed`)
 - Docker container inspection, logs & lifecycle (`GET /api/v1/containers`, `/containers/{name}/logs`, `POST /api/v1/containers/{name}/{start,stop,restart}`)
 - Centralized Telegram notifier (`GET /api/v1/notify/status`, `POST /api/v1/notify/test`)
 - Transparent multi-infra forwarding via `?infra=<peer>` over Tailscale
@@ -13,11 +15,15 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
 import queue
+import re
+import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -31,6 +37,7 @@ from typing import Any
 
 from fluid import __version__
 from fluid.api.metrics import collect_metrics
+from fluid.core import logging as fluidlog
 from fluid.core import notify as fluid_notify
 from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config
 from fluid.ops.registry import OPERATIONS, get_operation, list_operations, run_operation
@@ -39,6 +46,11 @@ from fluid.ops.window import replication_of
 DOCKER_SOCK = "/var/run/docker.sock"
 MAX_JOBS_RETAINED = 100
 MAX_LOG_LINES_PER_JOB = 2000
+
+SNAPSHOT_UPLOAD_PATH = "/api/v1/snapshot/upload"
+SNAPSHOT_MAX_BYTES = int(os.environ.get("FLUID_SNAPSHOT_MAX_BYTES") or 2 * 1024**3)
+SNAPSHOT_CHUNK_BYTES = 64 * 1024
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _utc_now() -> str:
@@ -292,6 +304,13 @@ def build_openapi_spec() -> dict[str, Any]:
         "/api/v1/leases": {"get": {"summary": "List active leases across mesh"}},
         "/api/v1/peers": {"get": {"summary": "List Tailscale mesh peers"}},
         "/api/v1/replication": {"get": {"summary": "Continuous Syncthing & snapshot replication status"}},
+        "/api/v1/snapshots": {"get": {"summary": "List received HTTP snapshot files and Restic state"}},
+        f"{SNAPSHOT_UPLOAD_PATH}": {
+            "post": {
+                "summary": "Receive a Bearer-authenticated tar.zst snapshot from a peer",
+                "x-fluid-token": "Authorization: Bearer <FLUID_DEPLOY_TOKEN>",
+            }
+        },
         "/api/v1/backups": {"get": {"summary": "List local encrypted backups & config"}},
         "/api/v1/ci/contracts": {"get": {"summary": "List external CI stack contracts"}},
         "/api/v1/config/{file}": {"get": {"summary": "Read non-secret Fluid config file"}},
@@ -303,6 +322,7 @@ def build_openapi_spec() -> dict[str, Any]:
         "/api/v1/jobs/{id}/stream": {"get": {"summary": "Stream live job logs via SSE"}},
         "/api/v1/jobs/{id}/cancel": {"post": {"summary": "Cancel a queued or running job"}},
         "/api/v1/notify/status": {"get": {"summary": "Check centralized Telegram notifier status"}},
+        "/api/v1/notify/feed": {"get": {"summary": "Recent UI/Telegram notification events"}},
         "/api/v1/notify/test": {"post": {"summary": "Send a test Telegram notification"}},
     }
     for op in list_operations():
@@ -370,6 +390,287 @@ def _forward_to_peer(
             last_err = str(exc)
             continue
     return 502, {"error": f"peer {peer_name} unreachable: {last_err}"}
+
+
+# ---------------------------------------------------------------------------
+# HTTP snapshot ingest (replaces SSH/rsync). Wire format: tar.zst stream.
+# Auth: Authorization: Bearer <FLUID_DEPLOY_TOKEN> (or X-Fluid-Token fallback).
+# Optional Restic repository per stack with keep-N retention.
+# ---------------------------------------------------------------------------
+
+
+def _snapshots_root(state: Any) -> Path:
+    raw = (
+        os.environ.get("FLUID_SNAPSHOTS_DIR")
+        or os.environ.get("FLUID_SNAPSHOT_ROOT")
+        or (state.cfg.get("snapshot") or {}).get("root")
+        or "~/.local/share/fluid/snapshots"
+    )
+    return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve()
+
+
+def _restic_exe() -> str | None:
+    return os.environ.get("FLUID_RESTIC_BIN") or shutil.which("restic")
+
+
+def _restic_repo(root: Path, stack: str) -> Path:
+    raw = os.environ.get("FLUID_RESTIC_REPO_ROOT")
+    base = Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve() if raw else root / "restic"
+    return base / stack
+
+
+def _restic_env(state: Any, stack: str, root: Path) -> dict[str, str] | None:
+    """Build restic env with a deterministic password derived from the fleet token.
+
+    The derived password is never logged or returned; losing the fleet token
+    would require re-seeding the repo, which is acceptable (it is the same
+    secret that authorizes every mesh mutation).
+    """
+    exe = _restic_exe()
+    token = os.environ.get("FLUID_DEPLOY_TOKEN", "").strip()
+    if not exe or not token:
+        return None
+    env = os.environ.copy()
+    repo = _restic_repo(root, stack)
+    repo.mkdir(parents=True, exist_ok=True)
+    env["RESTIC_REPOSITORY"] = str(repo)
+    env["RESTIC_PASSWORD"] = hashlib.sha256(
+        f"fluid-snapshot-repo:{token}:{stack}".encode("utf-8")
+    ).hexdigest()
+    env["RESTIC_CACHE_DIR"] = str(root / "restic" / ".cache")
+    return env
+
+
+def _restic_err(text: str, token: str) -> str:
+    if token:
+        text = text.replace(token, "[REDACTED]")
+    return text.strip()[-300:]
+
+
+def _restic_backup(
+    state: Any, stack: str, source: str, snapshot_dir: Path, keep: int
+) -> dict[str, Any]:
+    root = _snapshots_root(state)
+    exe = _restic_exe()
+    if not exe:
+        return {"status": "unavailable", "reason": "restic binary not found"}
+    token = os.environ.get("FLUID_DEPLOY_TOKEN", "").strip()
+    if not token:
+        return {"status": "unavailable", "reason": "fleet token missing (no repo password)"}
+    env = _restic_env(state, stack, root)
+    assert env is not None
+    try:
+        if not (Path(env["RESTIC_REPOSITORY"]) / "config").is_file():
+            init = subprocess.run(
+                [exe, "init"], env=env, capture_output=True, text=True, timeout=90, check=False
+            )
+            if init.returncode != 0 and "already" not in (init.stderr or "").lower():
+                return {"status": "error", "error": _restic_err(init.stderr or init.stdout, token)}
+        backup = subprocess.run(
+            [
+                exe, "backup",
+                "--tag", f"stack={stack}",
+                "--tag", f"source={source}",
+                "--host", source,
+                str(snapshot_dir),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if backup.returncode != 0:
+            return {"status": "error", "error": _restic_err(backup.stderr or backup.stdout, token)}
+        snapshot_id = ""
+        for line in (backup.stdout or "").splitlines():
+            if line.startswith("snapshot ") and " saved" in line:
+                snapshot_id = line.split()[1][:12]
+        forget_rc = 0
+        if keep > 0:
+            forget = subprocess.run(
+                [
+                    exe, "forget", "--keep-last", str(keep), "--prune",
+                    "--group-by", "tags", "--tag", f"stack={stack}",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+            forget_rc = forget.returncode
+        return {
+            "status": "ok",
+            "snapshot_id": snapshot_id,
+            "repository": env["RESTIC_REPOSITORY"],
+            "keep_last": keep,
+            "prune_rc": forget_rc,
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"status": "error", "error": _restic_err(str(exc), token)}
+
+
+def _safe_header(handler: Any, name: str, *, required: bool = True) -> str:
+    value = str(handler.headers.get(name) or "").strip()
+    if not value:
+        if required:
+            raise ValueError(f"missing header: {name}")
+        return ""
+    if not _SAFE_NAME_RE.match(value):
+        raise ValueError(f"invalid header value: {name}")
+    return value
+
+
+def handle_snapshot_upload(
+    handler: Any, state: Any, raw_path: str, *, auth_checker: Any
+) -> bool:
+    """Receive a streamed snapshot file, store it, rotate, then restic backup.
+
+    Wired from ``fluid.api.app.Handler.do_POST`` before JSON body parsing.
+    Returns True when this path was handled.
+    """
+    parsed = urllib.parse.urlparse(raw_path)
+    if parsed.path.rstrip("/") != SNAPSHOT_UPLOAD_PATH:
+        return False
+    if not auth_checker(handler):
+        handler._send(401, {"error": "invalid token"})
+        return True
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    target_infra = (qs.get("infra") or [""])[0].strip()
+    if target_infra and target_infra != state.identity:
+        handler._send(400, {"error": f"snapshot upload must target {state.identity}"})
+        return True
+    try:
+        source = _safe_header(handler, "X-Fluid-Source")
+        stack = _safe_header(handler, "X-Fluid-Stack")
+        snapshot_id = _safe_header(handler, "X-Fluid-Snapshot-Id")
+        filename = Path(_safe_header(handler, "X-Fluid-File")).name
+        keep_raw = str(handler.headers.get("X-Fluid-Keep") or "").strip()
+        keep = max(0, min(100, int(keep_raw))) if keep_raw.isdigit() else 2
+        try:
+            length = int(handler.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            handler._send(411, {"error": "Content-Length required"})
+            return True
+        if length > SNAPSHOT_MAX_BYTES:
+            handler._send(413, {"error": f"snapshot exceeds {SNAPSHOT_MAX_BYTES} bytes"})
+            return True
+    except ValueError as exc:
+        handler._send(400, {"error": str(exc)})
+        return True
+
+    root = _snapshots_root(state)
+    dest_dir = root / stack / source / snapshot_id
+    dest = dest_dir / filename
+    partial = dest_dir / f"{filename}.partial"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        remaining = length
+        with partial.open("wb") as out:
+            while remaining > 0:
+                chunk = handler.rfile.read(min(SNAPSHOT_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise OSError("incomplete snapshot upload body")
+                out.write(chunk)
+                remaining -= len(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(partial, dest)
+    except OSError as exc:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        handler._send(500, {"error": f"snapshot write failed: {exc}"})
+        return True
+
+    # Keep only the newest N snapshot ids for this source+stack.
+    rotated: list[str] = []
+    try:
+        snapshots = sorted(
+            (p for p in dest_dir.parent.iterdir() if p.is_dir() and not p.name.endswith(".partial")),
+            reverse=True,
+        )
+        for old in snapshots[keep:] if keep else []:
+            shutil.rmtree(old, ignore_errors=True)
+            rotated.append(old.name)
+    except OSError:
+        pass
+
+    restic = _restic_backup(state, stack, source, dest_dir, keep)
+    if filename == "manifest.json":
+        try:
+            fluid_notify.send_event(
+                title=f"Snapshot received: {stack}",
+                body=f"{source} · id={snapshot_id} · restic={restic.get('status', 'n/a')}",
+                severity="ok",
+                infra=state.identity,
+                op="snapshot.receive",
+            )
+        except Exception as exc:  # noqa: BLE001
+            fluidlog.debug("snapshot receive notification failed: %s", exc)
+
+    handler._send(
+        200,
+        {
+            "ok": True,
+            "identity": state.identity,
+            "source": source,
+            "stack": stack,
+            "snapshot_id": snapshot_id,
+            "file": filename,
+            "bytes": length,
+            "path": str(dest),
+            "rotated": rotated,
+            "restic": restic,
+        },
+    )
+    return True
+
+
+def _list_snapshots(state: Any) -> dict[str, Any]:
+    root = _snapshots_root(state)
+    items: list[dict[str, Any]] = []
+    if root.is_dir():
+        for path in root.glob("*/*/*"):
+            try:
+                stack, source, snapshot_id = path.parts[-3:]
+            except ValueError:
+                continue
+            if not path.is_dir() or stack in ("restic", "incoming"):
+                continue
+            items.append(
+                {
+                    "stack": stack,
+                    "source": source,
+                    "snapshot_id": snapshot_id,
+                    "files": [
+                        {"name": f.name, "size_bytes": f.stat().st_size}
+                        for f in sorted(path.iterdir())
+                        if f.is_file()
+                    ],
+                }
+            )
+    items.sort(key=lambda x: (x["stack"], x["source"], x["snapshot_id"]), reverse=True)
+    repo_root = root / "restic"
+    return {
+        "identity": state.identity,
+        "root": str(root),
+        "count": len(items),
+        "snapshots": items[:100],
+        "restic": {
+            "available": bool(_restic_exe()),
+            "repositories": (
+                sorted(p.name for p in repo_root.iterdir() if p.is_dir() and p.name != ".cache")
+                if repo_root.is_dir()
+                else []
+            ),
+        },
+    }
 
 
 def _list_containers() -> tuple[int, dict[str, Any]]:
@@ -506,6 +807,14 @@ def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
         handler._send(200, {"identity": state.identity, **fluid_notify.notify_status()})
         return True
 
+    if sub == "/notify/feed":
+        limit = int((qs.get("limit") or ["20"])[0] or 20)
+        handler._send(
+            200,
+            {"identity": state.identity, "events": fluid_notify.notify_feed(limit)},
+        )
+        return True
+
     if sub == "/infras":
         from concurrent.futures import ThreadPoolExecutor
 
@@ -601,6 +910,10 @@ def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
                 "snapshot_cfg": state.cfg.get("snapshot") or {},
             },
         )
+        return True
+
+    if sub == "/snapshots":
+        handler._send(200, _list_snapshots(state))
         return True
 
     if sub == "/backups":

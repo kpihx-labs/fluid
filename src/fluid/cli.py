@@ -30,7 +30,7 @@ Groups:
   setup [install|status] Install or inspect systemd --user timers + Syncthing
   ci [validate|list|render] Validate or inspect external CI contracts
   reload                 Trigger mesh config reload
-  snapshot <stack>       Snapshot volumes and rsync to K successors [--dry-run]
+  snapshot <stack>       Snapshot volumes and POST to K successors over HTTP [--dry-run]
   continuous [action]    Manage Syncthing continuous replication (status|apply|list|render)
   backup [stack|all]     Run GPG-encrypted backup(s) (see fluid.jsonc)
   notify test [msg]      Send a test notification via centralized Telegram notifier

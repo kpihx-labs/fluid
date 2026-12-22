@@ -107,8 +107,8 @@ Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **3**.
 
 | mode | Meaning |
 |------|---------|
-| `snapshot` | Holder timer runs `scripts/replication/snapshot-push.sh` → rsync volumes to K successors over Tailscale; rotate keep N |
-| `native` | Service-owned HA (Postgres streaming, Vault raft, …) — Fluid does not push rsync |
+| `snapshot` | Holder timer runs `fluid snapshot <stack>` → streams tar.zst over authenticated HTTP (`POST /api/v1/snapshot/upload`) to K successors; rotate keep N and commit to Restic when available |
+| `native` | Service-owned HA (Postgres streaming, Vault raft, …) — Fluid does not push snapshots |
 | `continuous` | Syncthing: holder **sendonly**, K successors **receiveonly**, on `data_path`; default resync **30s** |
 
 ### Continuous mode (Syncthing)

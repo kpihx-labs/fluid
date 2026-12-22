@@ -1312,13 +1312,18 @@ def _warn_auth_disabled(context: str) -> None:
 
 
 def check_token(handler: BaseHTTPRequestHandler) -> bool:
-    """If token configured: require matching X-Fluid-Token. If empty: allow (unsecured)."""
+    """If token configured: require matching Bearer / X-Fluid-Token. Else allow."""
     expected = expected_api_token()
     if not expected:
         if not _AUTH_DISABLED_WARNED:
             _warn_auth_disabled("request")
         return True
     got = handler.headers.get("X-Fluid-Token") or ""
+    if not got:
+        # Native Fluid snapshot/peer auth: Authorization: Bearer <token>.
+        auth = handler.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            got = auth[7:].strip()
     return got == expected and got != ""
 
 
@@ -1495,6 +1500,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         assert STATE is not None
         path = urlparse(self.path).path.rstrip("/") or "/"
+        # Raw binary streaming endpoint: bypass JSON parsing. Bearer auth is
+        # enforced inside api_v1.handle_snapshot_upload (same token checker).
+        if path == api_v1.SNAPSHOT_UPLOAD_PATH:
+            api_v1.handle_snapshot_upload(
+                self, STATE, self.path, auth_checker=require_mutation_auth
+            )
+            return
         try:
             body = self._read_json()
         except (json.JSONDecodeError, ValueError) as e:

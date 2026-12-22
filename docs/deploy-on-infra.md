@@ -205,7 +205,7 @@ Before deploying `fluid-board`, set these project CI/CD variables on `kpihx-labs
 |---|---|---|
 | `fluid-watch.timer` | `fluid watch` | Zombie sweep (respecting `auto_adopt`), edge replica heal (`traefik`, `cloudflared`, `adguard`), orphan adoption |
 | `fluid-continuous.timer` | `fluid continuous apply` | Syncthing continuous replication (`nextcloud` under `~/.local/share/fluid/data/nextcloud`) |
-| `fluid-snapshot@<stack>.timer` | `fluid snapshot <stack>` | Periodic volume snapshot rsync to K successors (`vaultwarden`, `postgres`, `mongo`, `n8n`) |
+| `fluid-snapshot@<stack>.timer` | `fluid snapshot <stack>` | Periodic HTTP tar.zst volume snapshot push (Bearer auth, optional Restic) to K successors (`vaultwarden`, `postgres`, `mongo`, `n8n`) |
 | `fluid-backup.timer` | `fluid backup all` | GPG-encrypted backups + optional `rclone` upload (`gdrive-x:Backups/PVE/Fluid`) |
 
 Verification:
