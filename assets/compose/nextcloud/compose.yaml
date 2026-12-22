@@ -1,24 +1,39 @@
 # New Fluid stack — replaces polytask. Public URL: cloud.kpihx-labs.com
 # Data path MUST match stacks.jsonc replication.data_path (continuous / Syncthing).
 services:
+  nextcloud-redis:
+    image: redis:7-alpine
+    container_name: nextcloud-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    cpus: 0.25
+    mem_limit: 192m
+    networks:
+      - proxy
+
   nextcloud:
     image: nextcloud:stable
     container_name: nextcloud
     restart: unless-stopped
+    cpus: 2.0
+    mem_limit: 1536m
     environment:
       - POSTGRES_HOST=postgres
       - POSTGRES_DB=${POSTGRES_DB:-nextcloud}
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - PGSSLMODE=require
+      - REDIS_HOST=nextcloud-redis
       - NEXTCLOUD_TRUSTED_DOMAINS=cloud.kpihx-labs.com
       - OVERWRITEPROTOCOL=https
     volumes:
       # Bind host path (not anonymous/named-only) so Syncthing can mirror the same tree
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
+      - ./apache-mpm-prefork.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro
     networks:
       - proxy
-    depends_on: []
+    depends_on:
+      - nextcloud-redis
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.nextcloud.rule=Host(`cloud.kpihx-labs.com`)"
@@ -27,6 +42,21 @@ services:
       - "traefik.http.routers.nextcloud.tls.certresolver=myresolver"
       - "traefik.http.services.nextcloud.loadbalancer.server.port=80"
       - "com.centurylinklabs.watchtower.enable=false"
+
+  nextcloud-cron:
+    image: nextcloud:stable
+    container_name: nextcloud-cron
+    restart: unless-stopped
+    entrypoint: /cron.sh
+    cpus: 0.5
+    mem_limit: 512m
+    volumes:
+      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
+    networks:
+      - proxy
+    depends_on:
+      - nextcloud
+      - nextcloud-redis
 
   nextcloud-sftp:
     image: atmoz/sftp:alpine
