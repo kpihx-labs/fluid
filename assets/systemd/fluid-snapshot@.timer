@@ -6,6 +6,7 @@ Description=Timer: Fluid snapshot push for stack %i (default 5 min)
 OnBootSec=2min
 OnUnitActiveSec=5min
 AccuracySec=30s
+RandomizedDelaySec=120s
 Persistent=true
 Unit=fluid-snapshot@%i.service
 

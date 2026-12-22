@@ -351,7 +351,7 @@ def apply_plan(
                 on_active=f"{plan['snapshot_sec']}s",
                 accuracy=plan["snapshot_accuracy"],
                 unit="fluid-snapshot@%i.service",
-                randomized_delay="45s",
+                randomized_delay="120s",
             ),
         )
 
