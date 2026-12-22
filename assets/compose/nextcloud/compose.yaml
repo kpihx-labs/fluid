@@ -144,6 +144,41 @@ services:
       - "traefik.http.services.nextcloud-push.loadbalancer.server.port=7867"
       - "com.centurylinklabs.watchtower.enable=false"
 
+  nextcloud-vdirsyncer:
+    image: python:3.12-alpine
+    container_name: nextcloud-vdirsyncer
+    restart: unless-stopped
+    cpus: 0.25
+    mem_limit: 192m
+    environment:
+      - VDIRSYNCER_CONFIG=/etc/vdirsyncer/config
+      - NEXTCLOUD_USER=${NEXTCLOUD_USER:-}
+      - NEXTCLOUD_CALDAV_PASSWORD=${NEXTCLOUD_CALDAV_PASSWORD:-}
+      - GOOGLE_CALENDAR_CLIENT_ID=${GOOGLE_CALENDAR_CLIENT_ID:-}
+      - GOOGLE_CALENDAR_CLIENT_SECRET=${GOOGLE_CALENDAR_CLIENT_SECRET:-}
+    volumes:
+      - ./vdirsyncer.conf:/etc/vdirsyncer/config:ro
+      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}/vdirsyncer:/data
+    networks:
+      - proxy
+    depends_on:
+      - nextcloud
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$$GOOGLE_CALENDAR_CLIENT_ID" ] || [ -z "$$NEXTCLOUD_CALDAV_PASSWORD" ]; then
+          echo "vdirsyncer: awaiting credentials in .env; idling."
+          exec sleep infinity
+        fi
+        if [ ! -x /data/venv/bin/vdirsyncer ]; then
+          python3 -m venv /data/venv && /data/venv/bin/pip install --no-cache-dir "vdirsyncer[google]"
+        fi
+        while true; do
+          /data/venv/bin/vdirsyncer sync || true
+          sleep 300
+        done
+
 networks:
   proxy:
     external: true
