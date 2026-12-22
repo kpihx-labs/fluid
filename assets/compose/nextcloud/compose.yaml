@@ -73,6 +73,30 @@ services:
     networks:
       - proxy
 
+  nextcloud-collabora:
+    image: collabora/code:latest
+    container_name: nextcloud-collabora
+    restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 1024m
+    cap_add:
+      - MKNOD
+    environment:
+      - aliasgroup1=https://cloud.kpihx-labs.com:443
+      - DONT_GEN_SSL_CERT=true
+      - extra_params=--o:ssl.enable=false --o:ssl.termination=true
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.collabora.rule=Host(`cloud.kpihx-labs.com`) && (PathPrefix(`/browser`) || PathPrefix(`/hosting`) || PathPrefix(`/cool`) || PathPrefix(`/lool`))"
+      - "traefik.http.routers.collabora.priority=100"
+      - "traefik.http.routers.collabora.entrypoints=websecure"
+      - "traefik.http.routers.collabora.tls=true"
+      - "traefik.http.routers.collabora.tls.certresolver=myresolver"
+      - "traefik.http.services.collabora.loadbalancer.server.port=9980"
+      - "com.centurylinklabs.watchtower.enable=false"
+
 networks:
   proxy:
     external: true
