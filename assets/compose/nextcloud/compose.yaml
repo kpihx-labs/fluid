@@ -116,12 +116,15 @@ services:
     container_name: nextcloud-notify-push
     restart: unless-stopped
     user: www-data
-    entrypoint: ["/var/www/html/custom_apps/notify_push/bin/x86_64/notify_push", "/var/www/html/config/config.php"]
+    entrypoint: ["/var/www/html/custom_apps/notify_push/bin/x86_64/notify_push"]
     cpus: 0.25
     mem_limit: 96m
     environment:
       - PORT=7867
       - NEXTCLOUD_URL=http://nextcloud
+      - REDIS_URL=redis://nextcloud-redis:6379
+      - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB:-nextcloud}?sslmode=require
+      - DATABASE_PREFIX=oc_
     volumes:
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html:ro
     networks:
