@@ -13,9 +13,8 @@ services:
     command: tunnel run
     environment:
       - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN}
-      # Force HTTP/2 transport on TCP/443 instead of QUIC/UDP 7844: egress through
-      # standard HTTPS-only firewalls/NAT, same port as the tunnel edge.
-      - TUNNEL_TRANSPORT_PROTOCOL=http2
+      # Auto-select QUIC (UDP/7844) with automatic fallback to HTTP/2 (TCP/443).
+      - TUNNEL_TRANSPORT_PROTOCOL=auto
     healthcheck:
       test: ["CMD", "cloudflared", "--version"]
       interval: 30s

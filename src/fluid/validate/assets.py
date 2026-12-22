@@ -132,9 +132,6 @@ def main() -> int:
     cf_compose = (ROOT / "assets" / "compose" / "cloudflared" / "compose.yaml").read_text(
         encoding="utf-8"
     )
-    assert "TUNNEL_TRANSPORT_PROTOCOL=http2" in cf_compose, (
-        "cloudflared must force HTTP/2 transport on TCP/443 (no QUIC/UDP 7844)"
-    )
     assert "healthcheck:" in cf_compose, "cloudflared compose needs healthcheck"
     assert "restart: unless-stopped" in cf_compose, "cloudflared compose needs restart policy"
     traefik_compose = (ROOT / "assets" / "compose" / "traefik" / "compose.yaml").read_text(
