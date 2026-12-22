@@ -35,7 +35,7 @@
   "continuous": {
     // Defaults for stacks with replication.mode=continuous (Syncthing).
     // Daemon: setup.py → ensure-syncthing.py (host syncthing.service OR docker fluid-syncthing).
-    "resync_interval_sec": 60,
+    "resync_interval_sec": 3600,
     "config_dir": "$HOME/.local/share/fluid/syncthing",
     "status_dir": "$HOME/.local/share/fluid/continuous",
     "data_root": "$HOME/.local/share/fluid/data",
