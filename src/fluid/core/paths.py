@@ -13,11 +13,12 @@ _JSONC_COMMENT = re.compile(r"(?m)^[ \t]*//.*\n?")
 
 def find_root() -> Path:
     """Locate the Fluid project root (containing assets/stacks.jsonc)."""
-    env_root = os.environ.get("FLUID_ROOT")
-    if env_root:
-        p = Path(env_root).expanduser().resolve()
-        if (p / "assets" / "stacks.jsonc").is_file():
-            return p
+    for var in ("FLUID_ROOT", "FLUID_SKILL_DIR"):
+        env_root = os.environ.get(var)
+        if env_root:
+            p = Path(env_root).expanduser().resolve()
+            if (p / "assets" / "stacks.jsonc").is_file():
+                return p
 
     # Editable / in-repo execution: src/fluid/core/paths.py → parents[3] = repo root
     cand = Path(__file__).resolve().parents[3]
@@ -30,9 +31,9 @@ def find_root() -> Path:
         if (p / "assets" / "stacks.jsonc").is_file():
             return p
 
-    # Standard installed locations
+    # Standard installed / container locations
     home = Path.home()
-    for p in (home / "Labs" / "KpihX-Labs" / "fluid", home / "fluid"):
+    for p in (Path("/fluid"), home / "Labs" / "KpihX-Labs" / "fluid", home / "fluid"):
         if (p / "assets" / "stacks.jsonc").is_file():
             return p
 

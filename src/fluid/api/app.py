@@ -559,7 +559,7 @@ class FluidState:
                 "(receive-only for continuous), then reintegrate with place --force "
                 f"if this node should hold again"
             ),
-            "reintegrate": f"fluid.sh place --force {service}",
+            "reintegrate": f"fluid place --force {service}",
         }
 
     def apply_signal(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -860,7 +860,7 @@ def run_step_down(
     if not actuate:
         out["ok"] = True
         out["compose"] = "skipped_manual_mode"
-        out["hint"] = f"run: fluid.sh release --force {service} && fluid.sh continuous apply"
+        out["hint"] = f"run: fluid release {service} && fluid continuous apply"
         print(
             f"fluid grace step-down SKIP compose (auto off) service={service} "
             f"— operator: {out['hint']}",
@@ -893,7 +893,7 @@ def run_step_down(
     # Flip continuous folders to receive-only if this node is a successor
     try:
         r2 = subprocess.run(
-            ["bash", str(script), "continuous", "apply"],
+            _fluid_cli_cmd("continuous", "apply"),
             capture_output=True,
             text=True,
             timeout=180,
@@ -915,7 +915,7 @@ def run_step_down(
     out["ok"] = all(
         s.get("rc", 1) == 0 for s in steps if "rc" in s
     ) and not any("error" in s and "rc" not in s for s in steps)
-    out["reintegrate"] = f"fluid.sh place --force {service}"
+    out["reintegrate"] = f"fluid place --force {service}"
     print(
         f"fluid grace step-down END service={service} ok={out['ok']} "
         f"reintegrate={out['reintegrate']}",

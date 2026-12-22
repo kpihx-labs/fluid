@@ -30,6 +30,7 @@ services:
       FLUID_CONTINUOUS_STATUS_DIR: /var/lib/fluid/continuous
       FLUID_BACKUPS_DIR: /var/lib/fluid/backups
       FLUID_SNAPSHOTS_DIR: /var/lib/fluid/snapshots
+      FLUID_ROOT: /fluid
       FLUID_SKILL_DIR: /fluid
       HOSTNAME: ${HOSTNAME:-}
     volumes:
