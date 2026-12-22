@@ -82,7 +82,7 @@ services:
     cap_add:
       - MKNOD
     environment:
-      - aliasgroup1=https://cloud.kpihx-labs.com:443
+      - aliasgroup1=https://cloud.kpihx-labs.com:443,http://nextcloud:80
       - server_name=cloud.kpihx-labs.com
       - DONT_GEN_SSL_CERT=true
       - extra_params=--o:ssl.enable=false --o:ssl.termination=true --o:server_name=cloud.kpihx-labs.com
