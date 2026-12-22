@@ -8,6 +8,7 @@ check:
 	$(MAKE) test
 
 test:
+	python3 tests/test_setup_cleanup.py
 	python3 tests/test_zombie_guard.py
 	python3 tests/test_k_window.py
 	python3 tests/test_continuous_config.py

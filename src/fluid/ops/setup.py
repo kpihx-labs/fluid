@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from fluid.core import logging as fluidlog
 from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
@@ -141,6 +141,59 @@ def snapshot_stacks(stacks: dict) -> list[str]:
         if mode == "snapshot":
             out.append(name)
     return out
+
+
+SNAPSHOT_UNIT_RE = re.compile(
+    r"^fluid-snapshot@(?P<instance>[^.\s/]+)\.(?P<suffix>timer|service)$"
+)
+
+
+def snapshot_instances(*outputs: str, suffix: str) -> set[str]:
+    """Extract instance names from `systemctl ... fluid-snapshot@*` listings.
+
+    Tokens are exact unit names. The uninstantiated template (`fluid-snapshot@.service`
+    / `.timer`, empty instance) is deliberately not returned.
+    """
+    found: set[str] = set()
+    for output in outputs:
+        for line in (output or "").splitlines():
+            for token in line.split():
+                match = SNAPSHOT_UNIT_RE.fullmatch(token)
+                if match and match.group("suffix") == suffix:
+                    found.add(match.group("instance"))
+    return found
+
+
+def stale_snapshot_instances(
+    wanted: Iterable[str],
+    *,
+    timer_outputs: Iterable[str] = (),
+    service_outputs: Iterable[str] = (),
+    unit_dir: Path = UNIT_DIR,
+) -> tuple[list[str], list[str]]:
+    """Return (stale timers, stale services) instance names, sorted.
+
+    `wanted` comes from the effective stack manifest (stacks.jsonc merged with
+    external-stacks.jsonc). Any fluid-snapshot@<stack> unit outside that set is
+    debris from a removed/renamed stack (ACID: no leftovers).
+    """
+    wanted_set = set(wanted)
+    timers = set().union(
+        *(snapshot_instances(out, suffix="timer") for out in timer_outputs)
+    ) if timer_outputs else set()
+    services = set().union(
+        *(snapshot_instances(out, suffix="service") for out in service_outputs)
+    ) if service_outputs else set()
+    # Catch on-disk instance unit files that systemd has not loaded (e.g. failed
+    # leftovers from a previous setup). Templates never match: empty instance.
+    if unit_dir.is_dir():
+        for path in unit_dir.glob("fluid-snapshot@*"):
+            match = SNAPSHOT_UNIT_RE.fullmatch(path.name)
+            if match:
+                (timers if match.group("suffix") == "timer" else services).add(
+                    match.group("instance")
+                )
+    return sorted(timers - wanted_set), sorted(services - wanted_set)
 
 
 def continuous_needed(stacks: dict) -> bool:
@@ -350,21 +403,48 @@ def apply_plan(
         unit = f"fluid-snapshot@{name}.timer"
         r = systemctl_user("enable", "--now", unit)
         act(f"enable --now {unit} rc={r.returncode}")
-    # Prune obsolete fluid-snapshot@*.timer units not in snapshot_stacks
+    # Prune stale fluid-snapshot@<stack>.timer AND .service units (no debris).
     wanted_snaps = set(plan["snapshot_stacks"])
-    listed = systemctl_user("list-unit-files", "fluid-snapshot@*.timer", "--no-legend")
-    active_list = systemctl_user("list-timers", "fluid-snapshot@*.timer", "--all", "--no-legend")
-    seen_timers: set[str] = set()
-    for out_txt in (listed.stdout or "", active_list.stdout or ""):
-        for ln in out_txt.splitlines():
-            for tok in ln.split():
-                if tok.startswith("fluid-snapshot@") and tok.endswith(".timer"):
-                    seen_timers.add(tok)
-    for unit in sorted(seen_timers):
-        stack_name = unit[len("fluid-snapshot@") : -len(".timer")]
-        if stack_name and stack_name != "" and stack_name not in wanted_snaps:
-            r = systemctl_user("disable", "--now", unit)
-            act(f"prune stale {unit} rc={r.returncode}")
+    listed_timers = systemctl_user(
+        "list-unit-files", "fluid-snapshot@*.timer", "--no-legend"
+    ).stdout
+    active_timers = systemctl_user(
+        "list-timers", "fluid-snapshot@*.timer", "--all", "--no-legend"
+    ).stdout
+    listed_services = systemctl_user(
+        "list-unit-files", "fluid-snapshot@*.service", "--no-legend"
+    ).stdout
+    active_services = systemctl_user(
+        "list-units", "fluid-snapshot@*.service", "--all", "--no-legend"
+    ).stdout
+    stale_timers, stale_services = stale_snapshot_instances(
+        wanted_snaps,
+        timer_outputs=(listed_timers, active_timers),
+        service_outputs=(listed_services, active_services),
+    )
+    for name in stale_timers:
+        unit = f"fluid-snapshot@{name}.timer"
+        r = systemctl_user("disable", "--now", unit)
+        act(f"prune stale {unit} rc={r.returncode}")
+    for name in stale_services:
+        unit = f"fluid-snapshot@{name}.service"
+        r = systemctl_user("stop", unit)
+        act(f"stop stale {unit} rc={r.returncode}")
+        r = systemctl_user("disable", unit)
+        act(f"prune stale {unit} rc={r.returncode}")
+    # Drop leftover instance unit files; the @.service / @.timer templates stay.
+    for name in sorted(set(stale_timers) | set(stale_services)):
+        for suffix in ("timer", "service"):
+            path = UNIT_DIR / f"fluid-snapshot@{name}.{suffix}"
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+                act(f"remove stale unit file {path.name}")
+    if stale_timers or stale_services:
+        systemctl_user("daemon-reload")
+    # Clear failed state for every snapshot instance — including still-wanted
+    # stacks that failed earlier — so the next timer/enable is not blocked.
+    r = systemctl_user("reset-failed", "fluid-snapshot@*")
+    act(f"reset-failed fluid-snapshot@* rc={r.returncode}")
     if not skip_backup:
         r = systemctl_user("enable", "--now", "fluid-backup.timer")
         act(f"enable --now fluid-backup.timer rc={r.returncode}")
