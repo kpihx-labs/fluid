@@ -98,6 +98,49 @@ services:
       - "traefik.http.services.collabora.loadbalancer.server.port=9980"
       - "com.centurylinklabs.watchtower.enable=false"
 
+  nextcloud-imaginary:
+    image: ghcr.io/nextcloud-releases/aio-imaginary:latest
+    container_name: nextcloud-imaginary
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 256m
+    cap_add:
+      - SYS_NICE
+    environment:
+      - PORT=9000
+    networks:
+      - proxy
+
+  nextcloud-notify-push:
+    image: nextcloud:stable
+    container_name: nextcloud-notify-push
+    restart: unless-stopped
+    user: www-data
+    entrypoint: ["/var/www/html/custom_apps/notify_push/bin/x86_64/notify_push", "/var/www/html/config/config.php"]
+    cpus: 0.25
+    mem_limit: 96m
+    environment:
+      - PORT=7867
+      - NEXTCLOUD_URL=http://nextcloud
+    volumes:
+      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html:ro
+    networks:
+      - proxy
+    depends_on:
+      - nextcloud
+      - nextcloud-redis
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.nextcloud-push.rule=Host(`cloud.kpihx-labs.com`) && PathPrefix(`/push`)"
+      - "traefik.http.routers.nextcloud-push.priority=100"
+      - "traefik.http.routers.nextcloud-push.entrypoints=websecure"
+      - "traefik.http.routers.nextcloud-push.tls=true"
+      - "traefik.http.routers.nextcloud-push.tls.certresolver=myresolver"
+      - "traefik.http.middlewares.nextcloud-push-strip.stripprefix.prefixes=/push"
+      - "traefik.http.routers.nextcloud-push.middlewares=nextcloud-push-strip"
+      - "traefik.http.services.nextcloud-push.loadbalancer.server.port=7867"
+      - "com.centurylinklabs.watchtower.enable=false"
+
 networks:
   proxy:
     external: true
