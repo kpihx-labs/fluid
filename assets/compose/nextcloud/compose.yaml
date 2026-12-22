@@ -47,9 +47,11 @@ services:
     image: nextcloud:stable
     container_name: nextcloud-cron
     restart: unless-stopped
-    entrypoint: /cron.sh
-    cpus: 0.5
+    entrypoint: ["nice", "-n", "19", "/cron.sh"]
+    cpus: 0.3
     mem_limit: 512m
+    blkio_config:
+      weight: 100
     volumes:
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
     networks:
