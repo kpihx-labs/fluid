@@ -35,7 +35,8 @@ services:
       HOSTNAME: ${HOSTNAME:-}
     volumes:
       - ${FLUID_ASSETS_DIR:-../../}:/config:ro
-      - ${HOME}/.config/fluid:/config-ext:ro
+      # rw: __config__ reconciliation writes the local external-stacks.jsonc cache atomically
+      - ${HOME}/.config/fluid:/config-ext:rw
       - ${FLUID_ROOT:-../../..}:/fluid
       - fluid_state:/var/lib/fluid
       - ${FLUID_CONTINUOUS_HOST_DIR:-${HOME}/.local/share/fluid/continuous}:/var/lib/fluid/continuous:ro

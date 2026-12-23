@@ -186,6 +186,12 @@ class TestExternalStacksSync(unittest.TestCase):
             self.assertEqual(h.status, 200)
             self.assertEqual(h.payload["exists"], False)
 
+    def test_compose_mounts_external_dir_writable(self) -> None:
+        compose = (ROOT / "assets" / "compose" / "fluid" / "compose.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("${HOME}/.config/fluid:/config-ext:rw", compose)
+
     def test_ci_template_has_no_carrier_defaults(self) -> None:
         text = (ROOT / "assets" / "ci-templates" / "docker-compose.yml").read_text(
             encoding="utf-8"
