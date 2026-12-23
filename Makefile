@@ -22,6 +22,7 @@ test:
 	python3 tests/test_api_contract.py
 	python3 tests/test_external_stacks_sync.py
 	python3 tests/test_current_infra.py
+	python3 tests/test_validate_assets.py
 
 install:
 	uv tool install --force --reinstall .

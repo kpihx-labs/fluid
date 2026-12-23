@@ -3,13 +3,22 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from fluid.api import app as api_app  # noqa: E402
+from fluid.core import compose as compose_mod  # noqa: E402
+from fluid.core import paths as paths_mod  # noqa: E402
+from fluid.ops import edge_resilience  # noqa: E402
+from fluid.ops import p2p  # noqa: E402
 from fluid.ops.edge_resilience import (  # noqa: E402
     EDGE_STACKS,
     MESH_HOP_HEADER,
@@ -18,6 +27,7 @@ from fluid.ops.edge_resilience import (  # noqa: E402
     render_traefik_mesh_fallback,
     scenario_traefik_holder_falls_successor_keeps_edge,
     should_ensure_local_edge,
+    sync_traefik_acme_from_peer,
     traefik_mesh_peers,
     write_traefik_mesh_fallback,
 )
@@ -171,6 +181,125 @@ def test_acme_has_certs_detection() -> None:
     assert _acme_has_certs(b'{"myresolver": {"Certificates": [{"domain": {"main": "kpihx-labs.com"}}]}}')
 
 
+def test_acme_sync_uses_http_only_no_ssh() -> None:
+    src = (ROOT / "src" / "fluid" / "ops" / "edge_resilience.py").read_text(encoding="utf-8")
+    assert '"ssh"' not in src, "edge_resilience.py must never call ssh"
+    assert "try_get_peer" in src
+
+    acme_payload = json.dumps(
+        {"myresolver": {"Certificates": [{"domain": {"main": "kpihx-labs.com"}}]}}
+    ).encode("utf-8")
+    infra = {
+        "infras": {
+            "node-a": {
+                "os": "linux",
+                "magicdns": "node-a.tailnet.ts.net",
+                "tailscale_ips": ["100.64.0.1"],
+            },
+            "node-b": {
+                "os": "linux",
+                "magicdns": "node-b.tailnet.ts.net",
+                "tailscale_ips": ["100.64.0.2"],
+            },
+        }
+    }
+    stacks = {"stacks": {"traefik": {"carriers": ["node-a", "node-b"]}}}
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        with (
+            mock.patch.object(compose_mod, "current_infra", return_value="node-b"),
+            mock.patch.object(paths_mod, "load_infras", return_value=infra),
+            mock.patch.object(paths_mod, "load_all_stacks", return_value=stacks),
+            mock.patch.object(
+                paths_mod, "load_fluid_config", return_value={"api": {"listen_port": 7676}}
+            ),
+            mock.patch.object(
+                p2p,
+                "try_get_peer",
+                return_value=(
+                    {
+                        "identity": "node-a",
+                        "has_certs": True,
+                        "acme_b64": base64.b64encode(acme_payload).decode("ascii"),
+                    },
+                    "http://node-a.tailnet.ts.net:7676",
+                ),
+            ) as probe,
+            mock.patch.object(edge_resilience.subprocess, "run") as sub_run,
+        ):
+            assert sync_traefik_acme_from_peer(root=root, identity="node-b") is True
+        probe.assert_called_once()
+        assert probe.call_args.args[0] == infra
+        assert probe.call_args.args[1]["api"]["listen_port"] == 7676
+        assert probe.call_args.args[2] == "node-a"
+        assert probe.call_args.args[3] == ["/acme"]
+        sub_run.assert_not_called()
+        acme_path = root / edge_resilience.ACME_JSON_REL
+        assert acme_path.read_bytes() == acme_payload
+        assert (acme_path.stat().st_mode & 0o777) == 0o600
+
+
+def test_acme_sync_fail_closed_when_peer_unreachable() -> None:
+    infra = {
+        "infras": {
+            "node-a": {"os": "linux", "tailscale_ips": ["100.64.0.1"]},
+            "node-b": {"os": "linux", "tailscale_ips": ["100.64.0.2"]},
+        }
+    }
+    stacks = {"stacks": {"traefik": {"carriers": ["node-a", "node-b"]}}}
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        with (
+            mock.patch.object(paths_mod, "load_infras", return_value=infra),
+            mock.patch.object(paths_mod, "load_all_stacks", return_value=stacks),
+            mock.patch.object(
+                paths_mod, "load_fluid_config", return_value={"api": {"listen_port": 7676}}
+            ),
+            mock.patch.object(p2p, "try_get_peer", return_value=(None, None)),
+            mock.patch.object(edge_resilience.subprocess, "run") as sub_run,
+        ):
+            assert sync_traefik_acme_from_peer(root=root, identity="node-b") is False
+        sub_run.assert_not_called()
+        assert not (root / edge_resilience.ACME_JSON_REL).exists()
+
+
+def test_acme_http_endpoint_reports_state_without_ssh() -> None:
+    acme_payload = json.dumps(
+        {"myresolver": {"Certificates": [{"domain": {"main": "kpihx-labs.com"}}]}}
+    ).encode("utf-8")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        p = root / api_app.ACME_JSON_REL
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(acme_payload)
+
+        class _Handler:
+            def __init__(self, token: str = "") -> None:
+                self.path = "/acme"
+                self.headers = {"X-Fluid-Token": token} if token else {}
+                self.status = 0
+                self.payload = None
+
+            def _send(self, code: int, data) -> None:
+                self.status = code
+                self.payload = data
+
+        with (
+            mock.patch.object(api_app, "ROOT", root),
+            mock.patch.object(api_app, "STATE", mock.Mock(identity="node-b")),
+            mock.patch.dict("os.environ", {"FLUID_DEPLOY_TOKEN": "test-token"}),
+        ):
+            h = _Handler()
+            api_app.Handler.do_GET(h)
+            assert h.status == 401
+            h2 = _Handler("test-token")
+            api_app.Handler.do_GET(h2)
+            assert h2.status == 200
+            assert h2.payload["identity"] == "node-b"
+            assert h2.payload["has_certs"] is True
+            assert base64.b64decode(h2.payload["acme_b64"]) == acme_payload
+
+
 def main() -> int:
     tests = [
         test_edge_stacks_declared,
@@ -186,6 +315,9 @@ def main() -> int:
         test_render_mesh_fallback_anti_loop_and_sftp_routing,
         test_write_mesh_fallback_idempotent,
         test_acme_has_certs_detection,
+        test_acme_sync_uses_http_only_no_ssh,
+        test_acme_sync_fail_closed_when_peer_unreachable,
+        test_acme_http_endpoint_reports_state_without_ssh,
     ]
     for t in tests:
         t()

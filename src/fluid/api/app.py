@@ -12,9 +12,11 @@ Hard 409 remains for hostile low-epoch hold attempts by a non-self holder.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -33,6 +35,7 @@ from fluid.api import v1 as api_v1
 from fluid.api.metrics import collect_metrics
 from fluid.core.paths import ROOT, parse_jsonc_text, write_external_stacks
 from fluid.core.peer_url import peer_base_candidates, peer_primary_base
+from fluid.ops.edge_resilience import ACME_JSON_REL
 from fluid.ops.window import replication_of, successor_window_k, successors_of
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
@@ -1452,6 +1455,50 @@ def expected_api_token() -> str:
     return (os.environ.get("FLUID_DEPLOY_TOKEN") or "").strip()
 
 
+def acme_status(root: Path | None = None) -> dict[str, Any]:
+    """Read local Traefik acme.json state (base64 only when certs exist; never logged)."""
+    acme_path = (root or ROOT) / ACME_JSON_REL
+    raw = b""
+    if acme_path.is_file():
+        try:
+            raw = acme_path.read_bytes()
+        except PermissionError:
+            if shutil.which("docker"):
+                r = subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "-v",
+                        f"{acme_path.parent}:/le:ro",
+                        "alpine",
+                        "cat",
+                        "/le/acme.json",
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                if r.returncode == 0:
+                    raw = r.stdout
+        except OSError:
+            raw = b""
+    has_certs = False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict):
+            has_certs = any(
+                isinstance(resolver, dict) and bool(resolver.get("Certificates"))
+                for resolver in data.values()
+            )
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    return {
+        "has_certs": has_certs,
+        "acme_b64": base64.b64encode(raw).decode("ascii") if has_certs and raw else "",
+    }
+
+
 def _warn_auth_disabled(context: str) -> None:
     global _AUTH_DISABLED_WARNED
     msg = (
@@ -1589,6 +1636,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/metrics":
             self._send(200, collect_metrics(STATE.identity))
+            return
+        if path == "/acme":
+            if not check_token(self):
+                self._send(401, {"error": "invalid token"})
+                return
+            self._send(200, {"identity": STATE.identity, **acme_status()})
             return
         if path == "/cluster/metrics":
             infras = STATE.infra.get("infras") or {}

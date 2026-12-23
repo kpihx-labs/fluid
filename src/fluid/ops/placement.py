@@ -360,6 +360,46 @@ def prune_external_stacks() -> list[str]:
     return pruned
 
 
+# Anti-cascade guard: refuse mass zombie stops when local leases claim a healthy
+# local hold (API/identity mismatch would otherwise compose-down every stack).
+WATCH_ZOMBIE_MAX_STOPS = 3
+
+
+def local_running_fresh_leases(payload: Any) -> dict[str, dict[str, Any]]:
+    """Normalize local held leases from /leases as source=local, fresh=True by default."""
+    if not isinstance(payload, dict):
+        return {}
+    held = payload.get("held")
+    if not isinstance(held, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for name, rec in held.items():
+        if not isinstance(rec, dict):
+            continue
+        norm = dict(rec)
+        norm.setdefault("source", "local")
+        norm.setdefault("fresh", True)
+        out[str(name)] = norm
+    return out
+
+
+def should_abort_zombie_sweep(
+    *,
+    stopped: int,
+    max_stops: int = WATCH_ZOMBIE_MAX_STOPS,
+    local_leases: dict[str, dict[str, Any]],
+) -> bool:
+    """True when the next compose_down would exceed max_stops despite local running fresh leases."""
+    if stopped < max_stops:
+        return False
+    return bool(local_leases) and all(
+        lease.get("source") == "local"
+        and lease.get("status") == "running"
+        and lease.get("fresh") is True
+        for lease in local_leases.values()
+    )
+
+
 def cmd_watch() -> int:
     infra = current_infra()
     cfg = load_fluid_config()
@@ -383,6 +423,13 @@ def cmd_watch() -> int:
 
     # 1. Sweep zombie single-writer compose stacks (single `docker ps` for all stacks)
     running_projects = running_compose_projects()
+    _, leases_payload = _api_request("GET", "/leases", timeout=2.0)
+    local_leases = local_running_fresh_leases(leases_payload)
+    max_stops = int(
+        (cfg.get("sync") or {}).get("watch_zombie_max_stops", WATCH_ZOMBIE_MAX_STOPS)
+    )
+    stopped_stacks: list[str] = []
+    aborted = False
     for name, st in stacks.items():
         if name == "fluid":
             continue
@@ -397,20 +444,55 @@ def cmd_watch() -> int:
                 compose_up=True,
                 auto_adopt=bool((cfg.get("sync") or {}).get("auto_adopt", True)),
             ):
+                if should_abort_zombie_sweep(
+                    stopped=len(stopped_stacks),
+                    max_stops=max_stops,
+                    local_leases=local_leases,
+                ):
+                    aborted = True
+                    fluidlog.warning(
+                        "watch zombie abort stack=%s infra=%s stopped=%d limit=%d",
+                        name,
+                        infra,
+                        len(stopped_stacks),
+                        max_stops,
+                    )
+                    try:
+                        from fluid.core import notify as fluid_notify
+
+                        fluid_notify.send_event(
+                            title="Zombie guard aborted: mass stop",
+                            body=(
+                                f"Aborted zombie sweep on {infra} after {len(stopped_stacks)} "
+                                f"stops (limit {max_stops}) at {name}: local leases are "
+                                "source=local, status=running, fresh=True "
+                                f"({', '.join(sorted(local_leases))}). "
+                                f"Stopped stacks: {', '.join(stopped_stacks) or 'none'}."
+                            ),
+                            severity="error",
+                            infra=infra,
+                            op="watch.zombie_abort",
+                        )
+                    except Exception:
+                        pass
+                    break
                 fluidlog.warning("watch zombie stop stack=%s infra=%s", name, infra)
                 compose_down(name)
-                try:
-                    from fluid.core import notify as fluid_notify
+                stopped_stacks.append(name)
+    if not aborted:
+        try:
+            from fluid.core import notify as fluid_notify
 
-                    fluid_notify.send_event(
-                        title=f"Zombie guard stopped {name}",
-                        body=f"Stack {name} was stopped on {infra} because another holder owns the lease.",
-                        severity="warn",
-                        infra=infra,
-                        op="watch.zombie_stop",
-                    )
-                except Exception:
-                    pass
+            for name in stopped_stacks:
+                fluid_notify.send_event(
+                    title=f"Zombie guard stopped {name}",
+                    body=f"Stack {name} was stopped on {infra} because another holder owns the lease.",
+                    severity="warn",
+                    infra=infra,
+                    op="watch.zombie_stop",
+                )
+        except Exception:
+            pass
 
     # 2. Ensure local public-edge replicas (traefik, cloudflared) + mesh-fallback config
     if infra in list((stacks.get("traefik") or {}).get("carriers") or []):

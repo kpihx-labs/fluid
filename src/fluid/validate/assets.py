@@ -40,6 +40,16 @@ def _env_file_value(path: pathlib.Path, key: str) -> str | None:
     return None
 
 
+def assert_no_hardcoded_identity(systemd_dir: pathlib.Path) -> None:
+    """Forbid FLUID_IDENTITY= in systemd units; identity.conf + current_infra() only."""
+    for unit in sorted(systemd_dir.glob("*.service")):
+        text = unit.read_text(encoding="utf-8")
+        assert "FLUID_IDENTITY=" not in text, (
+            f"{unit.name}: FLUID_IDENTITY= hardcoded forbidden — use "
+            "EnvironmentFile=-%h/.config/fluid/identity.conf with current_infra() fail-closed"
+        )
+
+
 def main() -> int:
     stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
     cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
@@ -243,6 +253,7 @@ def main() -> int:
         "fluid-backup.timer",
     ):
         assert (systemd / unit).is_file(), f"missing assets/systemd/{unit}"
+    assert_no_hardcoded_identity(systemd)
 
     print("stacks.jsonc + fluid.jsonc + infras.json + assets/.env.example OK")
     return 0

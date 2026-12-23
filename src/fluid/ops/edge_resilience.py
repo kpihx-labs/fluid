@@ -11,6 +11,8 @@ Used by fluid.sh watch (ensure local edge) and unit tests.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import shutil
@@ -232,55 +234,61 @@ def sync_traefik_acme_from_peer(
     if _acme_has_certs(local_bytes):
         return True
 
-    if not shutil.which("ssh"):
-        return False
-
     ident = identity or current_infra()
-    infras = load_infras().get("infras") or {}
+    infra_doc = load_infras()
+    infras = infra_doc.get("infras") or {}
     stacks = load_all_stacks().get("stacks") or {}
     peers = traefik_mesh_peers(identity=ident, infras=infras, stacks=stacks)
+    if not peers:
+        return False
+
+    # HTTP-only peer probe over Tailscale MagicDNS/Tailscale IPs (:7676), no SSH.
+    from fluid.core.paths import load_fluid_config
+    from fluid.ops.p2p import try_get_peer
+
+    cfg = load_fluid_config()
     for peer in peers:
-        r = subprocess.run(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                peer["name"],
-                "docker exec traefik cat /letsencrypt/acme.json",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        if r.returncode == 0 and _acme_has_certs(r.stdout):
-            try:
-                tmp = acme_path.with_suffix(".json.tmp")
-                tmp.write_bytes(r.stdout)
-                os.chmod(tmp, 0o600)
-                tmp.replace(acme_path)
-                return True
-            except PermissionError:
-                if shutil.which("docker"):
-                    w = subprocess.run(
-                        [
-                            "docker",
-                            "run",
-                            "--rm",
-                            "-i",
-                            "-v",
-                            f"{acme_path.parent}:/le",
-                            "alpine",
-                            "sh",
-                            "-c",
-                            "cat > /le/acme.json.tmp && chmod 600 /le/acme.json.tmp && mv /le/acme.json.tmp /le/acme.json",
-                        ],
-                        input=r.stdout,
-                        capture_output=True,
-                        check=False,
-                    )
-                    if w.returncode == 0:
-                        return True
+        resp, _base = try_get_peer(infra_doc, cfg, peer["name"], ["/acme"])
+        if not isinstance(resp, dict) or not resp.get("has_certs"):
+            continue
+        b64 = resp.get("acme_b64")
+        if not isinstance(b64, str) or not b64:
+            continue
+        try:
+            payload = base64.b64decode(b64.encode("ascii"), validate=True)
+        except (ValueError, binascii.Error):
+            continue
+        if not _acme_has_certs(payload):
+            continue
+        try:
+            tmp = acme_path.with_suffix(".json.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            os.chmod(tmp, 0o600)
+            tmp.replace(acme_path)
+            return True
+        except PermissionError:
+            if shutil.which("docker"):
+                w = subprocess.run(
+                    [
+                        "docker",
+                        "run",
+                        "--rm",
+                        "-i",
+                        "-v",
+                        f"{acme_path.parent}:/le",
+                        "alpine",
+                        "sh",
+                        "-c",
+                        "cat > /le/acme.json.tmp && chmod 600 /le/acme.json.tmp && mv /le/acme.json.tmp /le/acme.json",
+                    ],
+                    input=payload,
+                    capture_output=True,
+                    check=False,
+                )
+                if w.returncode == 0:
+                    return True
     return False
 
 

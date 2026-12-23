@@ -4,6 +4,4 @@
 
 - backup fluid Gdrive_X ?? (nb max de save ??)
 
-- fluid telegal token
-
 - Portal priority ?
