@@ -100,13 +100,16 @@ def timer_body(
     unit: str,
     randomized_delay: str = "",
 ) -> str:
+    # OnUnitInactiveSec (not OnUnitActiveSec) re-arms from the service's last
+    # deactivation, so a user-manager restart never leaves the timer `elapsed`
+    # with no next trigger when OnBootSec is already in the past.
     extra = f"RandomizedDelaySec={randomized_delay}\n" if randomized_delay else ""
     return f"""[Unit]
 Description={description}
 
 [Timer]
 OnBootSec={on_boot}
-OnUnitActiveSec={on_active}
+OnUnitInactiveSec={on_active}
 AccuracySec={accuracy}
 {extra}Persistent=true
 Unit={unit}
@@ -250,6 +253,34 @@ def prune_stale_snapshot_units(
     return sorted(set(stale_timers) | set(stale_services))
 
 
+def timer_needs_rearm(timer: str) -> bool:
+    """True when a timer is `elapsed` with no next elapse (user-manager restart)."""
+    if not user_systemd_ok():
+        return False
+    out = systemctl_user(
+        "show", timer, "-p", "SubState", "-p", "NextElapseUSecRealtime"
+    ).stdout
+    fields = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return fields.get("SubState") == "elapsed" and not fields.get("NextElapseUSecRealtime")
+
+
+def rearm_elapsed_timer(timer: str, service: str) -> bool:
+    """Re-arm an elapsed timer without a next trigger; idempotent."""
+    if not timer_needs_rearm(timer):
+        return False
+    r = systemctl_user("restart", timer)
+    if r.returncode != 0:
+        _log("warning", f"rearm {timer} failed rc={r.returncode}")
+        return False
+    if timer_needs_rearm(timer):
+        # Legacy OnUnitActiveSec unit: one safe oneshot run arms the chain.
+        r = systemctl_user("start", service)
+        _log("warning", f"rearm {timer} via {service} rc={r.returncode}")
+        return r.returncode == 0
+    _log("info", f"rearm {timer} ok")
+    return True
+
+
 def continuous_needed(stacks: dict) -> bool:
     for name, st in (stacks.get("stacks") or {}).items():
         rep = st.get("replication") or {}
@@ -352,7 +383,7 @@ def apply_plan(
 
     # --- watch ---
     act(
-        f"install fluid-watch.timer OnUnitActiveSec={plan['watch_sec']}s "
+        f"install fluid-watch.timer OnUnitInactiveSec={plan['watch_sec']}s "
         f"OnBootSec={plan['watch_on_boot']}"
     )
     if not dry_run:
@@ -370,7 +401,7 @@ def apply_plan(
 
     # --- continuous ---
     act(
-        f"install fluid-continuous.timer OnUnitActiveSec={plan['continuous_sec']}s "
+        f"install fluid-continuous.timer OnUnitInactiveSec={plan['continuous_sec']}s "
         f"OnBootSec={plan['continuous_on_boot']}"
     )
     if not dry_run:
@@ -390,7 +421,7 @@ def apply_plan(
 
     # --- snapshot@ ---
     act(
-        f"install fluid-snapshot@.timer OnUnitActiveSec={plan['snapshot_sec']}s "
+        f"install fluid-snapshot@.timer OnUnitInactiveSec={plan['snapshot_sec']}s "
         f"stacks={plan['snapshot_stacks']}"
     )
     if not dry_run:
@@ -414,7 +445,7 @@ def apply_plan(
         act("SKIP fluid-backup.timer (--skip-backup)")
     else:
         act(
-            f"install fluid-backup.timer OnUnitActiveSec={plan['backup_sec']}s "
+            f"install fluid-backup.timer OnUnitInactiveSec={plan['backup_sec']}s "
             f"OnBootSec={plan['backup_on_boot']}"
         )
         if not dry_run:
@@ -462,6 +493,21 @@ def apply_plan(
     if not skip_backup:
         r = systemctl_user("enable", "--now", "fluid-backup.timer")
         act(f"enable --now fluid-backup.timer rc={r.returncode}")
+
+    # Re-arm any timer still `elapsed` with no next trigger after a user-manager restart.
+    rearm_pairs = [
+        ("fluid-watch.timer", "fluid-watch.service"),
+        ("fluid-continuous.timer", "fluid-continuous.service"),
+        *[
+            (f"fluid-snapshot@{name}.timer", f"fluid-snapshot@{name}.service")
+            for name in plan["snapshot_stacks"]
+        ],
+    ]
+    if not skip_backup:
+        rearm_pairs.append(("fluid-backup.timer", "fluid-backup.service"))
+    for timer, service in rearm_pairs:
+        if rearm_elapsed_timer(timer, service):
+            act(f"rearm {timer}")
 
     # Syncthing once
     if skip_syncthing:

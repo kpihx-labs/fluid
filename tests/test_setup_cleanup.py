@@ -16,6 +16,7 @@ from fluid.ops.setup import (  # noqa: E402
     snapshot_instances,
     snapshot_stacks,
     stale_snapshot_instances,
+    timer_body,
 )
 
 
@@ -95,12 +96,25 @@ def test_snapshot_stacks_includes_external_manifest() -> None:
     assert snapshot_stacks(stacks) == ["postgres", "portainer", "sapient"]
 
 
+def test_timer_body_rearms_from_inactive() -> None:
+    body = timer_body(
+        description="Test",
+        on_boot="30s",
+        on_active="15s",
+        accuracy="1s",
+        unit="fluid-watch.service",
+    )
+    assert "OnUnitInactiveSec=15s" in body, body
+    assert "OnUnitActiveSec=" not in body, body
+
+
 def main() -> int:
     tests = [
         test_snapshot_instances_ignores_templates,
         test_stale_units_from_listings_and_on_disk,
         test_no_stale_when_all_wanted,
         test_snapshot_stacks_includes_external_manifest,
+        test_timer_body_rearms_from_inactive,
     ]
     for t in tests:
         t()

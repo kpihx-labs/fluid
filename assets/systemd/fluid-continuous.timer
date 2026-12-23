@@ -3,7 +3,7 @@ Description=Timer: Fluid continuous Syncthing reconcile (default 30s)
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=30s
+OnUnitInactiveSec=30s
 AccuracySec=5s
 Persistent=true
 Unit=fluid-continuous.service
