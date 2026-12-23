@@ -253,15 +253,25 @@ def prune_stale_snapshot_units(
     return sorted(set(stale_timers) | set(stale_services))
 
 
+def timer_has_next(fields: dict[str, str]) -> bool:
+    """A timer's next elapse may be realtime OR monotonic (OnUnitInactiveSec)."""
+    return bool(
+        fields.get("NextElapseUSecRealtime") or fields.get("NextElapseUSecMonotonic")
+    )
+
+
 def timer_needs_rearm(timer: str) -> bool:
     """True when a timer is `elapsed` with no next elapse (user-manager restart)."""
     if not user_systemd_ok():
         return False
     out = systemctl_user(
-        "show", timer, "-p", "SubState", "-p", "NextElapseUSecRealtime"
+        "show", timer,
+        "-p", "SubState",
+        "-p", "NextElapseUSecRealtime",
+        "-p", "NextElapseUSecMonotonic",
     ).stdout
     fields = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    return fields.get("SubState") == "elapsed" and not fields.get("NextElapseUSecRealtime")
+    return fields.get("SubState") == "elapsed" and not timer_has_next(fields)
 
 
 def rearm_elapsed_timer(timer: str, service: str) -> bool:

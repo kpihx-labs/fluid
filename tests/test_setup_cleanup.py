@@ -17,6 +17,7 @@ from fluid.ops.setup import (  # noqa: E402
     snapshot_stacks,
     stale_snapshot_instances,
     timer_body,
+    timer_has_next,
 )
 
 
@@ -108,6 +109,12 @@ def test_timer_body_rearms_from_inactive() -> None:
     assert "OnUnitActiveSec=" not in body, body
 
 
+def test_timer_has_next_accepts_monotonic() -> None:
+    assert timer_has_next({"NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": "1h"})
+    assert timer_has_next({"NextElapseUSecRealtime": "Wed 2026-12-23", "NextElapseUSecMonotonic": ""})
+    assert not timer_has_next({"NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": ""})
+
+
 def main() -> int:
     tests = [
         test_snapshot_instances_ignores_templates,
@@ -115,6 +122,7 @@ def main() -> int:
         test_no_stale_when_all_wanted,
         test_snapshot_stacks_includes_external_manifest,
         test_timer_body_rearms_from_inactive,
+        test_timer_has_next_accepts_monotonic,
     ]
     for t in tests:
         t()
