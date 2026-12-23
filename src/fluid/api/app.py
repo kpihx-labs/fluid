@@ -402,7 +402,7 @@ class FluidState:
     def _mark_external_prunes(self, stacks: list[str]) -> None:
         """Record a grace marker before pruning an app dir removed from this carrier."""
         grace = float(os.environ.get("FLUID_EXTERNAL_PRUNE_GRACE_SEC") or 600)
-        pdir = self.continuous_status_dir() / "external-prune"
+        pdir = self.external_stacks_path.parent / "external-prune"
         pdir.mkdir(parents=True, exist_ok=True)
         for name in stacks:
             marker = pdir / f"{name}.json"
@@ -420,6 +420,10 @@ class FluidState:
         are released before the local declaration is dropped, so `fluid release`
         still resolves compose metadata. Idempotent on unchanged content.
         """
+        if os.environ.get("FLUID_EXTERNAL_SYNC_DRY_RUN", "").strip().lower() in (
+            "1", "true", "yes", "on"
+        ):
+            dry_run = True
         try:
             desired = parse_jsonc_text(raw_content or "") if raw_content else {}
             desired_stacks = desired.get("stacks") or {}

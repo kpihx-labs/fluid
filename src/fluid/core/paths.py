@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -56,22 +57,36 @@ def parse_jsonc_text(text: str) -> dict[str, Any]:
 
 
 def load_jsonc(path: Path) -> dict[str, Any]:
-    return parse_jsonc_text(path.read_text(encoding="utf-8"))
+    try:
+        return parse_jsonc_text(path.read_text(encoding="utf-8"))
+    except PermissionError:
+        print(f"fluid config unreadable (check ownership): {path}", file=sys.stderr)
+        return {}
 
 
 def write_external_stacks(path: Path, data: dict[str, Any]) -> bool:
     """Atomically write the external-stacks cache (mode 600). Returns True if changed."""
     canonical = json.dumps(data, indent=2, sort_keys=True) + "\n"
     if path.is_file() and path.read_text(encoding="utf-8") == canonical:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            st = path.parent.stat()
+            cur = path.stat()
+            if (st.st_uid, st.st_gid) != (cur.st_uid, cur.st_gid):
+                os.chown(path, st.st_uid, st.st_gid)
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path.with_suffix(".tmp")), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(canonical)
         fh.flush()
         os.fsync(fh.fileno())
-    os.chmod(path.with_suffix(".tmp"), 0o600)
-    path.with_suffix(".tmp").replace(path)
+    os.chmod(tmp, 0o600)
+    # Container runs as root but the bind mount belongs to the host user.
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        st = path.parent.stat()
+        os.chown(tmp, st.st_uid, st.st_gid)
+    tmp.replace(path)
     return True
 
 

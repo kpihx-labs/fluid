@@ -145,7 +145,7 @@ class TestExternalStacksSync(unittest.TestCase):
                 reason="external_stacks_carrier_removed",
                 force_actuation=True,
             )
-            marker = st.continuous_status_dir() / "external-prune" / "alpha.json"
+            marker = st.external_stacks_path.parent / "external-prune" / "alpha.json"
             self.assertTrue(marker.is_file())
             data = parse_jsonc_text(st.external_stacks_path.read_text(encoding="utf-8"))
             self.assertEqual(data["stacks"], {})
@@ -185,6 +185,36 @@ class TestExternalStacksSync(unittest.TestCase):
             self.assertTrue(v1.handle_get(h, st, "/api/v1/config/external-stacks.jsonc"))
             self.assertEqual(h.status, 200)
             self.assertEqual(h.payload["exists"], False)
+
+    def test_dry_run_reports_removal_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            st = self._setup_state(tmp)
+            st.reconcile_external_stacks(json.dumps(MANIFEST))
+            mtime = st.external_stacks_path.stat().st_mtime_ns
+            reduced = {"version": 1, "stacks": {"beta": MANIFEST["stacks"]["beta"]}}
+            with mock.patch.dict(os.environ, {"FLUID_EXTERNAL_SYNC_DRY_RUN": "1"}):
+                res = st.reconcile_external_stacks(json.dumps(reduced))
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["removed"], ["alpha"])
+            self.assertEqual(st.external_stacks_path.stat().st_mtime_ns, mtime)
+
+    def test_prune_external_stacks_removes_expired_app_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            st = self._setup_state(tmp)
+            apps = tmp / "apps" / "alpha"
+            apps.mkdir(parents=True)
+            pdir = st.external_stacks_path.parent / "external-prune"
+            pdir.mkdir(parents=True)
+            (pdir / "alpha.json").write_text(
+                json.dumps({"stack": "alpha", "remove_after": 1}), encoding="utf-8"
+            )
+            with mock.patch.dict(os.environ, {"FLUID_APPS_ROOT": str(tmp / "apps")}):
+                from fluid.ops.placement import prune_external_stacks
+
+                self.assertEqual(prune_external_stacks(), ["alpha"])
+            self.assertFalse(apps.exists())
 
     def test_compose_mounts_external_dir_writable(self) -> None:
         compose = (ROOT / "assets" / "compose" / "fluid" / "compose.yaml").read_text(

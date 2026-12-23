@@ -330,17 +330,9 @@ def cmd_release_all() -> int:
 
 def prune_external_stacks() -> list[str]:
     """Prune staged app dirs of external stacks removed from this carrier after grace."""
-    try:
-        from fluid.api.app import STATE
-
-        status_dir = (
-            STATE.continuous_status_dir()
-            if STATE is not None
-            else Path.home() / ".local" / "share" / "fluid" / "continuous"
-        )
-    except Exception:  # pragma: no cover - import edge
-        status_dir = Path.home() / ".local" / "share" / "fluid" / "continuous"
-    pdir = status_dir / "external-prune"
+    ext_env = os.environ.get("FLUID_EXTERNAL_STACKS")
+    ext_path = Path(ext_env) if ext_env else Path.home() / ".config" / "fluid" / "external-stacks.jsonc"
+    pdir = ext_path.parent / "external-prune"
     if not pdir.is_dir():
         return []
     active = set((load_all_stacks().get("stacks") or {}).keys())
