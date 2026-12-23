@@ -20,6 +20,7 @@ test:
 	python3 tests/test_snapshot_http.py
 	python3 tests/test_parity.py
 	python3 tests/test_api_contract.py
+	python3 tests/test_external_stacks_sync.py
 
 install:
 	uv tool install --force --reinstall .

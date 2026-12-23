@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from fluid.core import logging as fluidlog
@@ -325,6 +328,46 @@ def cmd_release_all() -> int:
     return rc
 
 
+def prune_external_stacks() -> list[str]:
+    """Prune staged app dirs of external stacks removed from this carrier after grace."""
+    try:
+        from fluid.api.app import STATE
+
+        status_dir = (
+            STATE.continuous_status_dir()
+            if STATE is not None
+            else Path.home() / ".local" / "share" / "fluid" / "continuous"
+        )
+    except Exception:  # pragma: no cover - import edge
+        status_dir = Path.home() / ".local" / "share" / "fluid" / "continuous"
+    pdir = status_dir / "external-prune"
+    if not pdir.is_dir():
+        return []
+    active = set((load_all_stacks().get("stacks") or {}).keys())
+    now = time.time()
+    pruned: list[str] = []
+    for marker in sorted(pdir.glob("*.json")):
+        try:
+            rec = json.loads(marker.read_text(encoding="utf-8"))
+            name = str(rec.get("stack") or marker.stem)
+            if name in active or float(rec.get("remove_after") or 0) > now:
+                continue
+            app_dir = Path(
+                os.environ.get(
+                    "FLUID_APPS_ROOT", Path.home() / ".config" / "fluid" / "apps"
+                )
+            ) / name
+            if app_dir.is_dir():
+                shutil.rmtree(app_dir)
+            marker.unlink()
+            pruned.append(name)
+        except (OSError, ValueError):
+            continue
+    if pruned:
+        fluidlog.notice("watch pruned removed external app dirs=%s", ",".join(pruned))
+    return pruned
+
+
 def cmd_watch() -> int:
     infra = current_infra()
     cfg = load_fluid_config()
@@ -333,7 +376,10 @@ def cmd_watch() -> int:
     if code != 200 or not isinstance(health, dict):
         return 0
 
-    # 0. Reconcile fluid-snapshot@* timers with the effective manifest (auto-prune).
+    # 0. Prune staged app dirs for external stacks removed after grace.
+    prune_external_stacks()
+
+    # 0b. Reconcile fluid-snapshot@* timers with the effective manifest (auto-prune).
     try:
         from fluid.ops.setup import prune_stale_snapshot_units, snapshot_stacks
 

@@ -49,9 +49,30 @@ ENV_FILE = Path(os.environ.get("FLUID_ENV_FILE", CONFIG_DIR / ".env"))
 ENV_EXAMPLE = ROOT / ".env.example"
 
 
+def parse_jsonc_text(text: str) -> dict[str, Any]:
+    """Parse JSONC text (full-line // comments); blank text is an empty manifest."""
+    stripped = _JSONC_COMMENT.sub("", text).strip()
+    return json.loads(stripped) if stripped else {}
+
+
 def load_jsonc(path: Path) -> dict[str, Any]:
-    text = _JSONC_COMMENT.sub("", path.read_text(encoding="utf-8"))
-    return json.loads(text)
+    return parse_jsonc_text(path.read_text(encoding="utf-8"))
+
+
+def write_external_stacks(path: Path, data: dict[str, Any]) -> bool:
+    """Atomically write the external-stacks cache (mode 600). Returns True if changed."""
+    canonical = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    if path.is_file() and path.read_text(encoding="utf-8") == canonical:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path.with_suffix(".tmp")), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(canonical)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(path.with_suffix(".tmp"), 0o600)
+    path.with_suffix(".tmp").replace(path)
+    return True
 
 
 def external_stacks_path() -> Path:

@@ -7,7 +7,8 @@
 #       file: '/assets/ci-templates/docker-compose.yml'
 #
 #   variables:
-#     FLUID_CARRIERS: "node-a,node-b"
+#     CI_RUNNER_TAG: "carrier-a"
+#     FLUID_CARRIERS: "carrier-a,carrier-b"
 #     FLUID_STACK: "sapient"
 #     FLUID_PLACEMENT: "single-writer"
 #     FLUID_HEALTH_CONTAINER: "sapient-api"
@@ -15,8 +16,9 @@
 #     COMPOSE_FILE: "docker-compose.yml"
 
 variables:
-  FLUID_CARRIERS: "node-a,node-b"
-  CI_RUNNER_TAG: "node-a"
+  # No carrier/runner default: each app repo must declare its own infra explicitly.
+  FLUID_CARRIERS: ""
+  CI_RUNNER_TAG: ""
   FLUID_STACK: ""
   FLUID_PLACEMENT: "single-writer"
   COMPOSE_PROJECT: ""
@@ -89,6 +91,8 @@ deploy:
   script:
     - |
       set -euo pipefail
+      test -n "${CI_RUNNER_TAG}" || { echo "FAIL: CI_RUNNER_TAG is required (declare your carrier runner tag)"; exit 1; }
+      test -n "${FLUID_CARRIERS}" || { echo "FAIL: FLUID_CARRIERS is required (declare target carriers)"; exit 1; }
       test -n "${FLUID_STACK}"
       test -n "${COMPOSE_PROJECT}"
       cd "${COMPOSE_DIR}"
@@ -142,6 +146,7 @@ fluid:
   script:
     - |
       set -euo pipefail
+      test -n "${CI_RUNNER_TAG}" || { echo "FAIL: CI_RUNNER_TAG is required"; exit 1; }
       test -n "${FLUID_STACK}"
       if command -v fluid >/dev/null 2>&1; then
         F="$(command -v fluid)"

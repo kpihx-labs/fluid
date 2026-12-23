@@ -932,6 +932,12 @@ def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
             return True
         fpath = resolver(state)
         if not fpath.is_file():
+            if fname == "external-stacks.jsonc":
+                handler._send(
+                    200,
+                    {"identity": state.identity, "file": fname, "exists": False, "content": ""},
+                )
+                return True
             handler._send(404, {"error": f"file not found: {fname}"})
             return True
         handler._send(

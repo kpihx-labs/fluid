@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 
 from fluid.api import v1 as api_v1
 from fluid.api.metrics import collect_metrics
-from fluid.core.paths import ROOT
+from fluid.core.paths import ROOT, parse_jsonc_text, write_external_stacks
 from fluid.core.peer_url import peer_base_candidates, peer_primary_base
 from fluid.ops.window import replication_of, successor_window_k, successors_of
 
@@ -399,6 +399,91 @@ class FluidState:
             or file_mtime(self.infra_path) != self._mtimes["infra"]
         )
 
+    def _mark_external_prunes(self, stacks: list[str]) -> None:
+        """Record a grace marker before pruning an app dir removed from this carrier."""
+        grace = float(os.environ.get("FLUID_EXTERNAL_PRUNE_GRACE_SEC") or 600)
+        pdir = self.continuous_status_dir() / "external-prune"
+        pdir.mkdir(parents=True, exist_ok=True)
+        for name in stacks:
+            marker = pdir / f"{name}.json"
+            marker.write_text(
+                json.dumps({"stack": name, "remove_after": time.time() + grace}) + "\n",
+                encoding="utf-8",
+            )
+
+    def reconcile_external_stacks(
+        self, raw_content: str | None, *, dry_run: bool = False
+    ) -> dict[str, Any]:
+        """Reconcile the local external-stacks cache from the origin's manifest.
+
+        Only entries whose `carriers` include this carrier are kept. Removed entries
+        are released before the local declaration is dropped, so `fluid release`
+        still resolves compose metadata. Idempotent on unchanged content.
+        """
+        try:
+            desired = parse_jsonc_text(raw_content or "") if raw_content else {}
+            desired_stacks = desired.get("stacks") or {}
+            if not isinstance(desired_stacks, dict):
+                raise ValueError("external-stacks stacks must be an object")
+            local_stacks = {
+                name: meta
+                for name, meta in desired_stacks.items()
+                if isinstance(meta, dict)
+                and self.identity in (list(meta.get("carriers") or []))
+            }
+            before_stacks: dict[str, Any] = {}
+            if self.external_stacks_path.is_file():
+                before = parse_jsonc_text(
+                    self.external_stacks_path.read_text(encoding="utf-8")
+                )
+                before_stacks = before.get("stacks") or {}
+            removed = sorted(set(before_stacks) - set(local_stacks))
+            added = sorted(set(local_stacks) - set(before_stacks))
+            changed = bool(added or removed) or any(
+                before_stacks.get(k) != v for k, v in local_stacks.items()
+            )
+            if not changed or dry_run:
+                return {
+                    "ok": True,
+                    "identity": self.identity,
+                    "dry_run": dry_run,
+                    "added": added,
+                    "removed": removed,
+                    "changed": False,
+                    "reload_generation": self.reload_generation,
+                }
+            released: dict[str, Any] = {}
+            if STATE is not None:
+                for name in removed:
+                    try:
+                        released[name] = run_step_down(
+                            name,
+                            reason="external_stacks_carrier_removed",
+                            force_actuation=True,
+                        )
+                    except Exception as e:  # keep reconciling other stacks
+                        released[name] = {"ok": False, "error": str(e)}
+            write_external_stacks(
+                self.external_stacks_path, {"version": 1, "stacks": local_stacks}
+            )
+            result = self.reload_from_disk(reason="external_reconcile")
+            self._mark_external_prunes(removed)
+            return {
+                **result,
+                "identity": self.identity,
+                "dry_run": False,
+                "added": added,
+                "removed": removed,
+                "changed": True,
+                "released": released,
+            }
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            print(
+                f"fluid external reconcile failed identity={self.identity}: {e}",
+                flush=True,
+            )
+            return {"ok": False, "identity": self.identity, "error": str(e)}
+
     def continuous_status_dir(self) -> Path:
         c = self.cfg.get("continuous") or {}
         raw = (
@@ -577,6 +662,13 @@ class FluidState:
 
         # Config reload chain (existing push channel)
         if service == CONFIG_RELOAD_SERVICE or status == "config_reload":
+            if "external_stacks" in body:
+                result = self.reconcile_external_stacks(body.get("external_stacks"))
+                return {
+                    **result,
+                    "service": CONFIG_RELOAD_SERVICE,
+                    "status": "reconciled",
+                }
             with self.lock:
                 local_gen = self.reload_generation
             if incoming_epoch and incoming_epoch <= local_gen:
@@ -1077,10 +1169,43 @@ def signal_fanout(
     return results
 
 
-def notify_successor_reload(*, origin: str) -> None:
-    """Push config-reload to the K-window of fluid carriers."""
+def external_stacks_content() -> str | None:
+    """Read the local external-stacks manifest (None when absent)."""
     assert STATE is not None
-    succs = [s for s in STATE.successors("fluid") if s != origin]
+    p = STATE.external_stacks_path
+    return p.read_text(encoding="utf-8") if p.is_file() else None
+
+
+def notify_external_stacks(*, origin: str) -> None:
+    """Broadcast the external-stacks manifest to every declared peer via __config__."""
+    assert STATE is not None
+    peers = [
+        name
+        for name, meta in (STATE.infra.get("infras") or {}).items()
+        if name != origin and (meta or {}).get("peer", True)
+    ]
+    notify_successor_reload(
+        origin=origin,
+        peers=peers,
+        external_content=external_stacks_content(),
+        propagate_external=True,
+    )
+
+
+def notify_successor_reload(
+    *,
+    origin: str,
+    peers: list[str] | None = None,
+    external_content: str | None = None,
+    propagate_external: bool = False,
+) -> None:
+    """Push config-reload to the K-window of fluid carriers (or explicit peers)."""
+    assert STATE is not None
+    succs = [
+        s
+        for s in (peers if peers is not None else STATE.successors("fluid"))
+        if s != origin
+    ]
     if not succs:
         return
     payload_base = {
@@ -1091,6 +1216,8 @@ def notify_successor_reload(*, origin: str) -> None:
         "status": "config_reload",
         "recipients": succs,
     }
+    if propagate_external:
+        payload_base["external_stacks"] = external_content
     for succ in succs:
         bases = STATE.peer_bases(succ)
         if not bases:
@@ -1170,9 +1297,15 @@ def reload_watch_loop() -> None:
     assert STATE is not None
     while True:
         try:
+            ext_changed = file_mtime(STATE.external_stacks_path) != STATE._mtimes.get(
+                "external_stacks"
+            )
             if STATE.poll_disk_changed():
                 STATE.reload_from_disk(reason="mtime")
-                notify_successor_reload(origin=STATE.identity)
+                if ext_changed:
+                    notify_external_stacks(origin=STATE.identity)
+                else:
+                    notify_successor_reload(origin=STATE.identity)
         except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as e:
             print(f"fluid reload watch error: {e}", flush=True)
         time.sleep(max(0.5, STATE.reload_poll_sec()))
@@ -1280,7 +1413,7 @@ def handle_deploy(body: dict[str, Any]) -> dict[str, Any]:
             flush=True,
         )
     out["reload"] = STATE.reload_from_disk(reason="deploy")
-    notify_successor_reload(origin=STATE.identity)
+    notify_external_stacks(origin=STATE.identity)
     if do_carry and git_ok:
         out["carry"] = run_carry_stacks(list(stacks))
     elif do_carry and not git_ok:
@@ -1536,7 +1669,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 result = STATE.reload_from_disk(reason="api")
                 if body.get("notify", True):
-                    notify_successor_reload(origin=STATE.identity)
+                    notify_external_stacks(origin=STATE.identity)
                 self._send(200, result)
                 return
             if path == "/deploy":
