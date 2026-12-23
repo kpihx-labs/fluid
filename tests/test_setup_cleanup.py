@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from fluid.ops.setup import (  # noqa: E402
     snapshot_instances,
+    snapshot_stacks,
     stale_snapshot_instances,
 )
 
@@ -79,11 +80,27 @@ def test_no_stale_when_all_wanted() -> None:
         shutil.rmtree(unit_dir, ignore_errors=True)
 
 
+def test_snapshot_stacks_includes_external_manifest() -> None:
+    stacks = {
+        "order": ["traefik", "postgres", "portainer"],
+        "stacks": {
+            "traefik": {"placement": "replicated", "replication": {"mode": "native"}},
+            "postgres": {"placement": "single-writer", "replication": {"mode": "snapshot"}},
+            "portainer": {"placement": "single-writer"},
+            "sapient": {"placement": "single-writer", "replication": {"mode": "snapshot"}},
+            "fluid-board": {"placement": "replicated"},
+            "nextcloud": {"placement": "single-writer", "replication": {"mode": "continuous"}},
+        },
+    }
+    assert snapshot_stacks(stacks) == ["postgres", "portainer", "sapient"]
+
+
 def main() -> int:
     tests = [
         test_snapshot_instances_ignores_templates,
         test_stale_units_from_listings_and_on_disk,
         test_no_stale_when_all_wanted,
+        test_snapshot_stacks_includes_external_manifest,
     ]
     for t in tests:
         t()

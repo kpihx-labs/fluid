@@ -333,6 +333,16 @@ def cmd_watch() -> int:
     if code != 200 or not isinstance(health, dict):
         return 0
 
+    # 0. Reconcile fluid-snapshot@* timers with the effective manifest (auto-prune).
+    try:
+        from fluid.ops.setup import prune_stale_snapshot_units, snapshot_stacks
+
+        pruned = prune_stale_snapshot_units(snapshot_stacks(load_all_stacks()))
+        if pruned:
+            fluidlog.notice("watch pruned stale snapshot timers stacks=%s", ",".join(pruned))
+    except SystemExit as exc:
+        fluidlog.warning("watch snapshot prune skipped: %s", exc)
+
     # 1. Sweep zombie single-writer compose stacks (single `docker ps` for all stacks)
     running_projects = running_compose_projects()
     for name, st in stacks.items():

@@ -217,5 +217,19 @@ class TestNotifyStyle(unittest.TestCase):
             self.assertEqual(notify.notify_feed()[0]["status"], "skipped")
 
 
+class TestSnapshotGuards(unittest.TestCase):
+    def test_unknown_stack_skips_cleanly(self) -> None:
+        with mock.patch.object(
+            snapshot, "stack_meta", side_effect=KeyError("unknown stack: sentinel")
+        ):
+            self.assertEqual(snapshot.snapshot_push("sentinel"), 0)
+
+    def test_error_classification(self) -> None:
+        self.assertEqual(snapshot._classify_error("Temporary failure in name resolution"), "dns")
+        self.assertEqual(snapshot._classify_error("[Errno 111] Connection refused"), "refused")
+        self.assertEqual(snapshot._classify_error("timed out"), "timeout")
+        self.assertEqual(snapshot._classify_error("Remote end closed"), "disconnect")
+
+
 if __name__ == "__main__":
     unittest.main()

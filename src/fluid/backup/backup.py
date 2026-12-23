@@ -299,6 +299,9 @@ METHODS = {
 }
 
 
+MIN_BACKUP_BYTES = 64  # Smaller compressed archives are empty dumps, not backups.
+
+
 def run_backup(target: str) -> int:
     load_dotenv()
     fluidlog.step("backup run target=%s", target)
@@ -353,6 +356,12 @@ def run_backup(target: str) -> int:
         fluidlog.step("backup stack=%s method=%s", name, method)
         try:
             archive = fn(name, st, spec, dest, stamp, bcfg)
+            size = archive.stat().st_size
+            if size < MIN_BACKUP_BYTES:
+                archive.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"empty/suspiciously small archive ({size} bytes < {MIN_BACKUP_BYTES})"
+                )
             rotate_keep(dest, name, keep)
             print(f"OK {name} -> {archive}")
             fluidlog.info("backup ok stack=%s archive=%s", name, archive.name)

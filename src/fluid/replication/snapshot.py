@@ -184,6 +184,19 @@ def _upload_file(
     return code, payload if isinstance(payload, dict) else {"error": "bad response"}
 
 
+def _classify_error(detail: str) -> str:
+    low = detail.lower()
+    if "name or service not known" in low or "temporary failure in name resolution" in low:
+        return "dns"
+    if "connection refused" in low:
+        return "refused"
+    if "timed out" in low or "timeout" in low:
+        return "timeout"
+    if "broken pipe" in low or "remote end closed" in low:
+        return "disconnect"
+    return "other"
+
+
 def _notify(title: str, body: str, severity: str, identity: str, op: str) -> None:
     try:
         from fluid.core import notify as fluid_notify
@@ -199,7 +212,12 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
     fluidlog.step("snapshot-push stack=%s dry=%s", stack, dry_run)
     load_root_env()  # deploy secret comes from the Fluid env file, never fluid.jsonc
     cfg = load_fluid_config()
-    st = stack_meta(stack)
+    try:
+        st = stack_meta(stack)
+    except KeyError:
+        print(f"skip {stack}: unknown/removed stack")
+        fluidlog.info("snapshot skip stack=%s reason=unknown_removed", stack)
+        return 0
     identity = current_infra()
     k = int(os.environ.get("FLUID_SUCCESSOR_WINDOW_K") or (cfg.get("sync") or {}).get("successor_window_k") or 1)
 
@@ -318,6 +336,11 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
                 delivered = True
                 fluidlog.info("snapshot uploaded stack=%s peer=%s via=%s:%s files=%s", stack, peer, host, port, len(files))
                 break
+            first_detail = file_errors[0]
+            fluidlog.warning(
+                "snapshot candidate failed stack=%s peer=%s host=%s kind=%s detail=%s",
+                stack, peer, host, _classify_error(first_detail), first_detail[:180],
+            )
             errors.append(f"{host}:{port} {'; '.join(file_errors[:2])}")
         if not delivered:
             failed_peers.append(f"{peer}({'; '.join(errors)[:300]})")
