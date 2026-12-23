@@ -216,6 +216,16 @@ def cmd_place(
     if not _ensure_api():
         return 1
 
+    # Cross-project prerequisite (postgres lives in its own Compose project):
+    # nextcloud-notify-push requires the `postgres` network alias/Database TLS.
+    # Fail closed here rather than emitting an invalid Compose depends_on.
+    if stack == "nextcloud" and not compose_is_up("postgres", running_compose_projects()):
+        print(
+            "FAIL: place nextcloud aborted — prerequisite postgres not running locally (fail-closed)",
+            file=sys.stderr,
+        )
+        return 1
+
     holder = from_peer
     if not holder:
         w = _run_p2p(["where", "--service", stack, "--identity", infra, "--holder-only"], capture=True)

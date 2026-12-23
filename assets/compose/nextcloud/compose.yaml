@@ -132,7 +132,6 @@ services:
     depends_on:
       - nextcloud
       - nextcloud-redis
-      - postgres
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.nextcloud-push.rule=Host(`cloud.kpihx-labs.com`) && PathPrefix(`/push`)"
