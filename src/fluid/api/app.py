@@ -446,11 +446,25 @@ class FluidState:
             changed = bool(added or removed) or any(
                 before_stacks.get(k) != v for k, v in local_stacks.items()
             )
-            if not changed or dry_run:
+            if dry_run:
                 return {
                     "ok": True,
                     "identity": self.identity,
-                    "dry_run": dry_run,
+                    "dry_run": True,
+                    "added": added,
+                    "removed": removed,
+                    "changed": False,
+                    "reload_generation": self.reload_generation,
+                }
+            if not changed:
+                # Idempotent path: still normalize canonical format and host ownership.
+                write_external_stacks(
+                    self.external_stacks_path, {"version": 1, "stacks": local_stacks}
+                )
+                return {
+                    "ok": True,
+                    "identity": self.identity,
+                    "dry_run": False,
                     "added": added,
                     "removed": removed,
                     "changed": False,

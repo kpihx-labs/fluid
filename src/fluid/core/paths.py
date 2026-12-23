@@ -73,6 +73,7 @@ def write_external_stacks(path: Path, data: dict[str, Any]) -> bool:
             cur = path.stat()
             if (st.st_uid, st.st_gid) != (cur.st_uid, cur.st_gid):
                 os.chown(path, st.st_uid, st.st_gid)
+                print(f"fluid config ownership fixed: {path}", file=sys.stderr)
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
