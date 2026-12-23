@@ -8,7 +8,7 @@ import socket
 import subprocess
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from fluid.core import logging as fluidlog
 from fluid.core.db_provision import ensure_mongo_db, ensure_postgres_db
@@ -23,11 +23,40 @@ from fluid.core.paths import (
 
 
 def current_infra() -> str:
-    """Resolve current node identity: FLUID_IDENTITY > Tailscale Self > infras.json > hostname."""
-    if os.environ.get("FLUID_IDENTITY"):
-        return os.environ["FLUID_IDENTITY"].strip()
+    """Resolve node identity to a declared key in assets/infras.json (fail closed).
 
+    Order: FLUID_IDENTITY > Tailscale Self (DNSName, TailscaleIPs, HostName) > hostname.
+    Never returns an unknown identity: a short OS hostname that differs from its
+    infra key (e.g. `pve-debian` vs `node-a`) would compare unequal to
+    lease holders and trigger zombie compose stops.
+    """
     infras = (load_infras().get("infras") or {})
+    declared = sorted(infras)
+
+    def _fail(candidate: str) -> NoReturn:
+        keys = ", ".join(declared) if declared else "none declared"
+        raise RuntimeError(
+            f"cannot resolve a known Fluid identity (got '{candidate}'); "
+            f"set FLUID_IDENTITY to a key declared in assets/infras.json ({keys})"
+        )
+
+    def _match_name(candidate: str) -> str | None:
+        c = candidate.strip().rstrip(".").lower()
+        if not c:
+            return None
+        for name, meta in infras.items():
+            m = meta if isinstance(meta, dict) else {}
+            fields = (name, str(m.get("hostname") or ""), str(m.get("magicdns") or ""))
+            if any(c == f.strip().rstrip(".").lower() for f in fields if f):
+                return name
+        return None
+
+    env_identity = (os.environ.get("FLUID_IDENTITY") or "").strip()
+    if env_identity:
+        if env_identity in infras:
+            return env_identity
+        _fail(env_identity)
+
     if shutil.which("tailscale"):
         r = subprocess.run(
             ["tailscale", "status", "--json"],
@@ -41,26 +70,28 @@ def current_infra() -> str:
 
                 st = json.loads(r.stdout)
                 self_node = st.get("Self") or {}
-                dns_name = (self_node.get("DNSName") or "").rstrip(".")
+                dns_name = (self_node.get("DNSName") or "").strip()
                 host_name = (self_node.get("HostName") or "").strip()
                 ips = set(self_node.get("TailscaleIPs") or [])
                 for name, meta in infras.items():
-                    if dns_name and (meta.get("magicdns") or "").rstrip(".") == dns_name:
+                    m = meta if isinstance(meta, dict) else {}
+                    if dns_name and (m.get("magicdns") or "").rstrip(".").lower() == dns_name.rstrip(".").lower():
                         return name
-                    if ips and ips.intersection(meta.get("tailscale_ips") or []):
+                    if ips and ips.intersection(m.get("tailscale_ips") or []):
                         return name
-                    if host_name and host_name.lower() == name.lower():
-                        return name
-                if host_name:
-                    return host_name
+                for candidate in (dns_name, host_name):
+                    matched = _match_name(candidate)
+                    if matched:
+                        return matched
             except Exception:
                 pass
 
-    hn = socket.gethostname().split(".")[0]
-    for name in infras:
-        if name.lower() == hn.lower():
-            return name
-    return hn
+    hn = socket.gethostname()
+    for candidate in (hn, hn.split(".")[0]):
+        matched = _match_name(candidate)
+        if matched:
+            return matched
+    return _fail(hn.split(".")[0])
 
 
 def tailnet_ip_for(infra: str) -> str:
