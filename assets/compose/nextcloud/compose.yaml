@@ -30,6 +30,7 @@ services:
       # Bind host path (not anonymous/named-only) so Syncthing can mirror the same tree
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
       - ./apache-mpm-prefork.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro
+      - ./opcache-recommended.ini:/usr/local/etc/php/conf.d/zz-kpihx-opcache.ini:ro
     networks:
       - proxy
     depends_on:
