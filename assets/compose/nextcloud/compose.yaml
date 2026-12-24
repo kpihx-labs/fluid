@@ -132,8 +132,7 @@ services:
       - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB:-nextcloud}?sslmode=require
       - DATABASE_PREFIX=oc_
     volumes:
-      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
-      - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro:ro
+      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html:ro
     networks:
       - proxy
     depends_on:
