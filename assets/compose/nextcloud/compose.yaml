@@ -32,7 +32,8 @@ services:
       - ./apache-mpm-prefork.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro
       - ./opcache-recommended.ini:/usr/local/etc/php/conf.d/zz-kpihx-opcache.ini:ro
       - ./service-worker.js:/var/www/html/apps/notifications/js/service-worker.js:ro
-      - ./assetlinks.json:/var/www/html/.well-known/assetlinks.json:ro
+      - ./assetlinks.json:/etc/apache2/assetlinks.json:ro
+      - ./apache-assetlinks.conf:/etc/apache2/conf-enabled/zz-assetlinks.conf:ro
       - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro
       - ./hooks/before-starting/10-webpush.sh:/docker-entrypoint-hooks.d/before-starting/10-webpush.sh:ro
       - ./hooks/before-starting/20-system-tuning.sh:/docker-entrypoint-hooks.d/before-starting/20-system-tuning.sh:ro
