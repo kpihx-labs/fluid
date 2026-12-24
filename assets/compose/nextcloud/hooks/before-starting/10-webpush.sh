@@ -9,8 +9,9 @@ run_occ() {
   fi
 }
 
-# Enable native WebPush (including browser & PWA clients) idempotently on every start.
+# Enable native WebPush (including browser & PWA clients) and mail_notifier idempotently on every start.
 if run_occ status --output=json 2>/dev/null | grep -q '"installed":true'; then
   run_occ config:app:set notifications webpush_enabled --value=yes >/dev/null
   run_occ config:app:set notifications webpush_browsers_enabled --value=yes >/dev/null
+  run_occ app:enable mail_notifier >/dev/null 2>&1 || true
 fi

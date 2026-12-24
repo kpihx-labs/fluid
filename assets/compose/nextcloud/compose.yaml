@@ -31,6 +31,8 @@ services:
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
       - ./apache-mpm-prefork.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro
       - ./opcache-recommended.ini:/usr/local/etc/php/conf.d/zz-kpihx-opcache.ini:ro
+      - ./service-worker.js:/var/www/html/apps/notifications/js/service-worker.js:ro
+      - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro
       - ./hooks/before-starting/10-webpush.sh:/docker-entrypoint-hooks.d/before-starting/10-webpush.sh:ro
       - ./hooks/before-starting/20-system-tuning.sh:/docker-entrypoint-hooks.d/before-starting/20-system-tuning.sh:ro
     networks:
@@ -57,6 +59,7 @@ services:
       weight: 100
     volumes:
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
+      - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro
     networks:
       - proxy
     depends_on:
@@ -129,7 +132,8 @@ services:
       - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB:-nextcloud}?sslmode=require
       - DATABASE_PREFIX=oc_
     volumes:
-      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html:ro
+      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
+      - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro:ro
     networks:
       - proxy
     depends_on:
