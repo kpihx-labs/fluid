@@ -5,10 +5,13 @@
     <name>Mail Notifier</name>
     <summary>Emit Nextcloud notifications and WebPush alerts on new incoming emails</summary>
     <description>Listens to OCA\Mail\Events\NewMessageReceivedEvent and emits standard Nextcloud notifications so new emails appear in the notification bell and trigger WebPush alerts.</description>
-    <version>1.0.0</version>
+    <version>1.0.1</version>
     <licence>agpl</licence>
     <author>Fluid</author>
     <namespace>MailNotifier</namespace>
+    <types>
+        <logging/>
+    </types>
     <category>integration</category>
     <dependencies>
         <nextcloud min-version="28" max-version="36"/>
