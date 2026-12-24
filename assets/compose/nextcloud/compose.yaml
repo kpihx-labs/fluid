@@ -31,6 +31,8 @@ services:
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
       - ./apache-mpm-prefork.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro
       - ./opcache-recommended.ini:/usr/local/etc/php/conf.d/zz-kpihx-opcache.ini:ro
+      - ./hooks/before-starting/10-webpush.sh:/docker-entrypoint-hooks.d/before-starting/10-webpush.sh:ro
+      - ./hooks/before-starting/20-system-tuning.sh:/docker-entrypoint-hooks.d/before-starting/20-system-tuning.sh:ro
     networks:
       - proxy
     depends_on:
