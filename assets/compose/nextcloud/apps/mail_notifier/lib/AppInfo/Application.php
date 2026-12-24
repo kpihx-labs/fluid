@@ -19,12 +19,10 @@ class Application extends App implements IBootstrap {
 	}
 
 	public function register(IRegistrationContext $context): void {
-		if (class_exists('OCA\\Mail\\Events\\NewMessageReceivedEvent')) {
-			$context->registerEventListener(
-				'OCA\\Mail\\Events\\NewMessageReceivedEvent',
-				NewMailNotificationListener::class
-			);
-		}
+		$context->registerEventListener(
+			'OCA\\Mail\\Events\\NewMessageReceivedEvent',
+			NewMailNotificationListener::class
+		);
 		$context->registerNotifierService(MailNotifier::class);
 	}
 
