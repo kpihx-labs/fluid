@@ -17,4 +17,7 @@ if run_occ status --output=json 2>/dev/null | grep -q '"installed":true'; then
   run_occ config:system:set default_phone_region --value="$PHONE_REGION" >/dev/null
   run_occ config:system:set maintenance_window_start --type=integer --value="$MAINT_WINDOW" >/dev/null
   run_occ config:system:set app.mail.background-sync-interval --type=integer --value="$MAIL_SYNC_INTERVAL" >/dev/null
+  if [ -d /var/www/html/custom_apps/calendar_labels ]; then
+    run_occ app:enable calendar_labels >/dev/null 2>&1 || true
+  fi
 fi

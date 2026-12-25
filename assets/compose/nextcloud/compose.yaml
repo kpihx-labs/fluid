@@ -35,6 +35,7 @@ services:
       - ./assetlinks.json:/etc/apache2/assetlinks.json:ro
       - ./apache-assetlinks.conf:/etc/apache2/conf-enabled/zz-assetlinks.conf:ro
       - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro
+      - ./apps/calendar_labels:/var/www/html/custom_apps/calendar_labels:ro
       - ./hooks/before-starting/10-webpush.sh:/docker-entrypoint-hooks.d/before-starting/10-webpush.sh:ro
       - ./hooks/before-starting/20-system-tuning.sh:/docker-entrypoint-hooks.d/before-starting/20-system-tuning.sh:ro
     networks:
@@ -62,6 +63,7 @@ services:
     volumes:
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
       - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro
+      - ./apps/calendar_labels:/var/www/html/custom_apps/calendar_labels:ro
     networks:
       - proxy
     depends_on:
