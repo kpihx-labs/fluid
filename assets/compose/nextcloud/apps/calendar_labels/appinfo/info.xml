@@ -3,9 +3,9 @@
       xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
     <id>calendar_labels</id>
     <name>Calendar Labels</name>
-    <summary>Hierarchical nested label tree, live filtering, chronological agenda drawer, and smart event creator inside Nextcloud Calendar</summary>
-    <description>Injects a native Vaultwarden-style nested label sidebar into Nextcloud Calendar using CalDAV, supporting hierarchical [Domain][SubDomain] and slash paths, multi-label AND/OR filtering, a chronological agenda drawer with date jumping, and a smart label-aware event creator.</description>
-    <version>1.0.0</version>
+    <summary>Hierarchical nested label tree, native chronological list view, detail/edit panel, and smart creator for Nextcloud Calendar &amp; Tasks</summary>
+    <description>Injects a Vaultwarden-style nested label sidebar into Nextcloud Calendar (VEVENT) and Tasks (VTODO) via CalDAV. Clicking any label switches the main pane into a clean, contiguous chronological list view with an interactive detail/edit sidebar and a smart label-aware creator.</description>
+    <version>2.0.0</version>
     <licence>agpl</licence>
     <author>Fluid</author>
     <namespace>CalendarLabels</namespace>

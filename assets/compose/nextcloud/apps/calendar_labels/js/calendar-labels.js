@@ -2,7 +2,7 @@
   'use strict';
 
   /* =========================================================================
-   * 1. Pure Core Logic (exported for unit tests, 100% browser/Node agnostic)
+   * 1. Pure Core Logic (VEVENT + VTODO, exported for Node/Bun unit tests)
    * ========================================================================= */
 
   const DEFAULT_SETTINGS = {
@@ -15,16 +15,10 @@
     filterMode: 'OR', // 'OR' | 'AND'
   };
 
-  /**
-   * Unfold RFC 5545 folded lines (CRLF/LF followed by space or tab).
-   */
   function unfoldIcs(icsText) {
     return String(icsText || '').replace(/\r?\n[ \t]/g, '');
   }
 
-  /**
-   * Unescape RFC 5545 TEXT values.
-   */
   function unescapeIcsText(val) {
     return String(val || '')
       .replace(/\\n/gi, '\n')
@@ -33,9 +27,6 @@
       .replace(/\\\\/g, '\\');
   }
 
-  /**
-   * Escape RFC 5545 TEXT values.
-   */
   function escapeIcsText(val) {
     return String(val || '')
       .replace(/\\/g, '\\\\')
@@ -44,9 +35,6 @@
       .replace(/\r?\n/g, '\\n');
   }
 
-  /**
-   * Parse an ICS date/datetime string into a JS Date + metadata.
-   */
   function parseIcsDate(raw) {
     if (!raw) return null;
     const clean = raw.trim();
@@ -56,6 +44,7 @@
         date: new Date(Number(mDate[1]), Number(mDate[2]) - 1, Number(mDate[3]), 0, 0, 0),
         allDay: true,
         isoDate: `${mDate[1]}-${mDate[2]}-${mDate[3]}`,
+        timeStr: '',
       };
     }
     const mDT = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/.exec(clean);
@@ -67,22 +56,30 @@
       const mi = Number(mDT[5]);
       const s = Number(mDT[6]);
       const dt = mDT[7] === 'Z' ? new Date(Date.UTC(y, mo, d, h, mi, s)) : new Date(y, mo, d, h, mi, s);
+      const pad = (n) => String(n).padStart(2, '0');
       return {
         date: dt,
         allDay: false,
-        isoDate: `${mDT[1]}-${mDT[2]}-${mDT[3]}`,
+        isoDate: `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`,
+        timeStr: `${pad(dt.getHours())}:${pad(dt.getMinutes())}`,
       };
     }
     return null;
   }
 
   /**
-   * Extract VEVENT objects from raw ICS text.
+   * Parse VEVENT or VTODO blocks from raw ICS text.
+   * @param {string} icsText
+   * @param {object} meta - calendar metadata { id, name, color, href, calendarHref }
+   * @param {'VEVENT'|'VTODO'} componentType
    */
-  function parseIcsEvents(icsText, calendarMeta) {
+  function parseIcsItems(icsText, meta, componentType) {
+    const comp = componentType === 'VTODO' ? 'VTODO' : 'VEVENT';
     const unfolded = unfoldIcs(icsText);
-    const events = [];
-    const blocks = unfolded.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g) || [];
+    const items = [];
+    const blockRe = new RegExp(`BEGIN:${comp}[\\s\\S]*?END:${comp}`, 'g');
+    const blocks = unfolded.match(blockRe) || [];
+
     for (const block of blocks) {
       const lines = block.split(/\r?\n/);
       let uid = '';
@@ -90,7 +87,11 @@
       let description = '';
       let dtstartRaw = '';
       let dtendRaw = '';
+      let dueRaw = '';
+      let status = comp === 'VTODO' ? 'NEEDS-ACTION' : 'CONFIRMED';
+      let priority = 0;
       const categories = [];
+      const reminders = [];
       let inAlarm = false;
 
       for (const line of lines) {
@@ -102,7 +103,6 @@
           inAlarm = false;
           continue;
         }
-        if (inAlarm) continue;
 
         const colonIdx = line.indexOf(':');
         if (colonIdx === -1) continue;
@@ -110,11 +110,19 @@
         const value = line.slice(colonIdx + 1);
         const propName = propPart.split(';')[0].toUpperCase();
 
+        if (inAlarm) {
+          if (propName === 'TRIGGER') reminders.push(value.trim());
+          continue;
+        }
+
         if (propName === 'UID') uid = value.trim();
         else if (propName === 'SUMMARY') summary = unescapeIcsText(value);
         else if (propName === 'DESCRIPTION') description = unescapeIcsText(value);
         else if (propName === 'DTSTART') dtstartRaw = value.trim();
         else if (propName === 'DTEND') dtendRaw = value.trim();
+        else if (propName === 'DUE') dueRaw = value.trim();
+        else if (propName === 'STATUS') status = value.trim().toUpperCase();
+        else if (propName === 'PRIORITY') priority = Number(value.trim()) || 0;
         else if (propName === 'CATEGORIES') {
           for (const c of value.split(',')) {
             const trimmed = unescapeIcsText(c).trim();
@@ -125,37 +133,49 @@
 
       const start = parseIcsDate(dtstartRaw);
       const end = parseIcsDate(dtendRaw);
-      events.push({
-        uid: uid || `${summary}-${dtstartRaw}`,
+      const due = parseIcsDate(dueRaw);
+      const primaryDate = comp === 'VTODO' ? (due || start) : start;
+
+      items.push({
+        kind: comp,
+        uid: uid || `${summary}-${dtstartRaw || dueRaw}`,
         summary,
         description,
         start: start ? start.date : null,
         end: end ? end.date : null,
-        allDay: start ? start.allDay : false,
-        isoDate: start ? start.isoDate : '',
+        due: due ? due.date : null,
+        primaryDate: primaryDate ? primaryDate.date : null,
+        allDay: primaryDate ? primaryDate.allDay : false,
+        isoDate: primaryDate ? primaryDate.isoDate : '',
+        startTimeStr: start ? start.timeStr : '',
+        endTimeStr: end ? end.timeStr : '',
+        dueTimeStr: due ? due.timeStr : '',
+        status,
+        completed: status === 'COMPLETED',
+        priority,
         categories,
-        calendarId: calendarMeta ? calendarMeta.id : '',
-        calendarName: calendarMeta ? calendarMeta.name : '',
-        calendarColor: calendarMeta ? calendarMeta.color : '#0082c9',
-        href: calendarMeta ? calendarMeta.href || '' : '',
+        reminders,
+        rawIcs: icsText,
+        calendarId: meta ? meta.id : '',
+        calendarName: meta ? meta.name : '',
+        calendarColor: meta ? meta.color : '#0082c9',
+        calendarHref: meta ? meta.calendarHref || '' : '',
+        href: meta ? meta.href || '' : '',
       });
     }
-    return events;
+    return items;
   }
 
-  /**
-   * Parse labels from an event's SUMMARY and CATEGORIES into:
-   * - paths: array of hierarchical paths (e.g. [['Academic', 'X', '3A']])
-   * - crossTags: cross-cutting tags (e.g. ['Deadline'])
-   * - flatTags: set of all leaf/segment tokens
-   * - cleanTitle: summary without leading [Bracket] prefixes
-   */
-  function parseEventLabels(event, crossCuttingTags) {
-    const crossSet = new Set((crossCuttingTags || DEFAULT_SETTINGS.crossCuttingTags).map((t) => t.toLowerCase()));
-    const summary = String((event && event.summary) || '');
-    const categories = Array.isArray(event && event.categories) ? event.categories : [];
+  // Backward-compatible alias
+  function parseIcsEvents(icsText, meta) {
+    return parseIcsItems(icsText, meta, 'VEVENT');
+  }
 
-    // 1. Extract leading consecutive [Bracket] prefixes from SUMMARY
+  function parseEventLabels(item, crossCuttingTags) {
+    const crossSet = new Set((crossCuttingTags || DEFAULT_SETTINGS.crossCuttingTags).map((t) => t.toLowerCase()));
+    const summary = String((item && item.summary) || '');
+    const categories = Array.isArray(item && item.categories) ? item.categories : [];
+
     const bracketTokens = [];
     const leadingMatch = /^(\s*\[[^\]]+\])+/.exec(summary);
     let cleanTitle = summary;
@@ -181,11 +201,8 @@
     }
 
     const paths = [];
-    if (hierarchyTokens.length > 0) {
-      paths.push(hierarchyTokens);
-    }
+    if (hierarchyTokens.length > 0) paths.push(hierarchyTokens);
 
-    // 2. Also inspect CATEGORIES for slash-separated paths (e.g., "Academic/X/3A") or standalone tags
     const seenPathKeys = new Set(paths.map((p) => p.join('/').toLowerCase()));
     const flatInBrackets = new Set(bracketTokens.map((t) => t.toLowerCase()));
 
@@ -200,9 +217,7 @@
           seenPathKeys.add(key);
         }
       } else if (crossSet.has(cat.toLowerCase())) {
-        if (!crossTags.some((t) => t.toLowerCase() === cat.toLowerCase())) {
-          crossTags.push(cat);
-        }
+        if (!crossTags.some((t) => t.toLowerCase() === cat.toLowerCase())) crossTags.push(cat);
       } else if (!flatInBrackets.has(cat.toLowerCase())) {
         const key = cat.toLowerCase();
         if (!seenPathKeys.has(key)) {
@@ -212,7 +227,6 @@
       }
     }
 
-    // Build all ancestor path keys for fast matching (e.g. "Academic", "Academic/X", "Academic/X/3A")
     const matchKeys = new Set();
     for (const p of paths) {
       let acc = '';
@@ -235,24 +249,20 @@
     };
   }
 
-  /**
-   * Build a Vaultwarden-style nested tree + cross-cutting tags list from parsed events.
-   */
-  function buildLabelTree(events, crossCuttingTags) {
+  function buildLabelTree(items, crossCuttingTags) {
     const rootChildren = new Map();
     const crossCounts = new Map();
     let untaggedCount = 0;
 
-    for (const ev of events) {
-      const parsed = ev._labels || parseEventLabels(ev, crossCuttingTags);
-      ev._labels = parsed;
+    for (const item of items) {
+      const parsed = item._labels || parseEventLabels(item, crossCuttingTags);
+      item._labels = parsed;
 
       if (parsed.untagged) {
         untaggedCount += 1;
         continue;
       }
 
-      // Deduplicate event contribution per node
       const touchedNodes = new Set();
       for (const path of parsed.paths) {
         let levelMap = rootChildren;
@@ -276,18 +286,14 @@
             node.totalCount += 1;
             touchedNodes.add(node.key);
           }
-          if (i === path.length - 1) {
-            node.directCount += 1;
-          }
+          if (i === path.length - 1) node.directCount += 1;
           levelMap = node.childrenMap;
         }
       }
 
       for (const ct of parsed.crossTags) {
         const k = ct.toLowerCase();
-        if (!crossCounts.has(k)) {
-          crossCounts.set(k, { name: ct, key: `@tag:${k}`, count: 0 });
-        }
+        if (!crossCounts.has(k)) crossCounts.set(k, { name: ct, key: `@tag:${k}`, count: 0 });
         crossCounts.get(k).count += 1;
       }
     }
@@ -309,31 +315,27 @@
       nodes: finalize(rootChildren),
       crossTags: Array.from(crossCounts.values()).sort((a, b) => a.name.localeCompare(b.name)),
       untaggedCount,
-      totalEvents: events.length,
+      totalEvents: items.length,
     };
   }
 
-  /**
-   * Filter events by selected keys (supporting OR / AND modes and '@untagged').
-   */
-  function filterEvents(events, selectedKeys, mode) {
-    if (!selectedKeys || selectedKeys.length === 0) return events;
+  function filterEvents(items, selectedKeys, mode) {
+    if (!selectedKeys || selectedKeys.length === 0) return items;
     const keys = selectedKeys.map((k) => k.toLowerCase());
     const useAnd = mode === 'AND';
-
-    return events.filter((ev) => {
-      const parsed = ev._labels || parseEventLabels(ev);
-      const matchesOne = (k) => {
-        if (k === '@untagged') return parsed.untagged;
-        return parsed.matchKeys.has(k);
-      };
+    return items.filter((item) => {
+      const parsed = item._labels || parseEventLabels(item);
+      const matchesOne = (k) => (k === '@untagged' ? parsed.untagged : parsed.matchKeys.has(k));
       return useAnd ? keys.every(matchesOne) : keys.some(matchesOne);
     });
   }
 
-  /**
-   * Build a standard RFC 5545 VEVENT ICS payload from structured inputs.
-   */
+  function makeDtstamp() {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+  }
+
   function buildIcsEvent(opts) {
     const labels = Array.isArray(opts.labels) ? opts.labels.filter(Boolean) : [];
     const isDeadline = Boolean(opts.isDeadline);
@@ -355,10 +357,9 @@
 
     const host = opts.uidDomain || 'calendar.local';
     const uid = opts.uid || `${slug}-${dateStr}@${host}`;
-    const now = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    const dtstamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+    const dtstamp = makeDtstamp();
 
+    const pad = (n) => String(n).padStart(2, '0');
     let dtstartLine;
     let dtendLine;
     if (opts.allDay) {
@@ -395,13 +396,7 @@
     lines.push('STATUS:CONFIRMED');
 
     for (const trig of reminders) {
-      lines.push(
-        'BEGIN:VALARM',
-        'ACTION:DISPLAY',
-        'DESCRIPTION:Reminder',
-        `TRIGGER:${trig}`,
-        'END:VALARM'
-      );
+      lines.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Reminder', `TRIGGER:${trig}`, 'END:VALARM');
     }
 
     lines.push('END:VEVENT', 'END:VCALENDAR');
@@ -413,9 +408,71 @@
     };
   }
 
-  /**
-   * Deterministic pleasant color from a label name.
-   */
+  function buildIcsTodo(opts) {
+    const labels = Array.isArray(opts.labels) ? opts.labels.filter(Boolean) : [];
+    const isDeadline = Boolean(opts.isDeadline);
+    const allTokens = isDeadline ? ['Deadline', ...labels.filter((l) => l.toLowerCase() !== 'deadline')] : labels;
+    const prefix = allTokens.map((t) => `[${t}]`).join('');
+    const rawTitle = String(opts.title || '').trim();
+    const summary = prefix ? `${prefix} ${rawTitle}`.trim() : rawTitle;
+
+    const dateStr = String(opts.date || '').replace(/-/g, '');
+    const dueTime = String(opts.dueTime || opts.startTime || DEFAULT_SETTINGS.defaultStartTime).replace(/:/g, '');
+    const tz = opts.timezone || DEFAULT_SETTINGS.timezone;
+
+    const slug = (allTokens.join('-') + '-' + rawTitle)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'task';
+
+    const host = opts.uidDomain || 'calendar.local';
+    const dtstamp = makeDtstamp();
+    const uid = opts.uid || `${slug}-${dateStr || dtstamp.slice(0, 8)}@${host}`;
+    const status = opts.completed ? 'COMPLETED' : (opts.status || 'NEEDS-ACTION');
+    const priority = Number(opts.priority) || 0;
+    const categories = opts.syncCategories !== false ? allTokens : [];
+    const reminders = Array.isArray(opts.reminders) ? opts.reminders.filter(Boolean) : [];
+
+    const lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//CalendarLabels//Nextcloud CalDAV//EN',
+      'BEGIN:VTODO',
+      `UID:${uid}`,
+      `DTSTAMP:${dtstamp}`,
+      `SUMMARY:${escapeIcsText(summary)}`,
+      `STATUS:${status}`,
+    ];
+
+    if (dateStr) {
+      lines.push(`DUE;TZID=${tz}:${dateStr}T${dueTime}00`);
+    }
+    if (status === 'COMPLETED') {
+      lines.push(`COMPLETED:${dtstamp}`, 'PERCENT-COMPLETE:100');
+    }
+    if (priority > 0) {
+      lines.push(`PRIORITY:${priority}`);
+    }
+    if (opts.description && String(opts.description).trim()) {
+      lines.push(`DESCRIPTION:${escapeIcsText(String(opts.description).trim())}`);
+    }
+    if (categories.length > 0) {
+      lines.push(`CATEGORIES:${categories.map(escapeIcsText).join(',')}`);
+    }
+    for (const trig of reminders) {
+      lines.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Reminder', `TRIGGER:${trig}`, 'END:VALARM');
+    }
+
+    lines.push('END:VTODO', 'END:VCALENDAR');
+    return {
+      uid,
+      filename: `${slug}-${dateStr || 'todo'}.ics`,
+      summary,
+      ics: lines.join('\r\n') + '\r\n',
+    };
+  }
+
   function colorForLabel(name) {
     if (String(name).toLowerCase() === 'deadline') return '#d93025';
     const palette = [
@@ -424,39 +481,33 @@
     ];
     let h = 0;
     const s = String(name || '');
-    for (let i = 0; i < s.length; i++) {
-      h = (h * 31 + s.charCodeAt(i)) >>> 0;
-    }
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
     return palette[h % palette.length];
   }
 
-  // Export pure helpers for unit testing in Node/Bun
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       DEFAULT_SETTINGS,
+      parseIcsItems,
       parseIcsEvents,
       parseEventLabels,
       buildLabelTree,
       filterEvents,
       buildIcsEvent,
+      buildIcsTodo,
       colorForLabel,
     };
   }
 
-  // Stop here when loaded in a non-browser test environment
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return;
-  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
   /* =========================================================================
-   * 2. Browser State & Settings Persistence
+   * 2. App Mode Detection & Persistent State
    * ========================================================================= */
 
-  const STORAGE_KEYS = {
-    settings: 'cl_settings_v1',
-    expanded: 'cl_expanded_v1',
-    selected: 'cl_selected_v1',
-  };
+  const IS_TASKS = window.location.pathname.includes('/apps/tasks');
+  const COMPONENT_TYPE = IS_TASKS ? 'VTODO' : 'VEVENT';
+  const STORAGE_PREFIX = IS_TASKS ? 'cl_tasks_v2_' : 'cl_cal_v2_';
 
   function loadJson(key, fallback) {
     try {
@@ -470,35 +521,35 @@
   function saveJson(key, val) {
     try {
       window.localStorage.setItem(key, JSON.stringify(val));
-    } catch (_) {
-      // ignore storage quota errors
-    }
+    } catch (_) {}
   }
 
   const state = {
-    settings: Object.assign({}, DEFAULT_SETTINGS, loadJson(STORAGE_KEYS.settings, {})),
-    expanded: new Set(loadJson(STORAGE_KEYS.expanded, [])),
-    selected: loadJson(STORAGE_KEYS.selected, []),
+    settings: Object.assign({}, DEFAULT_SETTINGS, loadJson('cl_settings_v1', {})),
+    expanded: new Set(loadJson(`${STORAGE_PREFIX}expanded`, [])),
+    selected: loadJson(`${STORAGE_PREFIX}selected`, []),
     searchQuery: '',
+    listSearchQuery: '',
     calendars: [],
-    events: [],
+    items: [],
     tree: { nodes: [], crossTags: [], untaggedCount: 0, totalEvents: 0 },
     loading: false,
-    drawerOpen: false,
-    drawerTab: 'upcoming', // 'upcoming' | 'all' | 'past'
     sectionCollapsed: false,
+    listTab: IS_TASKS ? 'open' : 'upcoming', // Calendar: upcoming|all|past ; Tasks: open|all|completed
+    activeItemUid: null,
+    editMode: false,
   };
 
   function persistExpanded() {
-    saveJson(STORAGE_KEYS.expanded, Array.from(state.expanded));
+    saveJson(`${STORAGE_PREFIX}expanded`, Array.from(state.expanded));
   }
 
   function persistSelected() {
-    saveJson(STORAGE_KEYS.selected, state.selected);
+    saveJson(`${STORAGE_PREFIX}selected`, state.selected);
   }
 
   function persistSettings() {
-    saveJson(STORAGE_KEYS.settings, state.settings);
+    saveJson('cl_settings_v1', state.settings);
   }
 
   function showToast(msg) {
@@ -512,7 +563,7 @@
   }
 
   /* =========================================================================
-   * 3. Authenticated CalDAV Client (uses browser Nextcloud session)
+   * 3. Authenticated CalDAV Client (VEVENT & VTODO)
    * ========================================================================= */
 
   function getCurrentUser() {
@@ -535,12 +586,7 @@
   }
 
   async function davFetch(url, options) {
-    const headers = Object.assign(
-      {
-        requesttoken: getRequestToken(),
-      },
-      (options && options.headers) || {}
-    );
+    const headers = Object.assign({ requesttoken: getRequestToken() }, (options && options.headers) || {});
     return window.fetch(url, Object.assign({ credentials: 'same-origin' }, options, { headers }));
   }
 
@@ -574,13 +620,12 @@
       const hrefEl = r.getElementsByTagNameNS('DAV:', 'href')[0];
       if (!hrefEl) continue;
       const href = hrefEl.textContent.trim();
-      // Skip root, inbox, outbox, trashbin
       if (href.endsWith(`/calendars/${encodeURIComponent(getCurrentUser())}/`)) continue;
       if (/\/(inbox|outbox|trashbin)\/?$/i.test(href)) continue;
 
       const compEls = Array.from(r.getElementsByTagNameNS('urn:ietf:params:xml:ns:caldav', 'comp'));
-      const supportsVevent = compEls.some((el) => (el.getAttribute('name') || '').toUpperCase() === 'VEVENT');
-      if (!supportsVevent) continue;
+      const supportsTarget = compEls.some((el) => (el.getAttribute('name') || '').toUpperCase() === COMPONENT_TYPE);
+      if (!supportsTarget) continue;
 
       const nameEl = r.getElementsByTagNameNS('DAV:', 'displayname')[0];
       const colorEl = r.getElementsByTagNameNS('http://apple.com/ns/ical/', 'calendar-color')[0];
@@ -595,7 +640,7 @@
     return calendars;
   }
 
-  async function fetchCalendarEvents(cal) {
+  async function fetchCollectionItems(cal) {
     const body = `<?xml version="1.0" encoding="utf-8" ?>
       <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
         <d:prop>
@@ -604,7 +649,7 @@
         </d:prop>
         <c:filter>
           <c:comp-filter name="VCALENDAR">
-            <c:comp-filter name="VEVENT"/>
+            <c:comp-filter name="${COMPONENT_TYPE}"/>
           </c:comp-filter>
         </c:filter>
       </c:calendar-query>`;
@@ -625,110 +670,86 @@
       const hrefEl = r.getElementsByTagNameNS('DAV:', 'href')[0];
       const dataEl = r.getElementsByTagNameNS('urn:ietf:params:xml:ns:caldav', 'calendar-data')[0];
       if (!dataEl || !dataEl.textContent) continue;
-      const meta = Object.assign({}, cal, { href: hrefEl ? hrefEl.textContent.trim() : cal.href });
-      const parsed = parseIcsEvents(dataEl.textContent, meta);
-      for (const ev of parsed) {
-        ev._labels = parseEventLabels(ev, state.settings.crossCuttingTags);
-        all.push(ev);
+      const meta = Object.assign({}, cal, {
+        calendarHref: cal.href,
+        href: hrefEl ? hrefEl.textContent.trim() : cal.href,
+      });
+      const parsed = parseIcsItems(dataEl.textContent, meta, COMPONENT_TYPE);
+      for (const item of parsed) {
+        item._labels = parseEventLabels(item, state.settings.crossCuttingTags);
+        all.push(item);
       }
     }
     return all;
   }
 
-  async function syncAllEvents() {
+  async function syncAllItems() {
     if (state.loading) return;
     state.loading = true;
     renderSidebar();
     try {
       const calendars = await discoverCalendars();
       state.calendars = calendars;
-      const chunks = await Promise.all(calendars.map((c) => fetchCalendarEvents(c).catch(() => [])));
+      const chunks = await Promise.all(calendars.map((c) => fetchCollectionItems(c).catch(() => [])));
       const merged = [];
       for (const arr of chunks) merged.push(...arr);
       merged.sort((a, b) => {
-        const ta = a.start ? a.start.getTime() : 0;
-        const tb = b.start ? b.start.getTime() : 0;
-        return ta - tb;
+        const ta = a.primaryDate ? a.primaryDate.getTime() : Number.MAX_SAFE_INTEGER;
+        const tb = b.primaryDate ? b.primaryDate.getTime() : Number.MAX_SAFE_INTEGER;
+        if (ta !== tb) return ta - tb;
+        return (a.summary || '').localeCompare(b.summary || '');
       });
-      state.events = merged;
+      state.items = merged;
       state.tree = buildLabelTree(merged, state.settings.crossCuttingTags);
     } catch (err) {
       console.error('[calendar_labels] CalDAV sync failed:', err);
     } finally {
       state.loading = false;
       renderSidebar();
-      applyCalendarFilter();
-      if (state.drawerOpen) renderAgendaDrawer();
+      renderMainPane();
     }
   }
 
-  async function createEventViaCalDav(calendarHref, payload) {
-    const base = calendarHref.endsWith('/') ? calendarHref : `${calendarHref}/`;
-    const url = `${base}${payload.filename}`;
-    const res = await davFetch(url, {
+  async function putItemCalDav(targetUrl, icsBody) {
+    const res = await davFetch(targetUrl, {
       method: 'PUT',
       headers: { 'Content-Type': 'text/calendar; charset=utf-8' },
-      body: payload.ics,
+      body: icsBody,
     });
-    if (!res.ok) {
-      throw new Error(`CalDAV PUT failed (${res.status})`);
-    }
-    return url;
+    if (!res.ok) throw new Error(`CalDAV PUT failed (${res.status})`);
+    return targetUrl;
+  }
+
+  async function deleteItemCalDav(targetUrl) {
+    const res = await davFetch(targetUrl, { method: 'DELETE' });
+    if (!res.ok) throw new Error(`CalDAV DELETE failed (${res.status})`);
+  }
+
+  async function toggleTaskCompleted(item) {
+    if (!item || !item.href) return;
+    const labels = item._labels && item._labels.paths[0] ? item._labels.paths[0] : [];
+    const isDeadline = item._labels ? item._labels.crossTags.some((t) => t.toLowerCase() === 'deadline') : false;
+    const payload = buildIcsTodo({
+      uid: item.uid,
+      labels,
+      isDeadline,
+      title: item._labels ? item._labels.cleanTitle : item.summary,
+      date: item.isoDate || '',
+      dueTime: item.dueTimeStr || state.settings.defaultStartTime,
+      timezone: state.settings.timezone,
+      completed: !item.completed,
+      priority: item.priority,
+      description: item.description,
+      reminders: item.reminders,
+      syncCategories: state.settings.syncCategoriesFromBrackets,
+    });
+    await putItemCalDav(item.href, payload.ics);
+    showToast(!item.completed ? 'Task completed' : 'Task reopened');
+    await syncAllItems();
   }
 
   /* =========================================================================
-   * 4. FullCalendar Live DOM Filter & Navigation
-   * ========================================================================= */
-
-  function getFilteredEvents() {
-    return filterEvents(state.events, state.selected, state.settings.filterMode);
-  }
-
-  function applyCalendarFilter() {
-    const fcEvents = document.querySelectorAll('.fc-event, .fc-list-event');
-    if (state.selected.length === 0) {
-      fcEvents.forEach((el) => el.classList.remove('cl-fc-hidden'));
-      renderFilterBanner();
-      return;
-    }
-
-    const matching = getFilteredEvents();
-    const matchingTitles = new Set(matching.map((e) => (e.summary || '').trim().toLowerCase()));
-
-    fcEvents.forEach((el) => {
-      const titleEl = el.querySelector('.fc-event-title, .fc-list-event-title, .fc-title');
-      const txt = ((titleEl ? titleEl.textContent : el.textContent) || '').trim().toLowerCase();
-      // Match either exact summary or substring match against known filtered summaries
-      let matched = matchingTitles.has(txt);
-      if (!matched && txt) {
-        for (const mt of matchingTitles) {
-          if (mt && (mt.includes(txt) || txt.includes(mt))) {
-            matched = true;
-            break;
-          }
-        }
-      }
-      el.classList.toggle('cl-fc-hidden', !matched);
-    });
-
-    renderFilterBanner();
-  }
-
-  function jumpToCalendarDate(isoDate) {
-    if (!isoDate) return;
-    const webroot = (window.OC && window.OC.webroot) || '';
-    // Nextcloud Calendar uses hash/path routes like /apps/calendar/dayGridMonth/2027-02-02
-    const currentPath = window.location.pathname;
-    const m = /^(\/[^/]*\/apps\/calendar|\/apps\/calendar)\/([^/]+)/.exec(currentPath);
-    const view = (m && m[2] && !/^\d{4}-/.test(m[2])) ? m[2] : 'dayGridMonth';
-    const targetUrl = `${webroot}/apps/calendar/${view}/${isoDate}`;
-    if (window.location.pathname !== targetUrl) {
-      window.location.href = targetUrl;
-    }
-  }
-
-  /* =========================================================================
-   * 5. Sidebar Tree Renderer (Vaultwarden-style inside .app-navigation-list)
+   * 4. Sidebar Nested Tree (Vaultwarden-style)
    * ========================================================================= */
 
   function collectAllPaths(nodes, out) {
@@ -754,10 +775,11 @@
       if (idx >= 0 && state.selected.length === 1) state.selected = [];
       else state.selected = [key];
     }
+    state.activeItemUid = null;
+    state.editMode = false;
     persistSelected();
     renderSidebar();
-    applyCalendarFilter();
-    if (state.drawerOpen) renderAgendaDrawer();
+    renderMainPane();
   }
 
   function renderTreeNodes(nodes, container) {
@@ -803,7 +825,7 @@
       quickAdd.type = 'button';
       quickAdd.className = 'cl-node-quickadd';
       quickAdd.textContent = '+';
-      quickAdd.title = `New event in [${node.path.split('/').join('][')}]`;
+      quickAdd.title = `New ${IS_TASKS ? 'task' : 'event'} in [${node.path.split('/').join('][')}]`;
       quickAdd.addEventListener('click', (e) => {
         e.stopPropagation();
         openCreateModal({ labels: node.path.split('/') });
@@ -822,7 +844,6 @@
         renderTreeNodes(node.children, subUl);
         li.appendChild(subUl);
       }
-
       container.appendChild(li);
     }
   }
@@ -844,7 +865,6 @@
 
     section.innerHTML = '';
 
-    // Header
     const header = document.createElement('div');
     header.className = 'cl-header';
 
@@ -862,27 +882,16 @@
     const btnAdd = document.createElement('button');
     btnAdd.type = 'button';
     btnAdd.className = 'cl-icon-btn';
-    btnAdd.title = 'New labeled event';
+    btnAdd.title = `New labeled ${IS_TASKS ? 'task' : 'event'}`;
     btnAdd.textContent = '+';
     btnAdd.addEventListener('click', () => openCreateModal({}));
-
-    const btnAgenda = document.createElement('button');
-    btnAgenda.type = 'button';
-    btnAgenda.className = 'cl-icon-btn' + (state.drawerOpen ? ' cl-active' : '');
-    btnAgenda.title = 'Open chronological agenda';
-    btnAgenda.textContent = '☰';
-    btnAgenda.addEventListener('click', () => {
-      state.drawerOpen = !state.drawerOpen;
-      renderSidebar();
-      renderAgendaDrawer();
-    });
 
     const btnRefresh = document.createElement('button');
     btnRefresh.type = 'button';
     btnRefresh.className = 'cl-icon-btn';
-    btnRefresh.title = 'Refresh labels from CalDAV';
+    btnRefresh.title = 'Refresh from CalDAV';
     btnRefresh.textContent = state.loading ? '…' : '↻';
-    btnRefresh.addEventListener('click', () => syncAllEvents());
+    btnRefresh.addEventListener('click', () => syncAllItems());
 
     const btnSettings = document.createElement('button');
     btnSettings.type = 'button';
@@ -891,13 +900,12 @@
     btnSettings.textContent = '⚙';
     btnSettings.addEventListener('click', () => openSettingsModal());
 
-    actions.append(btnAdd, btnAgenda, btnRefresh, btnSettings);
+    actions.append(btnAdd, btnRefresh, btnSettings);
     header.append(title, actions);
     section.appendChild(header);
 
     if (state.sectionCollapsed) return;
 
-    // Search box
     const searchWrap = document.createElement('div');
     searchWrap.className = 'cl-search-wrap';
     const searchInput = document.createElement('input');
@@ -916,7 +924,6 @@
     searchInput.addEventListener('input', (e) => {
       state.searchQuery = e.target.value;
       clearBtn.classList.toggle('cl-visible', Boolean(state.searchQuery));
-      // Re-render only tree list to keep input focus
       const oldTree = section.querySelector('.cl-tree');
       if (oldTree) {
         oldTree.innerHTML = '';
@@ -926,13 +933,11 @@
     searchWrap.append(searchInput, clearBtn);
     section.appendChild(searchWrap);
 
-    // Main nested tree
     const treeUl = document.createElement('ul');
     treeUl.className = 'cl-tree';
     renderTreeNodes(state.tree.nodes, treeUl);
     section.appendChild(treeUl);
 
-    // Cross-cutting tags (e.g., Deadline) & Untagged
     if (state.tree.crossTags.length > 0 || state.tree.untaggedCount > 0) {
       const div = document.createElement('div');
       div.className = 'cl-divider';
@@ -962,15 +967,13 @@
         li.appendChild(row);
         extraUl.appendChild(li);
       }
-
       section.appendChild(extraUl);
     }
 
-    // Footer meta row
     const meta = document.createElement('div');
     meta.className = 'cl-meta-row';
     const countLabel = document.createElement('span');
-    countLabel.textContent = `${state.tree.totalEvents} events`;
+    countLabel.textContent = `${state.tree.totalEvents} ${IS_TASKS ? 'tasks' : 'events'}`;
     const modeBtn = document.createElement('button');
     modeBtn.type = 'button';
     modeBtn.className = 'cl-mode-toggle';
@@ -980,219 +983,620 @@
       state.settings.filterMode = state.settings.filterMode === 'OR' ? 'AND' : 'OR';
       persistSettings();
       renderSidebar();
-      applyCalendarFilter();
-      if (state.drawerOpen) renderAgendaDrawer();
+      renderMainPane();
     });
     meta.append(countLabel, modeBtn);
     section.appendChild(meta);
   }
 
   /* =========================================================================
-   * 6. Floating Active Filter Banner
+   * 5. Full-Pane Contiguous Chronological List View + Right Detail Panel
    * ========================================================================= */
 
-  function renderFilterBanner() {
-    let banner = document.getElementById('cl-filter-banner');
-    if (state.selected.length === 0) {
-      if (banner) banner.remove();
+  function getAppContentRoot() {
+    return document.querySelector('#app-content-vue') || document.querySelector('#app-content') || document.querySelector('main.app-content');
+  }
+
+  function jumpToCalendarDate(isoDate) {
+    if (!isoDate) return;
+    state.selected = [];
+    state.activeItemUid = null;
+    persistSelected();
+    const webroot = (window.OC && window.OC.webroot) || '';
+    window.location.href = `${webroot}/apps/calendar/dayGridMonth/${isoDate}`;
+  }
+
+  function formatDateHeader(isoDate) {
+    if (!isoDate) return { title: 'No Date', sub: '' };
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    const title = dt.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    const today = new Date();
+    const t0 = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+    const diffDays = Math.round((dt.getTime() - t0) / 86400000);
+    let sub = '';
+    if (diffDays === 0) sub = 'Today';
+    else if (diffDays === 1) sub = 'Tomorrow';
+    else if (diffDays === -1) sub = 'Yesterday';
+    else if (diffDays > 1) sub = `In ${diffDays} days`;
+    else sub = `${Math.abs(diffDays)} days ago`;
+    return { title: title.charAt(0).toUpperCase() + title.slice(1), sub, isPast: diffDays < 0 };
+  }
+
+  function renderMainPane() {
+    const contentRoot = getAppContentRoot();
+    if (!contentRoot) return;
+
+    let shell = document.getElementById('cl-listview-shell');
+    const isActive = state.selected.length > 0;
+
+    // Toggle native children visibility cleanly
+    for (const child of Array.from(contentRoot.children)) {
+      if (child.id === 'cl-listview-shell') continue;
+      child.classList.toggle('cl-native-hidden', isActive);
+    }
+
+    if (!isActive) {
+      if (shell) shell.remove();
       return;
     }
 
-    if (!banner) {
-      banner = document.createElement('div');
-      banner.id = 'cl-filter-banner';
-      banner.className = 'cl-filter-banner';
-      document.body.appendChild(banner);
+    if (!shell) {
+      shell = document.createElement('div');
+      shell.id = 'cl-listview-shell';
+      shell.className = 'cl-listview-shell';
+      contentRoot.appendChild(shell);
     }
 
-    const matching = getFilteredEvents();
-    banner.innerHTML = '';
+    const baseFiltered = filterEvents(state.items, state.selected, state.settings.filterMode);
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const q = state.listSearchQuery.trim().toLowerCase();
 
-    const label = document.createElement('span');
-    label.textContent = 'Filter:';
-    label.style.fontWeight = '600';
-    banner.appendChild(label);
+    const visibleItems = baseFiltered.filter((item) => {
+      if (IS_TASKS) {
+        if (state.listTab === 'open' && item.completed) return false;
+        if (state.listTab === 'completed' && !item.completed) return false;
+      } else {
+        if (item.primaryDate) {
+          const ts = item.primaryDate.getTime();
+          if (state.listTab === 'upcoming' && ts < startOfToday) return false;
+          if (state.listTab === 'past' && ts >= startOfToday) return false;
+        } else if (state.listTab !== 'all') {
+          return false;
+        }
+      }
+      if (q) {
+        const hay = `${item.summary} ${item.description} ${item.calendarName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    shell.innerHTML = '';
+
+    // Left/Main list column
+    const mainCol = document.createElement('div');
+    mainCol.className = 'cl-listview-main';
+
+    // Toolbar
+    const toolbar = document.createElement('div');
+    toolbar.className = 'cl-listview-toolbar';
+
+    const left = document.createElement('div');
+    left.className = 'cl-toolbar-left';
+
+    const h = document.createElement('span');
+    h.className = 'cl-toolbar-title';
+    h.textContent = IS_TASKS ? 'Tasks' : 'Agenda';
+    left.appendChild(h);
 
     for (const key of state.selected) {
       const chip = document.createElement('span');
       chip.className = 'cl-filter-chip';
-      const display = key === '@untagged' ? 'Untagged' : key.replace(/^@tag:/, '');
-      const text = document.createElement('span');
-      text.textContent = display;
+      const display = key === '@untagged' ? 'Untagged' : key.replace(/^@tag:/, '').split('/').join(' ▸ ');
+      const txt = document.createElement('span');
+      txt.textContent = display;
       const rm = document.createElement('button');
       rm.type = 'button';
       rm.textContent = '×';
       rm.addEventListener('click', () => toggleLabelSelection(key, true));
-      chip.append(text, rm);
-      banner.appendChild(chip);
+      chip.append(txt, rm);
+      left.appendChild(chip);
     }
 
-    const agendaBtn = document.createElement('button');
-    agendaBtn.type = 'button';
-    agendaBtn.className = 'cl-banner-btn cl-primary';
-    agendaBtn.textContent = `Agenda (${matching.length})`;
-    agendaBtn.addEventListener('click', () => {
-      state.drawerOpen = true;
-      renderSidebar();
-      renderAgendaDrawer();
+    const badgeCount = document.createElement('span');
+    badgeCount.className = 'cl-badge';
+    badgeCount.textContent = `${visibleItems.length} ${IS_TASKS ? 'task' : 'event'}${visibleItems.length === 1 ? '' : 's'}`;
+    left.appendChild(badgeCount);
+
+    const right = document.createElement('div');
+    right.className = 'cl-toolbar-right';
+
+    const tabs = document.createElement('div');
+    tabs.className = 'cl-tabs-group';
+    const tabDefs = IS_TASKS
+      ? [['open', 'Open'], ['all', 'All'], ['completed', 'Completed']]
+      : [['upcoming', 'Upcoming'], ['all', 'All'], ['past', 'Past']];
+    for (const [id, lbl] of tabDefs) {
+      const tb = document.createElement('button');
+      tb.type = 'button';
+      tb.className = 'cl-tab-btn' + (state.listTab === id ? ' cl-active' : '');
+      tb.textContent = lbl;
+      tb.addEventListener('click', () => {
+        state.listTab = id;
+        renderMainPane();
+      });
+      tabs.appendChild(tb);
+    }
+
+    const search = document.createElement('input');
+    search.type = 'text';
+    search.className = 'cl-inline-search';
+    search.placeholder = 'Search in view...';
+    search.value = state.listSearchQuery;
+    search.addEventListener('input', (e) => {
+      state.listSearchQuery = e.target.value;
+      renderMainPane();
     });
 
-    const clearBtn = document.createElement('button');
-    clearBtn.type = 'button';
-    clearBtn.className = 'cl-banner-btn';
-    clearBtn.textContent = 'Clear';
-    clearBtn.addEventListener('click', () => {
+    const btnNew = document.createElement('button');
+    btnNew.type = 'button';
+    btnNew.className = 'cl-btn cl-btn-primary';
+    btnNew.textContent = `+ New ${IS_TASKS ? 'Task' : 'Event'}`;
+    btnNew.addEventListener('click', () => {
+      const firstPath = state.selected.find((k) => !k.startsWith('@'));
+      const isDl = state.selected.includes('@tag:deadline');
+      openCreateModal({
+        labels: firstPath ? firstPath.split('/').map((s) => s.charAt(0).toUpperCase() + s.slice(1)) : [],
+        isDeadline: isDl,
+      });
+    });
+
+    const btnBack = document.createElement('button');
+    btnBack.type = 'button';
+    btnBack.className = 'cl-btn';
+    btnBack.textContent = `✕ Back to ${IS_TASKS ? 'Tasks' : 'Calendar'}`;
+    btnBack.addEventListener('click', () => {
       state.selected = [];
+      state.activeItemUid = null;
+      state.editMode = false;
       persistSelected();
       renderSidebar();
-      applyCalendarFilter();
-      if (state.drawerOpen) renderAgendaDrawer();
+      renderMainPane();
     });
 
-    banner.append(agendaBtn, clearBtn);
-  }
+    right.append(tabs, search, btnNew, btnBack);
+    toolbar.append(left, right);
+    mainCol.appendChild(toolbar);
 
-  /* =========================================================================
-   * 7. Chronological Agenda Drawer
-   * ========================================================================= */
+    // Scrollable contiguous list grouped by date
+    const scroll = document.createElement('div');
+    scroll.className = 'cl-listview-scroll';
 
-  function renderAgendaDrawer() {
-    const existing = document.getElementById('cl-drawer-backdrop');
-    if (!state.drawerOpen) {
-      if (existing) existing.remove();
-      return;
+    if (visibleItems.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'cl-empty-state';
+      empty.innerHTML = `<h4>No matching ${IS_TASKS ? 'tasks' : 'events'}</h4><p>Try switching to the <strong>All</strong> tab or creating a new item with this label.</p>`;
+      scroll.appendChild(empty);
+    } else {
+      const byDate = new Map();
+      for (const item of visibleItems) {
+        const key = item.isoDate || '';
+        if (!byDate.has(key)) byDate.set(key, []);
+        byDate.get(key).push(item);
+      }
+
+      for (const [isoDate, groupItems] of byDate.entries()) {
+        const sec = document.createElement('div');
+        sec.className = 'cl-date-section';
+
+        const fmt = formatDateHeader(isoDate);
+        const hdr = document.createElement('div');
+        hdr.className = 'cl-date-header' + (IS_TASKS && fmt.isPast && groupItems.some((i) => !i.completed) ? ' cl-overdue' : '');
+        hdr.innerHTML = `<span>${fmt.title}</span><span class="cl-date-header-sub">${fmt.sub}</span>`;
+        sec.appendChild(hdr);
+
+        for (const item of groupItems) {
+          const row = document.createElement('div');
+          row.className =
+            'cl-list-row' +
+            (state.activeItemUid === item.uid ? ' cl-row-active' : '') +
+            (item.completed ? ' cl-completed' : '');
+
+          if (IS_TASKS) {
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.className = 'cl-row-check';
+            cb.checked = item.completed;
+            cb.addEventListener('click', (e) => {
+              e.stopPropagation();
+              toggleTaskCompleted(item).catch((err) => showToast(err.message));
+            });
+            row.appendChild(cb);
+          } else {
+            const timeEl = document.createElement('div');
+            timeEl.className = 'cl-row-time';
+            if (item.allDay) timeEl.textContent = 'All day';
+            else if (item.startTimeStr && item.endTimeStr) timeEl.textContent = `${item.startTimeStr} – ${item.endTimeStr}`;
+            else timeEl.textContent = item.startTimeStr || '—';
+            row.appendChild(timeEl);
+          }
+
+          const dot = document.createElement('span');
+          dot.className = 'cl-row-dot';
+          dot.style.backgroundColor = item.calendarColor;
+          row.appendChild(dot);
+
+          const body = document.createElement('div');
+          body.className = 'cl-row-content';
+          const titleEl = document.createElement('div');
+          titleEl.className = 'cl-row-title';
+          titleEl.textContent = item._labels ? item._labels.cleanTitle : item.summary;
+          body.appendChild(titleEl);
+          if (item.description) {
+            const descEl = document.createElement('div');
+            descEl.className = 'cl-row-desc';
+            descEl.textContent = item.description.replace(/\s+/g, ' ').slice(0, 140);
+            body.appendChild(descEl);
+          }
+          row.appendChild(body);
+
+          const meta = document.createElement('div');
+          meta.className = 'cl-row-meta';
+          if (item._labels) {
+            for (const ct of item._labels.crossTags) {
+              const b = document.createElement('span');
+              b.className = 'cl-badge' + (ct.toLowerCase() === 'deadline' ? ' cl-badge-deadline' : '');
+              b.textContent = ct;
+              meta.appendChild(b);
+            }
+            for (const p of item._labels.paths) {
+              const b = document.createElement('span');
+              b.className = 'cl-badge';
+              b.textContent = p.join(' ▸ ');
+              meta.appendChild(b);
+            }
+          }
+          const calPill = document.createElement('span');
+          calPill.className = 'cl-badge-cal';
+          calPill.textContent = item.calendarName;
+          meta.appendChild(calPill);
+
+          row.appendChild(meta);
+          row.addEventListener('click', () => {
+            state.activeItemUid = item.uid;
+            state.editMode = false;
+            renderMainPane();
+          });
+
+          sec.appendChild(row);
+        }
+        scroll.appendChild(sec);
+      }
     }
 
-    const backdrop = existing || document.createElement('div');
-    backdrop.id = 'cl-drawer-backdrop';
-    backdrop.className = 'cl-drawer-backdrop';
-    backdrop.innerHTML = '';
-    backdrop.onclick = (e) => {
-      if (e.target === backdrop) {
-        state.drawerOpen = false;
-        renderSidebar();
-        renderAgendaDrawer();
-      }
-    };
+    mainCol.appendChild(scroll);
+    shell.appendChild(mainCol);
 
-    const drawer = document.createElement('div');
-    drawer.className = 'cl-drawer';
+    // Right Detail / Edit Panel when an item is selected
+    const activeItem = state.activeItemUid ? state.items.find((i) => i.uid === state.activeItemUid) : null;
+    if (activeItem) {
+      shell.appendChild(buildDetailPanel(activeItem));
+    }
+  }
+
+  function buildDetailPanel(item) {
+    const panel = document.createElement('aside');
+    panel.className = 'cl-detail-panel';
 
     const head = document.createElement('div');
-    head.className = 'cl-drawer-head';
-    const title = document.createElement('h3');
-    title.textContent = state.selected.length > 0 ? 'Filtered Agenda' : 'All Labeled Events';
+    head.className = 'cl-detail-head';
+    const h = document.createElement('h3');
+    h.textContent = state.editMode ? `Edit ${IS_TASKS ? 'Task' : 'Event'}` : (item._labels ? item._labels.cleanTitle : item.summary);
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'cl-icon-btn';
     closeBtn.textContent = '×';
     closeBtn.style.fontSize = '18px';
     closeBtn.addEventListener('click', () => {
-      state.drawerOpen = false;
-      renderSidebar();
-      renderAgendaDrawer();
+      state.activeItemUid = null;
+      state.editMode = false;
+      renderMainPane();
     });
-    head.append(title, closeBtn);
-
-    const tabs = document.createElement('div');
-    tabs.className = 'cl-drawer-tabs';
-    for (const [id, lbl] of [['upcoming', 'Upcoming'], ['all', 'All'], ['past', 'Past']]) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'cl-tab-btn' + (state.drawerTab === id ? ' cl-active' : '');
-      b.textContent = lbl;
-      b.addEventListener('click', () => {
-        state.drawerTab = id;
-        renderAgendaDrawer();
-      });
-      tabs.appendChild(b);
-    }
+    head.append(h, closeBtn);
+    panel.appendChild(head);
 
     const body = document.createElement('div');
-    body.className = 'cl-drawer-body';
+    body.className = 'cl-detail-body';
 
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const filtered = getFilteredEvents().filter((ev) => {
-      if (!ev.start) return state.drawerTab === 'all';
-      const ts = ev.start.getTime();
-      if (state.drawerTab === 'upcoming') return ts >= startOfToday;
-      if (state.drawerTab === 'past') return ts < startOfToday;
-      return true;
-    });
-
-    if (filtered.length === 0) {
-      const empty = document.createElement('p');
-      empty.style.color = 'var(--color-text-maxcontrast, #777)';
-      empty.textContent = 'No matching events in this range.';
-      body.appendChild(empty);
-    } else {
-      const byMonth = new Map();
-      for (const ev of filtered) {
-        const key = ev.start
-          ? ev.start.toLocaleDateString(undefined, { year: 'numeric', month: 'long' })
-          : 'Undated';
-        if (!byMonth.has(key)) byMonth.set(key, []);
-        byMonth.get(key).push(ev);
-      }
-
-      for (const [monthLabel, items] of byMonth.entries()) {
-        const group = document.createElement('div');
-        group.className = 'cl-month-group';
-        const h = document.createElement('div');
-        h.className = 'cl-month-label';
-        h.textContent = `${monthLabel} (${items.length})`;
-        group.appendChild(h);
-
-        for (const ev of items) {
-          const card = document.createElement('div');
-          card.className = 'cl-event-card';
-          card.addEventListener('click', () => jumpToCalendarDate(ev.isoDate));
-
-          const top = document.createElement('div');
-          top.className = 'cl-event-card-top';
-          const dateFmt = ev.start
-            ? ev.allDay
-              ? ev.start.toLocaleDateString(undefined, { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })
-              : ev.start.toLocaleString(undefined, { weekday: 'short', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
-            : '';
-          top.innerHTML = `<span>${dateFmt}</span><span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:8px;height:8px;border-radius:50%;background:${ev.calendarColor}"></span>${ev.calendarName}</span>`;
-
-          const cardTitle = document.createElement('div');
-          cardTitle.className = 'cl-event-card-title';
-          cardTitle.textContent = ev._labels ? ev._labels.cleanTitle : ev.summary;
-
-          const badges = document.createElement('div');
-          badges.className = 'cl-event-card-badges';
-          if (ev._labels) {
-            for (const ct of ev._labels.crossTags) {
-              const b = document.createElement('span');
-              b.className = 'cl-badge' + (ct.toLowerCase() === 'deadline' ? ' cl-badge-deadline' : '');
-              b.textContent = ct;
-              badges.appendChild(b);
-            }
-            for (const p of ev._labels.paths) {
-              const b = document.createElement('span');
-              b.className = 'cl-badge';
-              b.textContent = p.join(' ▸ ');
-              badges.appendChild(b);
-            }
-          }
-
-          card.append(top, cardTitle, badges);
-          group.appendChild(card);
-        }
-        body.appendChild(group);
-      }
+    if (state.editMode) {
+      renderInlineEditForm(item, body, panel);
+      return panel;
     }
 
-    drawer.append(head, tabs, body);
-    backdrop.appendChild(drawer);
-    if (!existing) document.body.appendChild(backdrop);
+    // Read-only rich detail view
+    const fmtDate = formatDateHeader(item.isoDate);
+    const timeStr = IS_TASKS
+      ? (item.isoDate ? `${fmtDate.title}${item.dueTimeStr ? ' at ' + item.dueTimeStr : ''}` : 'No due date')
+      : (item.allDay ? `${fmtDate.title} (All day)` : `${fmtDate.title} · ${item.startTimeStr || ''} – ${item.endTimeStr || ''}`);
+
+    const fields = [
+      ['Full Title', item.summary],
+      [IS_TASKS ? 'Due Date' : 'Date & Time', timeStr],
+      [IS_TASKS ? 'Task List' : 'Calendar', item.calendarName],
+    ];
+    if (IS_TASKS) {
+      fields.push(['Status', item.completed ? 'Completed' : item.status]);
+    }
+    if (item.reminders && item.reminders.length > 0) {
+      fields.push(['Reminders', item.reminders.join(', ')]);
+    }
+    if (item.description) {
+      fields.push(['Description', item.description]);
+    }
+
+    // Labels section
+    const lblField = document.createElement('div');
+    lblField.className = 'cl-detail-field';
+    lblField.innerHTML = `<div class="cl-detail-label">Labels</div>`;
+    const badgesWrap = document.createElement('div');
+    badgesWrap.style.display = 'flex';
+    badgesWrap.style.flexWrap = 'wrap';
+    badgesWrap.style.gap = '6px';
+    if (item._labels) {
+      for (const ct of item._labels.crossTags) {
+        const b = document.createElement('span');
+        b.className = 'cl-badge' + (ct.toLowerCase() === 'deadline' ? ' cl-badge-deadline' : '');
+        b.textContent = ct;
+        badgesWrap.appendChild(b);
+      }
+      for (const p of item._labels.paths) {
+        const b = document.createElement('span');
+        b.className = 'cl-badge';
+        b.textContent = p.join(' ▸ ');
+        badgesWrap.appendChild(b);
+      }
+      if (item._labels.untagged) {
+        const b = document.createElement('span');
+        b.className = 'cl-badge';
+        b.textContent = 'Untagged';
+        badgesWrap.appendChild(b);
+      }
+    }
+    lblField.appendChild(badgesWrap);
+    body.appendChild(lblField);
+
+    for (const [k, v] of fields) {
+      const f = document.createElement('div');
+      f.className = 'cl-detail-field';
+      f.innerHTML = `<div class="cl-detail-label">${k}</div>`;
+      const val = document.createElement('div');
+      val.className = 'cl-detail-value';
+      val.textContent = v;
+      f.appendChild(val);
+      body.appendChild(f);
+    }
+
+    panel.appendChild(body);
+
+    const actions = document.createElement('div');
+    actions.className = 'cl-detail-actions';
+
+    const btnEdit = document.createElement('button');
+    btnEdit.type = 'button';
+    btnEdit.className = 'cl-btn cl-btn-primary';
+    btnEdit.textContent = 'Edit';
+    btnEdit.addEventListener('click', () => {
+      state.editMode = true;
+      renderMainPane();
+    });
+    actions.appendChild(btnEdit);
+
+    if (IS_TASKS) {
+      const btnDone = document.createElement('button');
+      btnDone.type = 'button';
+      btnDone.className = 'cl-btn';
+      btnDone.textContent = item.completed ? 'Reopen' : 'Mark Done';
+      btnDone.addEventListener('click', () => toggleTaskCompleted(item).catch((e) => showToast(e.message)));
+      actions.appendChild(btnDone);
+    } else if (item.isoDate) {
+      const btnJump = document.createElement('button');
+      btnJump.type = 'button';
+      btnJump.className = 'cl-btn';
+      btnJump.textContent = 'Open in Grid';
+      btnJump.addEventListener('click', () => jumpToCalendarDate(item.isoDate));
+      actions.appendChild(btnJump);
+    }
+
+    if (item.href) {
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'cl-btn cl-btn-danger';
+      btnDel.textContent = 'Delete';
+      btnDel.addEventListener('click', async () => {
+        if (!window.confirm(`Delete "${item.summary}"?`)) return;
+        try {
+          await deleteItemCalDav(item.href);
+          state.activeItemUid = null;
+          showToast('Deleted.');
+          await syncAllItems();
+        } catch (err) {
+          showToast(`Delete failed: ${err.message}`);
+        }
+      });
+      actions.appendChild(btnDel);
+    }
+
+    panel.appendChild(actions);
+    return panel;
+  }
+
+  function renderInlineEditForm(item, body, panel) {
+    const selectedLabels = item._labels && item._labels.paths[0] ? [...item._labels.paths[0]] : [];
+    let isDeadline = item._labels ? item._labels.crossTags.some((t) => t.toLowerCase() === 'deadline') : false;
+
+    body.innerHTML = `
+      <div class="cl-form-group">
+        <label>Labels (Enter to add level)</label>
+        <div class="cl-label-builder" id="cl-e-builder"></div>
+      </div>
+      <div class="cl-form-group">
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="cl-e-deadline" ${isDeadline ? 'checked' : ''} />
+          Prefix with [Deadline]
+        </label>
+      </div>
+      <div class="cl-form-group">
+        <label>Title</label>
+        <input type="text" id="cl-e-title" class="cl-input" value="" />
+      </div>
+      <div class="cl-form-group">
+        <label>${IS_TASKS ? 'Due Date' : 'Date'}</label>
+        <input type="date" id="cl-e-date" class="cl-input" value="${item.isoDate || ''}" />
+      </div>
+      ${
+        IS_TASKS
+          ? `<div class="cl-form-group"><label>Due Time</label><input type="time" id="cl-e-start" class="cl-input" value="${item.dueTimeStr || state.settings.defaultStartTime}" /></div>`
+          : `<div class="cl-form-group"><div class="cl-row-2"><div><label>Start</label><input type="time" id="cl-e-start" class="cl-input" value="${item.startTimeStr || state.settings.defaultStartTime}" /></div><div><label>End</label><input type="time" id="cl-e-end" class="cl-input" value="${item.endTimeStr || state.settings.defaultEndTime}" /></div></div></div>`
+      }
+      <div class="cl-form-group">
+        <label>Reminders (comma-separated)</label>
+        <input type="text" id="cl-e-rem" class="cl-input" value="${(item.reminders && item.reminders.length ? item.reminders : state.settings.defaultReminders).join(', ')}" />
+      </div>
+      <div class="cl-form-group">
+        <label>Description</label>
+        <textarea id="cl-e-desc" class="cl-textarea" rows="4"></textarea>
+      </div>
+    `;
+
+    body.querySelector('#cl-e-title').value = item._labels ? item._labels.cleanTitle : item.summary;
+    body.querySelector('#cl-e-desc').value = item.description || '';
+
+    const builderEl = body.querySelector('#cl-e-builder');
+    const dlCb = body.querySelector('#cl-e-deadline');
+
+    function drawBuilder() {
+      builderEl.innerHTML = '';
+      if (isDeadline) {
+        const dc = document.createElement('span');
+        dc.className = 'cl-builder-chip cl-deadline-chip';
+        dc.textContent = 'Deadline';
+        builderEl.appendChild(dc);
+      }
+      selectedLabels.forEach((lbl, idx) => {
+        const chip = document.createElement('span');
+        chip.className = 'cl-builder-chip';
+        chip.textContent = lbl;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.textContent = '×';
+        rm.onclick = () => {
+          selectedLabels.splice(idx, 1);
+          drawBuilder();
+        };
+        chip.appendChild(rm);
+        builderEl.appendChild(chip);
+      });
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'cl-builder-input';
+      inp.placeholder = 'Add segment...';
+      inp.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ',') {
+          e.preventDefault();
+          const v = inp.value.trim().replace(/^\[|\]$/g, '');
+          if (v) {
+            selectedLabels.push(v);
+            drawBuilder();
+          }
+        }
+      };
+      builderEl.appendChild(inp);
+    }
+
+    dlCb.onchange = () => {
+      isDeadline = dlCb.checked;
+      drawBuilder();
+    };
+    drawBuilder();
+
+    panel.appendChild(body);
+
+    const actions = document.createElement('div');
+    actions.className = 'cl-detail-actions';
+
+    const btnSave = document.createElement('button');
+    btnSave.type = 'button';
+    btnSave.className = 'cl-btn cl-btn-primary';
+    btnSave.textContent = 'Save Changes';
+    btnSave.onclick = async () => {
+      const title = body.querySelector('#cl-e-title').value.trim();
+      const date = body.querySelector('#cl-e-date').value;
+      const startTime = body.querySelector('#cl-e-start').value;
+      const endEl = body.querySelector('#cl-e-end');
+      const endTime = endEl ? endEl.value : state.settings.defaultEndTime;
+      const desc = body.querySelector('#cl-e-desc').value;
+      const reminders = body.querySelector('#cl-e-rem').value.split(',').map((s) => s.trim()).filter(Boolean);
+      if (!title) {
+        showToast('Title is required.');
+        return;
+      }
+      btnSave.disabled = true;
+      try {
+        const built = IS_TASKS
+          ? buildIcsTodo({
+              uid: item.uid,
+              labels: selectedLabels,
+              isDeadline,
+              title,
+              date,
+              dueTime: startTime,
+              timezone: state.settings.timezone,
+              completed: item.completed,
+              priority: item.priority,
+              description: desc,
+              reminders,
+              syncCategories: state.settings.syncCategoriesFromBrackets,
+            })
+          : buildIcsEvent({
+              uid: item.uid,
+              labels: selectedLabels,
+              isDeadline,
+              title,
+              date,
+              startTime,
+              endTime,
+              timezone: state.settings.timezone,
+              description: desc,
+              reminders,
+              syncCategories: state.settings.syncCategoriesFromBrackets,
+            });
+        await putItemCalDav(item.href, built.ics);
+        state.editMode = false;
+        showToast('Saved.');
+        await syncAllItems();
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`);
+        btnSave.disabled = false;
+      }
+    };
+
+    const btnCancel = document.createElement('button');
+    btnCancel.type = 'button';
+    btnCancel.className = 'cl-btn';
+    btnCancel.textContent = 'Cancel';
+    btnCancel.onclick = () => {
+      state.editMode = false;
+      renderMainPane();
+    };
+
+    actions.append(btnSave, btnCancel);
+    panel.appendChild(actions);
   }
 
   /* =========================================================================
-   * 8. Smart Event Creator Modal (Label Builder + Configurable Defaults)
+   * 6. Smart Creator Modal (VEVENT & VTODO) + Settings Modal
    * ========================================================================= */
 
   function openCreateModal(prefill) {
@@ -1219,7 +1623,7 @@
 
     modal.innerHTML = `
       <div class="cl-modal-head">
-        <h3>New Labeled Event</h3>
+        <h3>New Labeled ${IS_TASKS ? 'Task' : 'Event'}</h3>
         <button type="button" class="cl-icon-btn" id="cl-m-close" style="font-size:18px;">×</button>
       </div>
       <div class="cl-form-group">
@@ -1238,29 +1642,20 @@
         <input type="text" id="cl-m-title" class="cl-input" placeholder="Short clear title..." />
       </div>
       <div class="cl-form-group">
-        <div class="cl-row-3">
-          <div>
-            <label for="cl-m-date">Date</label>
-            <input type="date" id="cl-m-date" class="cl-input" value="${defaultDate}" />
-          </div>
-          <div>
-            <label for="cl-m-start">Start</label>
-            <input type="time" id="cl-m-start" class="cl-input" value="${state.settings.defaultStartTime}" />
-          </div>
-          <div>
-            <label for="cl-m-end">End</label>
-            <input type="time" id="cl-m-end" class="cl-input" value="${state.settings.defaultEndTime}" />
-          </div>
-        </div>
+        ${
+          IS_TASKS
+            ? `<div class="cl-row-2"><div><label for="cl-m-date">Due Date (optional)</label><input type="date" id="cl-m-date" class="cl-input" value="${defaultDate}" /></div><div><label for="cl-m-start">Due Time</label><input type="time" id="cl-m-start" class="cl-input" value="${state.settings.defaultStartTime}" /></div></div>`
+            : `<div class="cl-row-3"><div><label for="cl-m-date">Date</label><input type="date" id="cl-m-date" class="cl-input" value="${defaultDate}" /></div><div><label for="cl-m-start">Start</label><input type="time" id="cl-m-start" class="cl-input" value="${state.settings.defaultStartTime}" /></div><div><label for="cl-m-end">End</label><input type="time" id="cl-m-end" class="cl-input" value="${state.settings.defaultEndTime}" /></div></div>`
+        }
       </div>
       <div class="cl-form-group">
         <div class="cl-row-2">
           <div>
-            <label for="cl-m-cal">Calendar</label>
+            <label for="cl-m-cal">${IS_TASKS ? 'Task List' : 'Calendar'}</label>
             <select id="cl-m-cal" class="cl-select"></select>
           </div>
           <div>
-            <label for="cl-m-rem">Reminders (comma-separated RFC 5545)</label>
+            <label for="cl-m-rem">Reminders (RFC 5545)</label>
             <input type="text" id="cl-m-rem" class="cl-input" value="${state.settings.defaultReminders.join(', ')}" />
           </div>
         </div>
@@ -1275,7 +1670,7 @@
       </div>
       <div class="cl-modal-footer">
         <button type="button" class="cl-btn" id="cl-m-cancel">Cancel</button>
-        <button type="button" class="cl-btn cl-btn-primary" id="cl-m-save">Create Event</button>
+        <button type="button" class="cl-btn cl-btn-primary" id="cl-m-save">Create ${IS_TASKS ? 'Task' : 'Event'}</button>
       </div>
     `;
 
@@ -1287,7 +1682,7 @@
       const opt = document.createElement('option');
       opt.value = c.href;
       opt.textContent = c.name;
-      if (c.id === 'personal') opt.selected = true;
+      if (c.id === 'personal' || c.id === 'tasks') opt.selected = true;
       calSelect.appendChild(opt);
     }
 
@@ -1352,7 +1747,6 @@
       });
       builderEl.appendChild(inp);
 
-      // Suggestions from existing tree paths
       sugEl.innerHTML = '';
       for (const p of allExistingPaths.slice(0, 12)) {
         const pill = document.createElement('button');
@@ -1366,7 +1760,6 @@
         });
         sugEl.appendChild(pill);
       }
-
       updatePreview();
     }
 
@@ -1384,16 +1777,13 @@
       const title = titleEl.value.trim();
       const date = modal.querySelector('#cl-m-date').value;
       const startTime = modal.querySelector('#cl-m-start').value;
-      const endTime = modal.querySelector('#cl-m-end').value;
+      const endEl = modal.querySelector('#cl-m-end');
+      const endTime = endEl ? endEl.value : state.settings.defaultEndTime;
       const calHref = calSelect.value;
       const desc = modal.querySelector('#cl-m-desc').value;
-      const reminders = modal
-        .querySelector('#cl-m-rem')
-        .value.split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const reminders = modal.querySelector('#cl-m-rem').value.split(',').map((s) => s.trim()).filter(Boolean);
 
-      if (!title || !date || !calHref) {
+      if (!title || (!IS_TASKS && !date) || !calHref) {
         showToast('Please enter a title, date, and calendar.');
         return;
       }
@@ -1401,38 +1791,48 @@
       saveBtn.disabled = true;
       saveBtn.textContent = 'Creating...';
       try {
-        const payload = buildIcsEvent({
-          labels: selectedLabels,
-          isDeadline,
-          title,
-          date,
-          startTime,
-          endTime,
-          timezone: state.settings.timezone,
-          reminders,
-          description: desc,
-          syncCategories: state.settings.syncCategoriesFromBrackets,
-          uidDomain: window.location.hostname || 'calendar.local',
-        });
-        await createEventViaCalDav(calHref, payload);
+        const payload = IS_TASKS
+          ? buildIcsTodo({
+              labels: selectedLabels,
+              isDeadline,
+              title,
+              date,
+              dueTime: startTime,
+              timezone: state.settings.timezone,
+              reminders,
+              description: desc,
+              syncCategories: state.settings.syncCategoriesFromBrackets,
+              uidDomain: window.location.hostname || 'calendar.local',
+            })
+          : buildIcsEvent({
+              labels: selectedLabels,
+              isDeadline,
+              title,
+              date,
+              startTime,
+              endTime,
+              timezone: state.settings.timezone,
+              reminders,
+              description: desc,
+              syncCategories: state.settings.syncCategoriesFromBrackets,
+              uidDomain: window.location.hostname || 'calendar.local',
+            });
+        const base = calHref.endsWith('/') ? calHref : `${calHref}/`;
+        await putItemCalDav(`${base}${payload.filename}`, payload.ics);
         backdrop.remove();
         showToast(`Created: ${payload.summary}`);
-        await syncAllEvents();
+        await syncAllItems();
       } catch (err) {
         console.error('[calendar_labels] create failed:', err);
-        showToast(`Failed to create event: ${err.message}`);
+        showToast(`Failed: ${err.message}`);
         saveBtn.disabled = false;
-        saveBtn.textContent = 'Create Event';
+        saveBtn.textContent = `Create ${IS_TASKS ? 'Task' : 'Event'}`;
       }
     });
 
     renderBuilder();
     titleEl.focus();
   }
-
-  /* =========================================================================
-   * 9. Settings Modal
-   * ========================================================================= */
 
   function openSettingsModal() {
     const existing = document.getElementById('cl-modal-backdrop');
@@ -1454,14 +1854,8 @@
       </div>
       <div class="cl-form-group">
         <div class="cl-row-2">
-          <div>
-            <label for="cl-s-start">Default start time</label>
-            <input type="time" id="cl-s-start" class="cl-input" value="${state.settings.defaultStartTime}" />
-          </div>
-          <div>
-            <label for="cl-s-end">Default end time</label>
-            <input type="time" id="cl-s-end" class="cl-input" value="${state.settings.defaultEndTime}" />
-          </div>
+          <div><label for="cl-s-start">Default start time</label><input type="time" id="cl-s-start" class="cl-input" value="${state.settings.defaultStartTime}" /></div>
+          <div><label for="cl-s-end">Default end time</label><input type="time" id="cl-s-end" class="cl-input" value="${state.settings.defaultEndTime}" /></div>
         </div>
       </div>
       <div class="cl-form-group">
@@ -1490,32 +1884,25 @@
     modal.querySelector('#cl-s-save').onclick = () => {
       state.settings.defaultStartTime = modal.querySelector('#cl-s-start').value || '07:00';
       state.settings.defaultEndTime = modal.querySelector('#cl-s-end').value || '10:00';
-      state.settings.defaultReminders = modal
-        .querySelector('#cl-s-rem')
-        .value.split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
+      state.settings.defaultReminders = modal.querySelector('#cl-s-rem').value.split(',').map((s) => s.trim()).filter(Boolean);
       state.settings.timezone = modal.querySelector('#cl-s-tz').value.trim() || 'Europe/Paris';
-      state.settings.crossCuttingTags = modal
-        .querySelector('#cl-s-cross')
-        .value.split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
+      state.settings.crossCuttingTags = modal.querySelector('#cl-s-cross').value.split(',').map((s) => s.trim()).filter(Boolean);
       persistSettings();
       backdrop.remove();
       showToast('Defaults saved.');
-      syncAllEvents();
+      syncAllItems();
     };
   }
 
   /* =========================================================================
-   * 10. Native Event Editor Enhancer (1-click [Label] prefix insertion)
+   * 7. Native Editor Inline Label Helper & Resilient Observer
    * ========================================================================= */
 
   function enhanceNativeEventEditor() {
     const titleInput =
       document.querySelector('.event-popover input[type="text"]') ||
-      document.querySelector('.app-sidebar-header input[type="text"]');
+      document.querySelector('.app-sidebar-header input[type="text"]') ||
+      document.querySelector('.add-task input[type="text"]');
     if (!titleInput || titleInput.dataset.clEnhanced) return;
     titleInput.dataset.clEnhanced = '1';
 
@@ -1545,8 +1932,7 @@
       btn.className = 'cl-suggestion-pill';
       btn.textContent = p.split('/').join('▸');
       btn.addEventListener('click', () => {
-        const bracketed = p.split('/').map((s) => `[${s}]`).join('');
-        insertPrefix(bracketed);
+        insertPrefix(p.split('/').map((s) => `[${s}]`).join(''));
       });
       bar.appendChild(btn);
     }
@@ -1554,39 +1940,27 @@
     titleInput.parentNode.insertBefore(bar, titleInput.nextSibling);
   }
 
-  /* =========================================================================
-   * 11. Bootstrap & Resilient MutationObserver
-   * ========================================================================= */
-
-  let filterTimer = null;
-  function scheduleFilterApply() {
-    if (filterTimer) clearTimeout(filterTimer);
-    filterTimer = setTimeout(() => {
-      if (!document.getElementById('cl-sidebar-section')) {
-        renderSidebar();
-      }
-      applyCalendarFilter();
+  let obsTimer = null;
+  function scheduleEnsureUi() {
+    if (obsTimer) clearTimeout(obsTimer);
+    obsTimer = setTimeout(() => {
+      if (!document.getElementById('cl-sidebar-section')) renderSidebar();
+      if (state.selected.length > 0 && !document.getElementById('cl-listview-shell')) renderMainPane();
       enhanceNativeEventEditor();
-    }, 120);
+    }, 150);
   }
 
   function init() {
     if (!getCurrentUser()) return;
     renderSidebar();
-    syncAllEvents();
+    syncAllItems();
 
-    const observer = new MutationObserver(() => scheduleFilterApply());
+    const observer = new MutationObserver(() => scheduleEnsureUi());
     observer.observe(document.body, { childList: true, subtree: true });
 
-    // Re-sync periodically when tab regains focus
-    window.addEventListener('focus', () => {
-      syncAllEvents();
-    });
+    window.addEventListener('focus', () => syncAllItems());
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
-  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
 })(typeof globalThis !== 'undefined' ? globalThis : this);

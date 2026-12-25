@@ -2,11 +2,13 @@
 
 const assert = require('node:assert/strict');
 const {
+  parseIcsItems,
   parseIcsEvents,
   parseEventLabels,
   buildLabelTree,
   filterEvents,
   buildIcsEvent,
+  buildIcsTodo,
 } = require('../js/calendar-labels.js');
 
 // 1. parseEventLabels — hierarchical brackets + cross-cutting [Deadline]
@@ -91,6 +93,36 @@ const {
   assert.equal(parsed[0].summary, '[Deadline][Academic][School][Y3] Final Report');
   assert.deepEqual(parsed[0].categories, ['Deadline', 'Academic', 'School', 'Y3']);
   assert.equal(parsed[0].isoDate, '2027-02-02');
+  assert.deepEqual(parsed[0].reminders, ['-P7D', '-P1D', '-PT1H']);
+}
+
+// 5. buildIcsTodo & parseIcsItems('VTODO') round-trip
+{
+  const todo = buildIcsTodo({
+    labels: ['Projects', 'my-app'],
+    isDeadline: true,
+    title: 'Ship v2',
+    date: '2027-03-10',
+    dueTime: '09:30',
+    timezone: 'Europe/Paris',
+    completed: true,
+    priority: 1,
+    reminders: ['-P1D'],
+    description: 'Release checklist',
+    uidDomain: 'example.org',
+  });
+  assert.equal(todo.summary, '[Deadline][Projects][my-app] Ship v2');
+  assert.match(todo.ics, /BEGIN:VTODO/);
+  assert.match(todo.ics, /STATUS:COMPLETED/);
+  assert.match(todo.ics, /CATEGORIES:Deadline,Projects,my-app/);
+
+  const parsed = parseIcsItems(todo.ics, { id: 'tasks', name: 'Tasks', color: '#2e7d32' }, 'VTODO');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].kind, 'VTODO');
+  assert.equal(parsed[0].completed, true);
+  assert.equal(parsed[0].priority, 1);
+  assert.equal(parsed[0].isoDate, '2027-03-10');
+  assert.deepEqual(parsed[0].reminders, ['-P1D']);
 }
 
 console.log('ALL CALENDAR_LABELS UNIT TESTS PASSED');
