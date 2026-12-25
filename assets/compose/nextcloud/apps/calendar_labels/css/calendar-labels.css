@@ -9,6 +9,7 @@
   padding: 10px 8px 14px;
   font-size: 13px;
   color: var(--color-main-text, #222);
+  background: var(--color-main-background, #181818);
 }
 
 .cl-header {

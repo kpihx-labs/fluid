@@ -875,6 +875,15 @@
     return node.children.some((c) => nodeMatchesSearch(c, q));
   }
 
+  function closeMobileSidebarIfNeeded() {
+    if (window.innerWidth > 768) return;
+    const nav = document.querySelector('#app-navigation, .app-navigation');
+    if (nav && !nav.classList.contains('app-navigation--closed')) {
+      const toggle = document.querySelector('.app-navigation-toggle');
+      if (toggle) toggle.click();
+    }
+  }
+
   function toggleLabelSelection(key, multiSelect) {
     const idx = state.selected.indexOf(key);
     if (multiSelect) {
@@ -891,6 +900,7 @@
     persistListOpen();
     renderSidebar();
     renderMainPane();
+    if (!multiSelect) closeMobileSidebarIfNeeded();
   }
 
   function setRecurrenceFilter(val, fromSidebar) {
@@ -906,6 +916,7 @@
     persistListOpen();
     renderSidebar();
     renderMainPane();
+    if (fromSidebar) closeMobileSidebarIfNeeded();
   }
 
   function renderTreeNodes(nodes, container) {
