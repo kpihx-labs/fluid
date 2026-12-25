@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict');
 const {
   parseRrule,
+  applyRruleEnd,
+  selectLastN,
   formatRruleLabel,
   addExdateToIcs,
   truncateRruleUntil,
@@ -219,6 +221,77 @@ const {
   assert.equal(parsedMulti.allDay, true);
   assert.equal(parsedMulti.isoDate, '2027-03-15');
   assert.equal(parsedMulti.endIsoDate, '2027-03-17');
+}
+
+// 8. Recurrence End selector helpers (Never / On date UNTIL / After N times COUNT)
+{
+  // Never (default): no UNTIL/COUNT, strips stale ones if switching back
+  assert.equal(applyRruleEnd('FREQ=WEEKLY;BYDAY=SU', 'NONE'), 'FREQ=WEEKLY;BYDAY=SU');
+  assert.equal(applyRruleEnd('FREQ=WEEKLY;BYDAY=SU;UNTIL=20270301T235959Z', 'NONE'), 'FREQ=WEEKLY;BYDAY=SU');
+  assert.equal(applyRruleEnd('FREQ=DAILY;COUNT=5', 'NONE'), 'FREQ=DAILY');
+
+  // On date -> UNTIL end-of-day UTC
+  const withUntil = applyRruleEnd('FREQ=WEEKLY;BYDAY=SU', 'UNTIL', '2027-03-01');
+  assert.equal(withUntil, 'FREQ=WEEKLY;BYDAY=SU;UNTIL=20270301T235959Z');
+  const parsedUntil = parseRrule(withUntil);
+  assert.equal(parsedUntil.until.date.getTime(), Date.UTC(2027, 2, 1, 23, 59, 59));
+
+  // After N times -> COUNT
+  const withCount = applyRruleEnd('FREQ=MONTHLY', 'COUNT', null, 4);
+  assert.equal(withCount, 'FREQ=MONTHLY;COUNT=4');
+  assert.equal(parseRrule(withCount).count, 4);
+  // Switching end mode replaces previous UNTIL/COUNT rather than duplicating
+  assert.equal(applyRruleEnd(withUntil, 'COUNT', null, '3'), 'FREQ=WEEKLY;BYDAY=SU;COUNT=3');
+  // Invalid count/date falls back to open-ended rule
+  assert.equal(applyRruleEnd('FREQ=DAILY', 'COUNT', null, 0), 'FREQ=DAILY');
+  assert.equal(applyRruleEnd('FREQ=DAILY', 'UNTIL', ''), 'FREQ=DAILY');
+
+  // COUNT limits expanded occurrences (Sundays from 2026-12-27, COUNT=2 -> only 2)
+  const recItem = {
+    uid: 'counted',
+    summary: '[Ops] Counted Sync',
+    categories: ['Ops'],
+    primaryDate: new Date(2026, 11, 27, 7, 0, 0),
+    rrule: applyRruleEnd('FREQ=WEEKLY;BYDAY=SU', 'COUNT', null, 2),
+    exdates: [],
+  };
+  const countedOccs = expandOccurrences(recItem, new Date(2026, 11, 20), new Date(2027, 1, 1));
+  assert.equal(countedOccs.length, 2);
+}
+
+// 9. Last 10 tab selection — newest-first, capped at 10
+{
+  const mk = (iso, title) => ({
+    item: { summary: title },
+    effDate: new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)) - 1, Number(iso.slice(8, 10))),
+    effIso: iso,
+  });
+  const entries = [
+    mk('2026-12-20', 'A'),
+    mk('2026-12-25', 'B'),
+    mk('2026-12-01', 'C'),
+    mk('2026-12-15', 'D'),
+    mk('2026-12-24', 'E'),
+    mk('2026-12-10', 'F'),
+    mk('2026-12-02', 'G'),
+    mk('2026-12-03', 'H'),
+    mk('2026-12-04', 'I'),
+    mk('2026-12-05', 'J'),
+    mk('2026-12-06', 'K'),
+    mk('2026-12-07', 'L'),
+  ];
+  const last10 = selectLastN(entries, 10);
+  assert.equal(last10.length, 10);
+  assert.equal(last10[0].effIso, '2026-12-25');
+  assert.equal(last10[1].effIso, '2026-12-24');
+  assert.equal(last10[2].effIso, '2026-12-20');
+  assert.equal(last10[9].effIso, '2026-12-03');
+  // Newest-first strictly descending dates
+  for (let i = 1; i < last10.length; i++) {
+    assert.ok(last10[i - 1].effDate.getTime() >= last10[i].effDate.getTime());
+  }
+  // Input array is not mutated
+  assert.equal(entries[0].effIso, '2026-12-20');
 }
 
 console.log('ALL CALENDAR_LABELS UNIT TESTS PASSED');

@@ -100,6 +100,44 @@
   }
 
   /**
+   * Apply a recurrence end selector to an RRULE base string.
+   * endMode: 'NONE' (Never), 'UNTIL' (On date), or 'COUNT' (After N times).
+   * For UNTIL, endDate is 'YYYY-MM-DD' and is converted to an inclusive UTC end-of-day stamp.
+   */
+  function applyRruleEnd(rrule, endMode, endDate, endCount) {
+    const raw = String(rrule || '').trim().replace(/^RRULE:/i, '');
+    if (!raw) return '';
+    const mode = String(endMode || 'NONE').toUpperCase();
+    const parts = raw.split(';').filter((seg) => seg && !/^(UNTIL|COUNT)=/i.test(seg));
+    if (mode === 'UNTIL' && endDate) {
+      const clean = String(endDate).replace(/-/g, '').trim();
+      const m = /^(\d{8})/.exec(clean);
+      if (m) parts.push(`UNTIL=${m[1]}T235959Z`);
+    } else if (mode === 'COUNT' && Number(endCount) > 0) {
+      parts.push(`COUNT=${Math.floor(Number(endCount))}`);
+    }
+    return parts.join(';');
+  }
+
+  /**
+   * Sort entries newest-first by effective date and return at most limit entries.
+   * Used by the 'Last 10' tab (10 most recent past events, newest-first).
+   */
+  function selectLastN(entries, limit) {
+    const n = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : 10;
+    return [...(entries || [])]
+      .sort((a, b) => {
+        const ta = a && a.effDate ? a.effDate.getTime() : -Infinity;
+        const tb = b && b.effDate ? b.effDate.getTime() : -Infinity;
+        if (ta !== tb) return tb - ta;
+        const sa = String((a && a.item && a.item.summary) || (a && a.summary) || '');
+        const sb = String((b && b.item && b.item.summary) || (b && b.summary) || '');
+        return sb.localeCompare(sa);
+      })
+      .slice(0, n);
+  }
+
+  /**
    * Human-friendly label for an RRULE (e.g. "Weekly (Sun)", "Every 2 weeks", "Monthly").
    */
   function formatRruleLabel(rrule) {
@@ -700,6 +738,8 @@
     module.exports = {
       DEFAULT_SETTINGS,
       parseRrule,
+      applyRruleEnd,
+      selectLastN,
       formatRruleLabel,
       addExdateToIcs,
       truncateRruleUntil,
@@ -1324,7 +1364,7 @@
     const pastStart = new Date(now.getFullYear(), now.getMonth() - 6, now.getDate());
     const q = state.listSearchQuery.trim().toLowerCase();
 
-    const decorated = [];
+    let decorated = [];
     for (const item of baseFiltered) {
       if (IS_TASKS) {
         if (state.listTab === 'open' && item.completed) continue;
@@ -1335,9 +1375,10 @@
         if (!hay.includes(q)) continue;
       }
 
+      const isPastList = state.listTab === 'past' || (!IS_TASKS && state.listTab === 'last10');
       if (!IS_TASKS && item.isRecurring && item.primaryDate) {
-        const wStart = state.listTab === 'upcoming' ? startOfToday : (state.listTab === 'past' ? pastStart : pastStart);
-        const wEnd = state.listTab === 'past' ? new Date(startOfToday.getTime() - 1) : upcomingEnd;
+        const wStart = state.listTab === 'upcoming' ? startOfToday : pastStart;
+        const wEnd = isPastList ? new Date(startOfToday.getTime() - 1) : upcomingEnd;
         const occs = expandOccurrences(item, wStart, wEnd);
         for (const occ of occs) {
           decorated.push({ item, effDate: occ, effIso: toIsoDate(occ) });
@@ -1349,7 +1390,7 @@
           if (effDate) {
             const ts = effDate.getTime();
             if (state.listTab === 'upcoming' && ts < startOfToday.getTime()) continue;
-            if (state.listTab === 'past' && ts >= startOfToday.getTime()) continue;
+            if (isPastList && ts >= startOfToday.getTime()) continue;
           } else if (state.listTab !== 'all') {
             continue;
           }
@@ -1358,12 +1399,16 @@
       }
     }
 
-    decorated.sort((a, b) => {
-      const ta = a.effDate ? a.effDate.getTime() : Number.MAX_SAFE_INTEGER;
-      const tb = b.effDate ? b.effDate.getTime() : Number.MAX_SAFE_INTEGER;
-      if (ta !== tb) return ta - tb;
-      return (a.item.summary || '').localeCompare(b.item.summary || '');
-    });
+    if (!IS_TASKS && state.listTab === 'last10') {
+      decorated = selectLastN(decorated, 10);
+    } else {
+      decorated.sort((a, b) => {
+        const ta = a.effDate ? a.effDate.getTime() : Number.MAX_SAFE_INTEGER;
+        const tb = b.effDate ? b.effDate.getTime() : Number.MAX_SAFE_INTEGER;
+        if (ta !== tb) return ta - tb;
+        return (a.item.summary || '').localeCompare(b.item.summary || '');
+      });
+    }
 
     shell.innerHTML = '';
 
@@ -1420,7 +1465,7 @@
     tabs.className = 'cl-tabs-group';
     const tabDefs = IS_TASKS
       ? [['open', 'Open'], ['all', 'All'], ['completed', 'Done']]
-      : [['upcoming', 'Upcoming'], ['all', 'All'], ['past', 'Past']];
+      : [['upcoming', 'Upcoming'], ['last10', 'Last 10'], ['past', 'Past'], ['all', 'All']];
     for (const [id, lbl] of tabDefs) {
       const tb = document.createElement('button');
       tb.type = 'button';
@@ -1596,6 +1641,10 @@
     let freq = parsed ? (['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(parsed.freq) && parsed.interval === 1 ? parsed.freq : 'CUSTOM') : 'NONE';
     let selectedDays = new Set(parsed && parsed.byday.length > 0 ? parsed.byday : ['SU']);
     let customVal = parsed ? parsed.raw : '';
+    const defaultEndDate = toIsoDate(new Date(Date.now() + 365 * 86400000));
+    let endMode = parsed && parsed.count ? 'COUNT' : (parsed && parsed.until ? 'UNTIL' : 'NONE');
+    let endDateVal = parsed && parsed.until && parsed.until.isoDate ? parsed.until.isoDate : defaultEndDate;
+    let endCountVal = parsed && parsed.count ? String(parsed.count) : '10';
 
     container.innerHTML = `
       <label>Recurrence</label>
@@ -1609,13 +1658,36 @@
       </select>
       <div class="cl-weekdays-bar" style="display:none;"></div>
       <input type="text" class="cl-input cl-rec-custom" style="display:none;margin-top:6px;" placeholder="e.g. FREQ=WEEKLY;INTERVAL=2;BYDAY=SU" />
+      <div class="cl-rec-end-row" style="display:none;margin-top:6px;">
+        <label style="display:block;margin-bottom:4px;">Recurrence End</label>
+        <select class="cl-select cl-rec-end-mode">
+          <option value="NONE">Never</option>
+          <option value="UNTIL">On date</option>
+          <option value="COUNT">After N times</option>
+        </select>
+        <input type="date" class="cl-input cl-rec-end-date" style="display:none;margin-top:6px;" />
+        <input type="number" class="cl-input cl-rec-end-count" min="1" step="1" placeholder="Number of occurrences" style="display:none;margin-top:6px;" />
+      </div>
     `;
 
     const sel = container.querySelector('.cl-rec-select');
     const daysBar = container.querySelector('.cl-weekdays-bar');
     const customInp = container.querySelector('.cl-rec-custom');
+    const endRow = container.querySelector('.cl-rec-end-row');
+    const endModeSel = container.querySelector('.cl-rec-end-mode');
+    const endDateInp = container.querySelector('.cl-rec-end-date');
+    const endCountInp = container.querySelector('.cl-rec-end-count');
     sel.value = freq;
     customInp.value = customVal;
+    endModeSel.value = endMode;
+    endDateInp.value = endDateVal;
+    endCountInp.value = endCountVal;
+
+    function syncEndVisibility() {
+      endMode = endModeSel.value;
+      endDateInp.style.display = endMode === 'UNTIL' ? 'block' : 'none';
+      endCountInp.style.display = endMode === 'COUNT' ? 'block' : 'none';
+    }
 
     function renderDays() {
       daysBar.innerHTML = '';
@@ -1640,6 +1712,8 @@
       freq = sel.value;
       daysBar.style.display = freq === 'WEEKLY' ? 'flex' : 'none';
       customInp.style.display = freq === 'CUSTOM' ? 'block' : 'none';
+      endRow.style.display = (freq !== 'NONE' && freq !== 'CUSTOM') ? 'block' : 'none';
+      syncEndVisibility();
       if (freq === 'WEEKLY') renderDays();
       if (applyReminderRule && remindersInput) {
         if (freq !== 'NONE') {
@@ -1651,17 +1725,25 @@
     }
 
     sel.addEventListener('change', () => syncVisibility(true));
+    endModeSel.addEventListener('change', () => {
+      if (endModeSel.value === 'UNTIL' && !endDateInp.value) endDateInp.value = defaultEndDate;
+      if (endModeSel.value === 'COUNT' && !endCountInp.value) endCountInp.value = '10';
+      syncEndVisibility();
+    });
     syncVisibility(false);
 
     return {
       getRrule() {
         if (sel.value === 'NONE') return '';
         if (sel.value === 'CUSTOM') return customInp.value.trim().replace(/^RRULE:/i, '');
+        let base;
         if (sel.value === 'WEEKLY') {
           const days = Array.from(selectedDays).join(',');
-          return days ? `FREQ=WEEKLY;BYDAY=${days}` : 'FREQ=WEEKLY';
+          base = days ? `FREQ=WEEKLY;BYDAY=${days}` : 'FREQ=WEEKLY';
+        } else {
+          base = `FREQ=${sel.value}`;
         }
-        return `FREQ=${sel.value}`;
+        return applyRruleEnd(base, endModeSel.value, endDateInp.value, endCountInp.value);
       },
     };
   }

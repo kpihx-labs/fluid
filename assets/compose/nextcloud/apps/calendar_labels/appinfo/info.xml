@@ -5,7 +5,7 @@
     <name>Calendar Labels</name>
     <summary>Hierarchical nested label tree, native chronological list view, detail/edit panel, and smart creator for Nextcloud Calendar &amp; Tasks</summary>
     <description>Injects a Vaultwarden-style nested label sidebar into Nextcloud Calendar (VEVENT) and Tasks (VTODO) via CalDAV. Clicking any label switches the main pane into a clean, contiguous chronological list view with an interactive detail/edit sidebar and a smart label-aware creator.</description>
-    <version>2.3.0</version>
+    <version>2.4.0</version>
     <licence>agpl</licence>
     <author>Fluid</author>
     <namespace>CalendarLabels</namespace>
