@@ -120,21 +120,22 @@
   }
 
   /**
-   * Sort entries newest-first by effective date and return at most limit entries.
-   * Used by the 'Last 10' tab (10 most recent past events, newest-first).
+   * Sort decorated entries by effective date without mutating the input.
+   * direction: 'asc' (oldest-first) or 'desc' (newest-first); ties break by summary.
+   * Entries without a date always sort last.
    */
-  function selectLastN(entries, limit) {
-    const n = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : 10;
-    return [...(entries || [])]
-      .sort((a, b) => {
-        const ta = a && a.effDate ? a.effDate.getTime() : -Infinity;
-        const tb = b && b.effDate ? b.effDate.getTime() : -Infinity;
-        if (ta !== tb) return tb - ta;
-        const sa = String((a && a.item && a.item.summary) || (a && a.summary) || '');
-        const sb = String((b && b.item && b.item.summary) || (b && b.summary) || '');
-        return sb.localeCompare(sa);
-      })
-      .slice(0, n);
+  function sortEntries(entries, direction = 'asc') {
+    const desc = direction === 'desc';
+    return [...(entries || [])].sort((a, b) => {
+      const ta = a && a.effDate ? a.effDate.getTime() : null;
+      const tb = b && b.effDate ? b.effDate.getTime() : null;
+      if (ta !== null && tb !== null && ta !== tb) return desc ? tb - ta : ta - tb;
+      if (ta === null && tb !== null) return 1;
+      if (ta !== null && tb === null) return -1;
+      const sa = String((a && a.item && a.item.summary) || (a && a.summary) || '');
+      const sb = String((b && b.item && b.item.summary) || (b && b.summary) || '');
+      return desc ? sb.localeCompare(sa) : sa.localeCompare(sb);
+    });
   }
 
   /**
@@ -739,7 +740,7 @@
       DEFAULT_SETTINGS,
       parseRrule,
       applyRruleEnd,
-      selectLastN,
+      sortEntries,
       formatRruleLabel,
       addExdateToIcs,
       truncateRruleUntil,
@@ -1375,7 +1376,7 @@
         if (!hay.includes(q)) continue;
       }
 
-      const isPastList = state.listTab === 'past' || (!IS_TASKS && state.listTab === 'last10');
+      const isPastList = state.listTab === 'past';
       if (!IS_TASKS && item.isRecurring && item.primaryDate) {
         const wStart = state.listTab === 'upcoming' ? startOfToday : pastStart;
         const wEnd = isPastList ? new Date(startOfToday.getTime() - 1) : upcomingEnd;
@@ -1399,16 +1400,7 @@
       }
     }
 
-    if (!IS_TASKS && state.listTab === 'last10') {
-      decorated = selectLastN(decorated, 10);
-    } else {
-      decorated.sort((a, b) => {
-        const ta = a.effDate ? a.effDate.getTime() : Number.MAX_SAFE_INTEGER;
-        const tb = b.effDate ? b.effDate.getTime() : Number.MAX_SAFE_INTEGER;
-        if (ta !== tb) return ta - tb;
-        return (a.item.summary || '').localeCompare(b.item.summary || '');
-      });
-    }
+    decorated = sortEntries(decorated, !IS_TASKS && state.listTab === 'past' ? 'desc' : 'asc');
 
     shell.innerHTML = '';
 
@@ -1465,7 +1457,7 @@
     tabs.className = 'cl-tabs-group';
     const tabDefs = IS_TASKS
       ? [['open', 'Open'], ['all', 'All'], ['completed', 'Done']]
-      : [['upcoming', 'Upcoming'], ['last10', 'Last 10'], ['past', 'Past'], ['all', 'All']];
+      : [['upcoming', 'Upcoming'], ['past', 'Past'], ['all', 'All']];
     for (const [id, lbl] of tabDefs) {
       const tb = document.createElement('button');
       tb.type = 'button';

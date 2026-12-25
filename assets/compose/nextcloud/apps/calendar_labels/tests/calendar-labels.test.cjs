@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const {
   parseRrule,
   applyRruleEnd,
-  selectLastN,
+  sortEntries,
   formatRruleLabel,
   addExdateToIcs,
   truncateRruleUntil,
@@ -259,7 +259,7 @@ const {
   assert.equal(countedOccs.length, 2);
 }
 
-// 9. Last 10 tab selection — newest-first, capped at 10
+// 9. Past tab sorting — newest-first descending, no cap, ties by summary, no mutation
 {
   const mk = (iso, title) => ({
     item: { summary: title },
@@ -280,18 +280,35 @@ const {
     mk('2026-12-06', 'K'),
     mk('2026-12-07', 'L'),
   ];
-  const last10 = selectLastN(entries, 10);
-  assert.equal(last10.length, 10);
-  assert.equal(last10[0].effIso, '2026-12-25');
-  assert.equal(last10[1].effIso, '2026-12-24');
-  assert.equal(last10[2].effIso, '2026-12-20');
-  assert.equal(last10[9].effIso, '2026-12-03');
-  // Newest-first strictly descending dates
-  for (let i = 1; i < last10.length; i++) {
-    assert.ok(last10[i - 1].effDate.getTime() >= last10[i].effDate.getTime());
+  const snapshot = entries.map((e) => e.effIso);
+
+  // No 10-item cap: all 12 entries returned in descending order
+  const past = sortEntries(entries, 'desc');
+  assert.equal(past.length, 12);
+  assert.equal(past[0].effIso, '2026-12-25');
+  assert.equal(past[1].effIso, '2026-12-24');
+  assert.equal(past[2].effIso, '2026-12-20');
+  assert.equal(past[11].effIso, '2026-12-01');
+  for (let i = 1; i < past.length; i++) {
+    assert.ok(past[i - 1].effDate.getTime() >= past[i].effDate.getTime());
   }
+
   // Input array is not mutated
-  assert.equal(entries[0].effIso, '2026-12-20');
+  assert.deepEqual(entries.map((e) => e.effIso), snapshot);
+
+  // Same-date ties break by summary (desc: Z -> A; asc: A -> Z)
+  const ties = [mk('2026-12-12', 'Alpha'), mk('2026-12-12', 'Zeta'), mk('2026-12-12', 'Mid')];
+  assert.deepEqual(sortEntries(ties, 'desc').map((e) => e.item.summary), ['Zeta', 'Mid', 'Alpha']);
+  assert.deepEqual(sortEntries(ties, 'asc').map((e) => e.item.summary), ['Alpha', 'Mid', 'Zeta']);
+
+  // Upcoming / All stay ascending oldest-first
+  const upcoming = sortEntries(entries, 'asc');
+  assert.deepEqual(upcoming.map((e) => e.effIso), [...snapshot].sort());
+
+  // Undated entries always sort last
+  const withUndated = [...entries, { item: { summary: 'No date' }, effDate: null, effIso: '' }];
+  assert.equal(sortEntries(withUndated, 'desc')[12].item.summary, 'No date');
+  assert.equal(sortEntries(withUndated, 'asc')[12].item.summary, 'No date');
 }
 
 console.log('ALL CALENDAR_LABELS UNIT TESTS PASSED');
