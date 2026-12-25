@@ -327,6 +327,12 @@
       const end = parseIcsDate(dtendRaw);
       const due = parseIcsDate(dueRaw);
       const primaryDate = comp === 'VTODO' ? (due || start) : start;
+      let endIsoDate = end ? end.isoDate : '';
+      if (end && start && start.allDay && end.date) {
+        // RFC 5545 all-day DTEND is exclusive; subtract 1 day for inclusive end date
+        const inc = new Date(end.date.getTime() - 86400000);
+        if (inc.getTime() >= start.date.getTime()) endIsoDate = toIsoDate(inc);
+      }
 
       items.push({
         kind: comp,
@@ -339,6 +345,7 @@
         primaryDate: primaryDate ? primaryDate.date : null,
         allDay: primaryDate ? primaryDate.allDay : false,
         isoDate: primaryDate ? primaryDate.isoDate : '',
+        endIsoDate,
         startTimeStr: start ? start.timeStr : '',
         endTimeStr: end ? end.timeStr : '',
         dueTimeStr: due ? due.timeStr : '',
@@ -542,10 +549,12 @@
     const summary = prefix ? `${prefix} ${rawTitle}`.trim() : rawTitle;
 
     const dateStr = String(opts.date || '').replace(/-/g, '');
+    const endDateStr = String(opts.endDate || opts.date || '').replace(/-/g, '');
     const startTime = String(opts.startTime || DEFAULT_SETTINGS.defaultStartTime).replace(/:/g, '');
     const endTime = String(opts.endTime || DEFAULT_SETTINGS.defaultEndTime).replace(/:/g, '');
     const tz = opts.timezone || DEFAULT_SETTINGS.timezone;
     const rrule = opts.rrule ? String(opts.rrule).trim().replace(/^RRULE:/i, '') : '';
+    const exdates = Array.isArray(opts.exdates) ? opts.exdates.filter(Boolean) : [];
 
     const slug = (allTokens.join('-') + '-' + rawTitle)
       .toLowerCase()
@@ -560,13 +569,15 @@
     let dtstartLine;
     let dtendLine;
     if (opts.allDay) {
-      const d = new Date(Number(dateStr.slice(0, 4)), Number(dateStr.slice(4, 6)) - 1, Number(dateStr.slice(6, 8)) + 1);
+      const refEnd = endDateStr >= dateStr ? endDateStr : dateStr;
+      const d = new Date(Number(refEnd.slice(0, 4)), Number(refEnd.slice(4, 6)) - 1, Number(refEnd.slice(6, 8)) + 1);
       const nextDate = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
       dtstartLine = `DTSTART;VALUE=DATE:${dateStr}`;
       dtendLine = `DTEND;VALUE=DATE:${nextDate}`;
     } else {
+      const finalEnd = endDateStr >= dateStr ? endDateStr : dateStr;
       dtstartLine = `DTSTART;TZID=${tz}:${dateStr}T${startTime}00`;
-      dtendLine = `DTEND;TZID=${tz}:${dateStr}T${endTime}00`;
+      dtendLine = `DTEND;TZID=${tz}:${finalEnd}T${endTime}00`;
     }
 
     const categories = opts.syncCategories !== false ? allTokens : [];
@@ -586,6 +597,12 @@
       dtendLine,
     ];
     if (rrule) lines.push(`RRULE:${rrule}`);
+    for (const exIso of exdates) {
+      const exClean = String(exIso).replace(/-/g, '');
+      if (!exClean) continue;
+      if (opts.allDay) lines.push(`EXDATE;VALUE=DATE:${exClean}`);
+      else lines.push(`EXDATE;TZID=${tz}:${exClean}T${startTime}00`);
+    }
     lines.push(`SUMMARY:${escapeIcsText(summary)}`);
     if (opts.description && String(opts.description).trim()) {
       lines.push(`DESCRIPTION:${escapeIcsText(String(opts.description).trim())}`);
@@ -1680,9 +1697,13 @@
 
     const occIso = state.activeOccIso || item.isoDate;
     const fmtDate = formatDateHeader(occIso);
+    const isMultiDay = !IS_TASKS && !item.isRecurring && item.endIsoDate && item.endIsoDate > item.isoDate;
+    const fmtEnd = isMultiDay ? formatDateHeader(item.endIsoDate) : null;
     const timeStr = IS_TASKS
       ? (occIso ? `${fmtDate.title}${item.dueTimeStr ? ' at ' + item.dueTimeStr : ''}` : 'No due date')
-      : (item.allDay ? `${fmtDate.title} (All day)` : `${fmtDate.title} · ${item.startTimeStr || ''} – ${item.endTimeStr || ''}`);
+      : isMultiDay
+        ? `${fmtDate.title} → ${fmtEnd.title}${item.allDay ? ' (All day)' : ` · ${item.startTimeStr || ''} – ${item.endTimeStr || ''}`}`
+        : (item.allDay ? `${fmtDate.title} (All day)` : `${fmtDate.title} · ${item.startTimeStr || ''} – ${item.endTimeStr || ''}`);
 
     const fields = [
       ['Full Title', item.summary],
@@ -1890,32 +1911,36 @@
   function renderInlineEditForm(item, body, panel) {
     const selectedLabels = item._labels && item._labels.paths[0] ? [...item._labels.paths[0]] : [];
     let isDeadline = item._labels ? item._labels.crossTags.some((t) => t.toLowerCase() === 'deadline') : false;
+    const occIso = state.activeOccIso || item.isoDate || '';
 
     body.innerHTML = `
       <div class="cl-form-group">
         <label>Labels (Enter to add level)</label>
         <div class="cl-label-builder" id="cl-e-builder"></div>
       </div>
-      <div class="cl-form-group">
+      <div class="cl-form-group" style="display:flex;gap:14px;flex-wrap:wrap;">
         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
           <input type="checkbox" id="cl-e-deadline" ${isDeadline ? 'checked' : ''} />
           Prefix with [Deadline]
         </label>
+        ${!IS_TASKS ? `<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="cl-e-allday" ${item.allDay ? 'checked' : ''} /> All day</label>` : ''}
       </div>
       <div class="cl-form-group">
         <label>Title</label>
         <input type="text" id="cl-e-title" class="cl-input" value="" />
       </div>
-      <div class="cl-form-group">
-        <label>${IS_TASKS ? 'Due Date' : 'Date'}</label>
-        <input type="date" id="cl-e-date" class="cl-input" value="${item.isoDate || ''}" />
-      </div>
       ${
         IS_TASKS
-          ? `<div class="cl-form-group"><label>Due Time</label><input type="time" id="cl-e-start" class="cl-input" value="${item.dueTimeStr || state.settings.defaultStartTime}" /></div>`
-          : `<div class="cl-form-group"><div class="cl-row-2"><div><label>Start</label><input type="time" id="cl-e-start" class="cl-input" value="${item.startTimeStr || state.settings.defaultStartTime}" /></div><div><label>End</label><input type="time" id="cl-e-end" class="cl-input" value="${item.endTimeStr || state.settings.defaultEndTime}" /></div></div></div>`
+          ? `<div class="cl-form-group"><div class="cl-row-2"><div><label>Due Date</label><input type="date" id="cl-e-date" class="cl-input" value="${item.isoDate || ''}" /></div><div><label>Due Time</label><input type="time" id="cl-e-start" class="cl-input" value="${item.dueTimeStr || state.settings.defaultStartTime}" /></div></div></div>`
+          : `<div class="cl-form-group"><div class="cl-row-2"><div><label>Start Date</label><input type="date" id="cl-e-date" class="cl-input" value="${item.isoDate || ''}" /></div><div><label>End Date</label><input type="date" id="cl-e-enddate" class="cl-input" value="${item.endIsoDate || item.isoDate || ''}" /></div></div></div>
+             <div class="cl-form-group" id="cl-e-times-wrap" style="${item.allDay ? 'display:none;' : ''}"><div class="cl-row-2"><div><label>Start Time</label><input type="time" id="cl-e-start" class="cl-input" value="${item.startTimeStr || state.settings.defaultStartTime}" /></div><div><label>End Time</label><input type="time" id="cl-e-end" class="cl-input" value="${item.endTimeStr || state.settings.defaultEndTime}" /></div></div></div>`
       }
       <div class="cl-form-group" id="cl-e-rec-wrap"></div>
+      ${
+        item.isRecurring && !IS_TASKS
+          ? `<div class="cl-form-group"><label>Edit Scope</label><select id="cl-e-scope" class="cl-select"><option value="series">Entire series (preserves existing EXDATEs)</option><option value="single">Only this occurrence (${occIso})</option></select></div>`
+          : ''
+      }
       <div class="cl-form-group">
         <label>Reminders (empty for recurring by default)</label>
         <input type="text" id="cl-e-rem" class="cl-input" value="${(item.reminders || []).join(', ')}" />
@@ -1928,6 +1953,14 @@
 
     body.querySelector('#cl-e-title').value = item._labels ? item._labels.cleanTitle : item.summary;
     body.querySelector('#cl-e-desc').value = item.description || '';
+
+    const alldayCb = body.querySelector('#cl-e-allday');
+    const timesWrap = body.querySelector('#cl-e-times-wrap');
+    if (alldayCb && timesWrap) {
+      alldayCb.addEventListener('change', () => {
+        timesWrap.style.display = alldayCb.checked ? 'none' : '';
+      });
+    }
 
     const remInput = body.querySelector('#cl-e-rem');
     const recWidget = mountRecurrenceWidget(
@@ -1993,15 +2026,50 @@
     btnSave.onclick = async () => {
       const title = body.querySelector('#cl-e-title').value.trim();
       const date = body.querySelector('#cl-e-date').value;
+      const endDateEl = body.querySelector('#cl-e-enddate');
+      const endDate = endDateEl ? endDateEl.value : date;
+      const allDay = alldayCb ? alldayCb.checked : false;
       const startTime = body.querySelector('#cl-e-start').value;
       const endEl = body.querySelector('#cl-e-end');
       const endTime = endEl ? endEl.value : state.settings.defaultEndTime;
       const desc = body.querySelector('#cl-e-desc').value;
       const rrule = recWidget.getRrule();
+      const scopeEl = body.querySelector('#cl-e-scope');
+      const editScope = scopeEl ? scopeEl.value : 'series';
       const reminders = remInput.value.split(',').map((s) => s.trim()).filter(Boolean);
       if (!title) { showToast('Title is required.'); return; }
       btnSave.disabled = true;
       try {
+        if (!IS_TASKS && item.isRecurring && editScope === 'single' && occIso) {
+          // 1) Exclude this occurrence from parent series via EXDATE
+          const updatedParent = addExdateToIcs(item.rawIcs, occIso, item);
+          await putItemCalDav(item.href, updatedParent);
+          // 2) Create standalone single-occurrence event on occIso
+          const singleBuilt = buildIcsEvent({
+            labels: selectedLabels,
+            isDeadline,
+            title,
+            date: occIso,
+            endDate: occIso,
+            allDay,
+            startTime,
+            endTime,
+            timezone: state.settings.timezone,
+            rrule: '',
+            description: desc,
+            reminders,
+            syncCategories: state.settings.syncCategoriesFromBrackets,
+            uidDomain: window.location.hostname || 'calendar.local',
+          });
+          const base = item.calendarHref.endsWith('/') ? item.calendarHref : `${item.calendarHref}/`;
+          await putItemCalDav(`${base}${singleBuilt.filename}`, singleBuilt.ics);
+          state.activeItemUid = singleBuilt.uid;
+          state.editMode = false;
+          showToast(`Updated single occurrence (${occIso}).`);
+          await syncAllItems();
+          return;
+        }
+
         const built = IS_TASKS
           ? buildIcsTodo({
               uid: item.uid,
@@ -2024,10 +2092,13 @@
               isDeadline,
               title,
               date,
+              endDate,
+              allDay,
               startTime,
               endTime,
               timezone: state.settings.timezone,
               rrule,
+              exdates: item.exdates || [],
               description: desc,
               reminders,
               syncCategories: state.settings.syncCategoriesFromBrackets,

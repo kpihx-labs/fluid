@@ -193,4 +193,32 @@ const {
   assert.equal(filterEvents([recParsed, oneOff], ['ops'], 'OR', 'recurring').length, 1);
 }
 
+// 7. EXDATE preservation on series edit + multi-day & all-day round-trip
+{
+  const preserved = buildIcsEvent({
+    labels: ['Ops'],
+    title: 'Weekly Sync',
+    date: '2026-12-27',
+    rrule: 'FREQ=WEEKLY;BYDAY=SU',
+    exdates: ['2027-01-03'],
+    uidDomain: 'example.org',
+  });
+  assert.match(preserved.ics, /EXDATE;TZID=Europe\/Paris:20270103T070000/);
+
+  const multiAllDay = buildIcsEvent({
+    labels: ['Academic', 'X', '3A'],
+    title: 'P2 Exams',
+    date: '2027-03-15',
+    endDate: '2027-03-17',
+    allDay: true,
+    uidDomain: 'example.org',
+  });
+  assert.match(multiAllDay.ics, /DTSTART;VALUE=DATE:20270315/);
+  assert.match(multiAllDay.ics, /DTEND;VALUE=DATE:20270318/);
+  const parsedMulti = parseIcsEvents(multiAllDay.ics, { id: 'personal', name: 'Personal', color: '#0082c9' })[0];
+  assert.equal(parsedMulti.allDay, true);
+  assert.equal(parsedMulti.isoDate, '2027-03-15');
+  assert.equal(parsedMulti.endIsoDate, '2027-03-17');
+}
+
 console.log('ALL CALENDAR_LABELS UNIT TESTS PASSED');
