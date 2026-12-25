@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const {
   parseRrule,
   formatRruleLabel,
+  addExdateToIcs,
+  truncateRruleUntil,
   expandOccurrences,
   getEffectiveDate,
   parseIcsItems,
@@ -164,6 +166,24 @@ const {
   assert.deepEqual(
     occs.map((d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`),
     ['2026-12-27', '2027-01-03', '2027-01-10', '2027-01-17']
+  );
+
+  // Delete ONLY one occurrence via EXDATE (2027-01-03) -> 3 Sundays remain
+  const withExdate = addExdateToIcs(recBuilt.ics, '2027-01-03', recParsed);
+  const parsedEx = parseIcsEvents(withExdate, { id: 'personal', name: 'Personal', color: '#0082c9' })[0];
+  const occsEx = expandOccurrences(parsedEx, new Date(2026, 11, 25), new Date(2027, 0, 18));
+  assert.deepEqual(
+    occsEx.map((d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`),
+    ['2026-12-27', '2027-01-10', '2027-01-17']
+  );
+
+  // Delete THIS AND FUTURE occurrences from 2027-01-10 via UNTIL -> 2 Sundays remain
+  const truncated = truncateRruleUntil(recBuilt.ics, '2027-01-10');
+  const parsedTrunc = parseIcsEvents(truncated, { id: 'personal', name: 'Personal', color: '#0082c9' })[0];
+  const occsTrunc = expandOccurrences(parsedTrunc, new Date(2026, 11, 25), new Date(2027, 0, 18));
+  assert.deepEqual(
+    occsTrunc.map((d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`),
+    ['2026-12-27', '2027-01-03']
   );
 
   // Recurrence filter: all vs oneoff vs recurring

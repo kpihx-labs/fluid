@@ -116,13 +116,49 @@
   }
 
   /**
+   * Add an EXDATE for a specific ISO date ('YYYY-MM-DD') to an existing ICS payload.
+   */
+  function addExdateToIcs(icsText, occIso, item) {
+    const cleanDate = String(occIso || '').replace(/-/g, '');
+    if (!cleanDate) return icsText;
+    let exLine;
+    if (item && item.allDay) {
+      exLine = `EXDATE;VALUE=DATE:${cleanDate}`;
+    } else {
+      const startTime = ((item && item.startTimeStr) || DEFAULT_SETTINGS.defaultStartTime).replace(/:/g, '');
+      const tz = (item && item.tzid) || DEFAULT_SETTINGS.timezone;
+      exLine = `EXDATE;TZID=${tz}:${cleanDate}T${startTime}00`;
+    }
+    return String(icsText).replace(/END:VEVENT/, `${exLine}\r\nEND:VEVENT`);
+  }
+
+  /**
+   * Truncate an RRULE in an ICS payload so it ends strictly before occIso ('YYYY-MM-DD').
+   */
+  function truncateRruleUntil(icsText, occIso) {
+    const [y, m, d] = String(occIso || '').split('-').map(Number);
+    if (!y || !m || !d) return icsText;
+    const prev = new Date(Date.UTC(y, m - 1, d - 1, 23, 59, 59));
+    const untilStr = `${prev.getUTCFullYear()}${pad2(prev.getUTCMonth() + 1)}${pad2(prev.getUTCDate())}T235959Z`;
+    return String(icsText).replace(/^RRULE:([^\r\n]+)/m, (_, rawRule) => {
+      const kept = rawRule
+        .split(';')
+        .filter((part) => !/^UNTIL=/i.test(part) && !/^COUNT=/i.test(part));
+      kept.push(`UNTIL=${untilStr}`);
+      return `RRULE:${kept.join(';')}`;
+    });
+  }
+
+  /**
    * Expand a recurring item into all real occurrence Dates within [windowStart, windowEnd],
-   * respecting INTERVAL, BYDAY, UNTIL, COUNT, and a safety cap maxOccurrences.
+   * respecting INTERVAL, BYDAY, UNTIL, COUNT, EXDATE, and a safety cap maxOccurrences.
    */
   function expandOccurrences(item, windowStart, windowEnd, maxOccurrences) {
     if (!item || !item.primaryDate) return [];
     const base = item.primaryDate;
+    const exSet = new Set(Array.isArray(item.exdates) ? item.exdates : []);
     if (!item.rrule) {
+      if (exSet.has(toIsoDate(base))) return [];
       if (windowStart && base.getTime() < windowStart.getTime()) return [];
       if (windowEnd && base.getTime() > windowEnd.getTime()) return [];
       return [base];
@@ -142,12 +178,18 @@
     const results = [];
     let generatedTotal = 0;
 
+    function maybePush(dt) {
+      if (dt.getTime() >= startMs && !exSet.has(toIsoDate(dt))) {
+        results.push(new Date(dt.getTime()));
+      }
+    }
+
     if (p.freq === 'DAILY') {
       const cur = new Date(base.getTime());
       let safety = 0;
       while (cur.getTime() <= endMs && generatedTotal < maxTotalCount && results.length < cap && safety < 4000) {
         generatedTotal++;
-        if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+        maybePush(cur);
         cur.setDate(cur.getDate() + p.interval);
         safety++;
       }
@@ -163,7 +205,7 @@
         const weeksDiff = Math.floor((curMidnight - baseMidnight) / (7 * 86400000));
         if (weeksDiff >= 0 && weeksDiff % p.interval === 0 && targetDays.includes(cur.getDay())) {
           generatedTotal++;
-          if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+          maybePush(cur);
         }
         cur.setDate(cur.getDate() + 1);
         safety++;
@@ -173,7 +215,7 @@
       let safety = 0;
       while (cur.getTime() <= endMs && generatedTotal < maxTotalCount && results.length < cap && safety < 500) {
         generatedTotal++;
-        if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+        maybePush(cur);
         cur.setMonth(cur.getMonth() + p.interval);
         safety++;
       }
@@ -182,12 +224,12 @@
       let safety = 0;
       while (cur.getTime() <= endMs && generatedTotal < maxTotalCount && results.length < cap && safety < 100) {
         generatedTotal++;
-        if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+        maybePush(cur);
         cur.setFullYear(cur.getFullYear() + p.interval);
         safety++;
       }
     } else {
-      if (base.getTime() >= startMs && base.getTime() <= endMs) results.push(base);
+      if (base.getTime() >= startMs && base.getTime() <= endMs && !exSet.has(toIsoDate(base))) results.push(base);
     }
 
     return results;
@@ -225,10 +267,12 @@
       let dtendRaw = '';
       let dueRaw = '';
       let rrule = '';
+      let tzid = '';
       let status = comp === 'VTODO' ? 'NEEDS-ACTION' : 'CONFIRMED';
       let priority = 0;
       const categories = [];
       const reminders = [];
+      const exdates = [];
       let inAlarm = false;
 
       for (const line of lines) {
@@ -255,10 +299,20 @@
         if (propName === 'UID') uid = value.trim();
         else if (propName === 'SUMMARY') summary = unescapeIcsText(value);
         else if (propName === 'DESCRIPTION') description = unescapeIcsText(value);
-        else if (propName === 'DTSTART') dtstartRaw = value.trim();
+        else if (propName === 'DTSTART') {
+          dtstartRaw = value.trim();
+          const tzM = /TZID=([^;]+)/i.exec(propPart);
+          if (tzM) tzid = tzM[1];
+        }
         else if (propName === 'DTEND') dtendRaw = value.trim();
         else if (propName === 'DUE') dueRaw = value.trim();
         else if (propName === 'RRULE') rrule = value.trim();
+        else if (propName === 'EXDATE') {
+          for (const rawEx of value.split(',')) {
+            const pEx = parseIcsDate(rawEx.trim());
+            if (pEx && pEx.isoDate) exdates.push(pEx.isoDate);
+          }
+        }
         else if (propName === 'STATUS') status = value.trim().toUpperCase();
         else if (propName === 'PRIORITY') priority = Number(value.trim()) || 0;
         else if (propName === 'CATEGORIES') {
@@ -289,6 +343,8 @@
         endTimeStr: end ? end.timeStr : '',
         dueTimeStr: due ? due.timeStr : '',
         rrule,
+        tzid,
+        exdates,
         isRecurring: Boolean(rrule),
         rruleLabel: formatRruleLabel(rrule),
         status,
@@ -628,6 +684,8 @@
       DEFAULT_SETTINGS,
       parseRrule,
       formatRruleLabel,
+      addExdateToIcs,
+      truncateRruleUntil,
       expandOccurrences,
       getEffectiveDate,
       parseIcsItems,
@@ -681,6 +739,7 @@
     sectionCollapsed: false,
     listTab: IS_TASKS ? 'open' : 'upcoming',
     activeItemUid: null,
+    activeOccIso: null,
     editMode: false,
   };
 
@@ -1418,11 +1477,11 @@
         hdr.innerHTML = `<span>${fmt.title}</span><span class="cl-date-header-sub">${fmt.sub}</span>`;
         sec.appendChild(hdr);
 
-        for (const { item } of groupEntries) {
+        for (const { item, effIso } of groupEntries) {
           const row = document.createElement('div');
           row.className =
             'cl-list-row' +
-            (state.activeItemUid === item.uid ? ' cl-row-active' : '') +
+            (state.activeItemUid === item.uid && (!state.activeOccIso || state.activeOccIso === effIso) ? ' cl-row-active' : '') +
             (item.completed ? ' cl-completed' : '');
 
           if (IS_TASKS) {
@@ -1493,6 +1552,7 @@
           row.appendChild(meta);
           row.addEventListener('click', () => {
             state.activeItemUid = item.uid;
+            state.activeOccIso = effIso || item.isoDate;
             state.editMode = false;
             renderMainPane();
           });
@@ -1618,10 +1678,10 @@
       return panel;
     }
 
-    const effDate = item.isRecurring ? getEffectiveDate(item, new Date()) : item.primaryDate;
-    const fmtDate = formatDateHeader(effDate ? toIsoDate(effDate) : item.isoDate);
+    const occIso = state.activeOccIso || item.isoDate;
+    const fmtDate = formatDateHeader(occIso);
     const timeStr = IS_TASKS
-      ? (item.isoDate ? `${fmtDate.title}${item.dueTimeStr ? ' at ' + item.dueTimeStr : ''}` : 'No due date')
+      ? (occIso ? `${fmtDate.title}${item.dueTimeStr ? ' at ' + item.dueTimeStr : ''}` : 'No due date')
       : (item.allDay ? `${fmtDate.title} (All day)` : `${fmtDate.title} · ${item.startTimeStr || ''} – ${item.endTimeStr || ''}`);
 
     const fields = [
@@ -1703,12 +1763,12 @@
       btnDone.textContent = item.completed ? 'Reopen' : 'Mark Done';
       btnDone.addEventListener('click', () => toggleTaskCompleted(item).catch((e) => showToast(e.message)));
       actions.appendChild(btnDone);
-    } else if (item.isoDate) {
+    } else if (occIso) {
       const btnJump = document.createElement('button');
       btnJump.type = 'button';
       btnJump.className = 'cl-btn';
       btnJump.textContent = 'Open in Grid';
-      btnJump.addEventListener('click', () => jumpToCalendarDate(effDate ? toIsoDate(effDate) : item.isoDate));
+      btnJump.addEventListener('click', () => jumpToCalendarDate(occIso));
       actions.appendChild(btnJump);
     }
 
@@ -1718,10 +1778,15 @@
       btnDel.className = 'cl-btn cl-btn-danger';
       btnDel.textContent = 'Delete';
       btnDel.addEventListener('click', async () => {
+        if (item.isRecurring) {
+          openRecurringDeleteModal(item, occIso);
+          return;
+        }
         if (!window.confirm(`Delete "${item.summary}"?`)) return;
         try {
           await deleteItemCalDav(item.href);
           state.activeItemUid = null;
+          state.activeOccIso = null;
           showToast('Deleted.');
           await syncAllItems();
         } catch (err) {
@@ -1733,6 +1798,93 @@
 
     panel.appendChild(actions);
     return panel;
+  }
+
+  function openRecurringDeleteModal(item, occIso) {
+    const existing = document.getElementById('cl-modal-backdrop');
+    if (existing) existing.remove();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'cl-modal-backdrop';
+    backdrop.className = 'cl-modal-backdrop';
+    backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
+
+    const modal = document.createElement('div');
+    modal.className = 'cl-modal';
+    const fmt = formatDateHeader(occIso);
+    modal.innerHTML = `
+      <div class="cl-modal-head">
+        <h3>Delete Recurring ${IS_TASKS ? 'Task' : 'Event'}</h3>
+        <button type="button" class="cl-icon-btn" id="cl-d-close" style="font-size:18px;">×</button>
+      </div>
+      <p style="margin:0 0 14px;font-size:13px;color:var(--color-text-maxcontrast,#aaa);">
+        <strong>${item.summary}</strong><br/>Selected occurrence: <strong>${fmt.title}</strong>
+      </p>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button type="button" class="cl-btn" id="cl-d-one" style="text-align:left;padding:10px 14px;">
+          <strong>1. Only this occurrence</strong> (${fmt.title})
+        </button>
+        <button type="button" class="cl-btn" id="cl-d-future" style="text-align:left;padding:10px 14px;">
+          <strong>2. This and all future occurrences</strong> (from ${fmt.title} onward)
+        </button>
+        <button type="button" class="cl-btn cl-btn-danger" id="cl-d-all" style="text-align:left;padding:10px 14px;">
+          <strong>3. Entire series</strong> (all past and future occurrences)
+        </button>
+      </div>
+      <div class="cl-modal-footer">
+        <button type="button" class="cl-btn" id="cl-d-cancel">Cancel</button>
+      </div>
+    `;
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    modal.querySelector('#cl-d-close').onclick = () => backdrop.remove();
+    modal.querySelector('#cl-d-cancel').onclick = () => backdrop.remove();
+
+    modal.querySelector('#cl-d-one').onclick = async () => {
+      try {
+        const updatedIcs = addExdateToIcs(item.rawIcs, occIso, item);
+        await putItemCalDav(item.href, updatedIcs);
+        backdrop.remove();
+        state.activeItemUid = null;
+        state.activeOccIso = null;
+        showToast(`Deleted occurrence ${occIso}.`);
+        await syncAllItems();
+      } catch (err) {
+        showToast(`Failed: ${err.message}`);
+      }
+    };
+
+    modal.querySelector('#cl-d-future').onclick = async () => {
+      try {
+        if (occIso <= item.isoDate) {
+          await deleteItemCalDav(item.href);
+        } else {
+          const updatedIcs = truncateRruleUntil(item.rawIcs, occIso);
+          await putItemCalDav(item.href, updatedIcs);
+        }
+        backdrop.remove();
+        state.activeItemUid = null;
+        state.activeOccIso = null;
+        showToast(`Deleted from ${occIso} onward.`);
+        await syncAllItems();
+      } catch (err) {
+        showToast(`Failed: ${err.message}`);
+      }
+    };
+
+    modal.querySelector('#cl-d-all').onclick = async () => {
+      try {
+        await deleteItemCalDav(item.href);
+        backdrop.remove();
+        state.activeItemUid = null;
+        state.activeOccIso = null;
+        showToast('Deleted entire series.');
+        await syncAllItems();
+      } catch (err) {
+        showToast(`Failed: ${err.message}`);
+      }
+    };
   }
 
   function renderInlineEditForm(item, body, panel) {
