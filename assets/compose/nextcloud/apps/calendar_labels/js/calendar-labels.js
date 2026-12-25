@@ -116,54 +116,94 @@
   }
 
   /**
+   * Expand a recurring item into all real occurrence Dates within [windowStart, windowEnd],
+   * respecting INTERVAL, BYDAY, UNTIL, COUNT, and a safety cap maxOccurrences.
+   */
+  function expandOccurrences(item, windowStart, windowEnd, maxOccurrences) {
+    if (!item || !item.primaryDate) return [];
+    const base = item.primaryDate;
+    if (!item.rrule) {
+      if (windowStart && base.getTime() < windowStart.getTime()) return [];
+      if (windowEnd && base.getTime() > windowEnd.getTime()) return [];
+      return [base];
+    }
+
+    const p = parseRrule(item.rrule);
+    if (!p) return [base];
+
+    const cap = maxOccurrences || (p.freq === 'DAILY' ? 90 : 52);
+    const startMs = windowStart ? windowStart.getTime() : -Infinity;
+    const endMs = Math.min(
+      windowEnd ? windowEnd.getTime() : Infinity,
+      p.until && p.until.date ? p.until.date.getTime() : Infinity
+    );
+    const maxTotalCount = p.count || Infinity;
+
+    const results = [];
+    let generatedTotal = 0;
+
+    if (p.freq === 'DAILY') {
+      const cur = new Date(base.getTime());
+      let safety = 0;
+      while (cur.getTime() <= endMs && generatedTotal < maxTotalCount && results.length < cap && safety < 4000) {
+        generatedTotal++;
+        if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+        cur.setDate(cur.getDate() + p.interval);
+        safety++;
+      }
+    } else if (p.freq === 'WEEKLY') {
+      const targetDays = p.byday.length > 0
+        ? p.byday.map((d) => WEEKDAY_CODES.indexOf(d)).filter((i) => i >= 0)
+        : [base.getDay()];
+      const cur = new Date(base.getTime());
+      const baseMidnight = new Date(base.getFullYear(), base.getMonth(), base.getDate()).getTime();
+      let safety = 0;
+      while (cur.getTime() <= endMs && generatedTotal < maxTotalCount && results.length < cap && safety < 4000) {
+        const curMidnight = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate()).getTime();
+        const weeksDiff = Math.floor((curMidnight - baseMidnight) / (7 * 86400000));
+        if (weeksDiff >= 0 && weeksDiff % p.interval === 0 && targetDays.includes(cur.getDay())) {
+          generatedTotal++;
+          if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+        }
+        cur.setDate(cur.getDate() + 1);
+        safety++;
+      }
+    } else if (p.freq === 'MONTHLY') {
+      const cur = new Date(base.getTime());
+      let safety = 0;
+      while (cur.getTime() <= endMs && generatedTotal < maxTotalCount && results.length < cap && safety < 500) {
+        generatedTotal++;
+        if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+        cur.setMonth(cur.getMonth() + p.interval);
+        safety++;
+      }
+    } else if (p.freq === 'YEARLY') {
+      const cur = new Date(base.getTime());
+      let safety = 0;
+      while (cur.getTime() <= endMs && generatedTotal < maxTotalCount && results.length < cap && safety < 100) {
+        generatedTotal++;
+        if (cur.getTime() >= startMs) results.push(new Date(cur.getTime()));
+        cur.setFullYear(cur.getFullYear() + p.interval);
+        safety++;
+      }
+    } else {
+      if (base.getTime() >= startMs && base.getTime() <= endMs) results.push(base);
+    }
+
+    return results;
+  }
+
+  /**
    * Compute the next occurrence >= refDate for a recurring item (or primaryDate if already >= refDate).
    */
   function getEffectiveDate(item, refDate) {
     if (!item || !item.primaryDate) return null;
-    const base = item.primaryDate;
-    if (!item.rrule) return base;
-
+    if (!item.rrule) return item.primaryDate;
     const ref = refDate || new Date();
-    const refDay = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate()).getTime();
-    if (base.getTime() >= refDay) return base;
-
-    const p = parseRrule(item.rrule);
-    if (!p) return base;
-    if (p.until && p.until.date && p.until.date.getTime() < refDay) return base;
-
-    const candidate = new Date(base.getTime());
-    const maxSteps = 2000;
-    let steps = 0;
-
-    if (p.freq === 'DAILY') {
-      const diffDays = Math.ceil((refDay - base.getTime()) / 86400000);
-      const jumps = Math.ceil(diffDays / p.interval) * p.interval;
-      candidate.setDate(candidate.getDate() + jumps);
-    } else if (p.freq === 'WEEKLY') {
-      const targetDays = p.byday.length > 0 ? p.byday.map((d) => WEEKDAY_CODES.indexOf(d)).filter((i) => i >= 0) : [base.getDay()];
-      while ((candidate.getTime() < refDay || !targetDays.includes(candidate.getDay())) && steps < maxSteps) {
-        candidate.setDate(candidate.getDate() + 1);
-        steps++;
-        if (candidate.getTime() >= refDay && targetDays.includes(candidate.getDay())) {
-          if (p.interval === 1) break;
-          const weeksSince = Math.floor((candidate.getTime() - base.getTime()) / (7 * 86400000));
-          if (weeksSince % p.interval === 0) break;
-        }
-      }
-    } else if (p.freq === 'MONTHLY') {
-      while (candidate.getTime() < refDay && steps < 500) {
-        candidate.setMonth(candidate.getMonth() + p.interval);
-        steps++;
-      }
-    } else if (p.freq === 'YEARLY') {
-      while (candidate.getTime() < refDay && steps < 200) {
-        candidate.setFullYear(candidate.getFullYear() + p.interval);
-        steps++;
-      }
-    }
-
-    if (p.until && p.until.date && candidate.getTime() > p.until.date.getTime()) return base;
-    return candidate;
+    const refStart = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate());
+    const farEnd = new Date(ref.getFullYear() + 3, ref.getMonth(), ref.getDate());
+    const occs = expandOccurrences(item, refStart, farEnd, 1);
+    return occs.length > 0 ? occs[0] : item.primaryDate;
   }
 
   /**
@@ -588,6 +628,7 @@
       DEFAULT_SETTINGS,
       parseRrule,
       formatRruleLabel,
+      expandOccurrences,
       getEffectiveDate,
       parseIcsItems,
       parseIcsEvents,
@@ -1202,31 +1243,43 @@
 
     const baseFiltered = filterEvents(state.items, state.selected, state.settings.filterMode, state.recurrenceFilter);
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const upcomingEnd = new Date(now.getFullYear() + 1, now.getMonth(), now.getDate());
+    const pastStart = new Date(now.getFullYear(), now.getMonth() - 6, now.getDate());
     const q = state.listSearchQuery.trim().toLowerCase();
 
     const decorated = [];
     for (const item of baseFiltered) {
-      const effDate = item.isRecurring ? getEffectiveDate(item, now) : item.primaryDate;
-      const effIso = effDate ? toIsoDate(effDate) : item.isoDate;
-
       if (IS_TASKS) {
         if (state.listTab === 'open' && item.completed) continue;
         if (state.listTab === 'completed' && !item.completed) continue;
-      } else {
-        if (effDate) {
-          const ts = effDate.getTime();
-          if (state.listTab === 'upcoming' && ts < startOfToday) continue;
-          if (state.listTab === 'past' && ts >= startOfToday) continue;
-        } else if (state.listTab !== 'all') {
-          continue;
-        }
       }
       if (q) {
         const hay = `${item.summary} ${item.description} ${item.calendarName} ${item.rruleLabel}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
-      decorated.push({ item, effDate, effIso });
+
+      if (!IS_TASKS && item.isRecurring && item.primaryDate) {
+        const wStart = state.listTab === 'upcoming' ? startOfToday : (state.listTab === 'past' ? pastStart : pastStart);
+        const wEnd = state.listTab === 'past' ? new Date(startOfToday.getTime() - 1) : upcomingEnd;
+        const occs = expandOccurrences(item, wStart, wEnd);
+        for (const occ of occs) {
+          decorated.push({ item, effDate: occ, effIso: toIsoDate(occ) });
+        }
+      } else {
+        const effDate = item.primaryDate;
+        const effIso = item.isoDate;
+        if (!IS_TASKS) {
+          if (effDate) {
+            const ts = effDate.getTime();
+            if (state.listTab === 'upcoming' && ts < startOfToday.getTime()) continue;
+            if (state.listTab === 'past' && ts >= startOfToday.getTime()) continue;
+          } else if (state.listTab !== 'all') {
+            continue;
+          }
+        }
+        decorated.push({ item, effDate, effIso });
+      }
     }
 
     decorated.sort((a, b) => {

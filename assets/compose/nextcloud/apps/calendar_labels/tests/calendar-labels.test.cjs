@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const {
   parseRrule,
   formatRruleLabel,
+  expandOccurrences,
   getEffectiveDate,
   parseIcsItems,
   parseIcsEvents,
@@ -156,6 +157,14 @@ const {
   assert.equal(nextOcc.getFullYear(), 2027);
   assert.equal(nextOcc.getMonth(), 0);
   assert.equal(nextOcc.getDate(), 10);
+
+  // Full multi-occurrence expansion: 4 Sundays between 2026-12-27 and 2027-01-18
+  const occs = expandOccurrences(recParsed, new Date(2026, 11, 25), new Date(2027, 0, 18));
+  assert.equal(occs.length, 4);
+  assert.deepEqual(
+    occs.map((d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`),
+    ['2026-12-27', '2027-01-03', '2027-01-10', '2027-01-17']
+  );
 
   // Recurrence filter: all vs oneoff vs recurring
   const oneOff = { uid: 'u1', summary: '[Ops] One-time deploy', categories: ['Ops'], isRecurring: false, rrule: '' };
