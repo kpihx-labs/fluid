@@ -106,7 +106,8 @@
     const p = parseRrule(rrule);
     if (!p) return '';
     const map = { DAILY: 'Daily', WEEKLY: 'Weekly', MONTHLY: 'Monthly', YEARLY: 'Yearly' };
-    const base = p.interval > 1 ? `Every ${p.interval} ${p.freq.toLowerCase().replace('ly', '')}s` : (map[p.freq] || p.freq);
+    const unitMap = { DAILY: 'days', WEEKLY: 'weeks', MONTHLY: 'months', YEARLY: 'years' };
+    const base = p.interval > 1 ? `Every ${p.interval} ${unitMap[p.freq] || p.freq.toLowerCase()}` : (map[p.freq] || p.freq);
     if (p.freq === 'WEEKLY' && p.byday.length > 0) {
       const days = p.byday.map((d) => WEEKDAY_LABELS[d] || d).join(',');
       return `${base} (${days})`;
