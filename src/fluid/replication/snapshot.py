@@ -109,7 +109,7 @@ def _tar_volume(vol: str, dest_tar: Path) -> bool:
         assert comp.stdin is not None
         res = subprocess.run(
             [
-                "docker", "run", "--rm", "-v", f"{vol}:/src:ro", "alpine:latest",
+                "docker", "run", "--rm", "--name", f"fluid-tar-snapshot-{dest_tar.stem}-{os.getpid()}", "--label", "fluid.helper=true", "-v", f"{vol}:/src:ro", "alpine:latest",
                 "tar", "-C", "/src", "-cf", "-", ".",
             ],
             stdout=comp.stdin,

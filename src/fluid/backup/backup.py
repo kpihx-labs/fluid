@@ -158,7 +158,7 @@ def tar_dir(src: Path, archive: Path) -> None:
 def tar_docker_volume(vol: str, archive: Path) -> None:
     with archive.open("wb") as out:
         r = subprocess.run(
-            ["docker", "run", "--rm", "-v", f"{vol}:/src:ro", "alpine:latest", "tar", "-C", "/src", "-czf", "-", "."],
+            ["docker", "run", "--rm", "--name", f"fluid-tar-backup-{archive.stem}-{os.getpid()}", "--label", "fluid.helper=true", "-v", f"{vol}:/src:ro", "alpine:latest", "tar", "-C", "/src", "-czf", "-", "."],
             stdout=out,
             stderr=subprocess.PIPE,
             check=False,
