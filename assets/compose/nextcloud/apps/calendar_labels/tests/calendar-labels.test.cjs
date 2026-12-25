@@ -2,6 +2,9 @@
 
 const assert = require('node:assert/strict');
 const {
+  parseRrule,
+  formatRruleLabel,
+  getEffectiveDate,
   parseIcsItems,
   parseIcsEvents,
   parseEventLabels,
@@ -123,6 +126,42 @@ const {
   assert.equal(parsed[0].priority, 1);
   assert.equal(parsed[0].isoDate, '2027-03-10');
   assert.deepEqual(parsed[0].reminders, ['-P1D']);
+}
+
+// 6. RRULE parsing, human labels, next-occurrence calculation, auto-no-reminders & recurrence filter
+{
+  const parsedRule = parseRrule('FREQ=WEEKLY;BYDAY=SU');
+  assert.equal(parsedRule.freq, 'WEEKLY');
+  assert.deepEqual(parsedRule.byday, ['SU']);
+  assert.equal(formatRruleLabel('FREQ=WEEKLY;BYDAY=SU'), 'Weekly (Sun)');
+  assert.equal(formatRruleLabel('FREQ=MONTHLY'), 'Monthly');
+
+  // Recurring event defaults to NO reminders (VALARM)
+  const recBuilt = buildIcsEvent({
+    labels: ['Ops'],
+    title: 'Weekly Sync',
+    date: '2026-12-27',
+    rrule: 'FREQ=WEEKLY;BYDAY=SU',
+    uidDomain: 'example.org',
+  });
+  assert.match(recBuilt.ics, /RRULE:FREQ=WEEKLY;BYDAY=SU/);
+  assert.equal((recBuilt.ics.match(/BEGIN:VALARM/g) || []).length, 0);
+
+  const recParsed = parseIcsEvents(recBuilt.ics, { id: 'personal', name: 'Personal', color: '#0082c9' })[0];
+  assert.equal(recParsed.isRecurring, true);
+  assert.equal(recParsed.rruleLabel, 'Weekly (Sun)');
+
+  // Next occurrence when DTSTART is in the past (ref = Wed 2027-01-06 -> next Sunday = 2027-01-10)
+  const nextOcc = getEffectiveDate(recParsed, new Date(2027, 0, 6));
+  assert.equal(nextOcc.getFullYear(), 2027);
+  assert.equal(nextOcc.getMonth(), 0);
+  assert.equal(nextOcc.getDate(), 10);
+
+  // Recurrence filter: all vs oneoff vs recurring
+  const oneOff = { uid: 'u1', summary: '[Ops] One-time deploy', categories: ['Ops'], isRecurring: false, rrule: '' };
+  assert.equal(filterEvents([recParsed, oneOff], [], 'OR', 'recurring').length, 1);
+  assert.equal(filterEvents([recParsed, oneOff], [], 'OR', 'oneoff').length, 1);
+  assert.equal(filterEvents([recParsed, oneOff], ['ops'], 'OR', 'recurring').length, 1);
 }
 
 console.log('ALL CALENDAR_LABELS UNIT TESTS PASSED');

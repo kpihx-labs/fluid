@@ -2,7 +2,7 @@
   'use strict';
 
   /* =========================================================================
-   * 1. Pure Core Logic (VEVENT + VTODO, exported for Node/Bun unit tests)
+   * 1. Pure Core Logic (VEVENT + VTODO + RRULE, exported for Node/Bun tests)
    * ========================================================================= */
 
   const DEFAULT_SETTINGS = {
@@ -14,6 +14,9 @@
     syncCategoriesFromBrackets: true,
     filterMode: 'OR', // 'OR' | 'AND'
   };
+
+  const WEEKDAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+  const WEEKDAY_LABELS = { SU: 'Sun', MO: 'Mon', TU: 'Tue', WE: 'Wed', TH: 'Thu', FR: 'Fri', SA: 'Sat' };
 
   function unfoldIcs(icsText) {
     return String(icsText || '').replace(/\r?\n[ \t]/g, '');
@@ -33,6 +36,14 @@
       .replace(/;/g, '\\;')
       .replace(/,/g, '\\,')
       .replace(/\r?\n/g, '\\n');
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function toIsoDate(dt) {
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
   }
 
   function parseIcsDate(raw) {
@@ -56,22 +67,106 @@
       const mi = Number(mDT[5]);
       const s = Number(mDT[6]);
       const dt = mDT[7] === 'Z' ? new Date(Date.UTC(y, mo, d, h, mi, s)) : new Date(y, mo, d, h, mi, s);
-      const pad = (n) => String(n).padStart(2, '0');
       return {
         date: dt,
         allDay: false,
-        isoDate: `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`,
-        timeStr: `${pad(dt.getHours())}:${pad(dt.getMinutes())}`,
+        isoDate: toIsoDate(dt),
+        timeStr: `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`,
       };
     }
     return null;
   }
 
   /**
+   * Parse RFC 5545 RRULE string into structured parts.
+   */
+  function parseRrule(rrule) {
+    if (!rrule) return null;
+    const parts = {};
+    for (const seg of String(rrule).trim().replace(/^RRULE:/i, '').split(';')) {
+      const eq = seg.indexOf('=');
+      if (eq === -1) continue;
+      parts[seg.slice(0, eq).toUpperCase()] = seg.slice(eq + 1).toUpperCase();
+    }
+    if (!parts.FREQ) return null;
+    return {
+      raw: String(rrule).trim().replace(/^RRULE:/i, ''),
+      freq: parts.FREQ,
+      interval: Math.max(1, Number(parts.INTERVAL) || 1),
+      byday: parts.BYDAY ? parts.BYDAY.split(',').map((s) => s.replace(/^[-+]?\d+/, '')).filter(Boolean) : [],
+      until: parts.UNTIL ? parseIcsDate(parts.UNTIL) : null,
+      count: parts.COUNT ? Number(parts.COUNT) : null,
+    };
+  }
+
+  /**
+   * Human-friendly label for an RRULE (e.g. "Weekly (Sun)", "Every 2 weeks", "Monthly").
+   */
+  function formatRruleLabel(rrule) {
+    const p = parseRrule(rrule);
+    if (!p) return '';
+    const map = { DAILY: 'Daily', WEEKLY: 'Weekly', MONTHLY: 'Monthly', YEARLY: 'Yearly' };
+    const base = p.interval > 1 ? `Every ${p.interval} ${p.freq.toLowerCase().replace('ly', '')}s` : (map[p.freq] || p.freq);
+    if (p.freq === 'WEEKLY' && p.byday.length > 0) {
+      const days = p.byday.map((d) => WEEKDAY_LABELS[d] || d).join(',');
+      return `${base} (${days})`;
+    }
+    return base;
+  }
+
+  /**
+   * Compute the next occurrence >= refDate for a recurring item (or primaryDate if already >= refDate).
+   */
+  function getEffectiveDate(item, refDate) {
+    if (!item || !item.primaryDate) return null;
+    const base = item.primaryDate;
+    if (!item.rrule) return base;
+
+    const ref = refDate || new Date();
+    const refDay = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate()).getTime();
+    if (base.getTime() >= refDay) return base;
+
+    const p = parseRrule(item.rrule);
+    if (!p) return base;
+    if (p.until && p.until.date && p.until.date.getTime() < refDay) return base;
+
+    const candidate = new Date(base.getTime());
+    const maxSteps = 2000;
+    let steps = 0;
+
+    if (p.freq === 'DAILY') {
+      const diffDays = Math.ceil((refDay - base.getTime()) / 86400000);
+      const jumps = Math.ceil(diffDays / p.interval) * p.interval;
+      candidate.setDate(candidate.getDate() + jumps);
+    } else if (p.freq === 'WEEKLY') {
+      const targetDays = p.byday.length > 0 ? p.byday.map((d) => WEEKDAY_CODES.indexOf(d)).filter((i) => i >= 0) : [base.getDay()];
+      while ((candidate.getTime() < refDay || !targetDays.includes(candidate.getDay())) && steps < maxSteps) {
+        candidate.setDate(candidate.getDate() + 1);
+        steps++;
+        if (candidate.getTime() >= refDay && targetDays.includes(candidate.getDay())) {
+          if (p.interval === 1) break;
+          const weeksSince = Math.floor((candidate.getTime() - base.getTime()) / (7 * 86400000));
+          if (weeksSince % p.interval === 0) break;
+        }
+      }
+    } else if (p.freq === 'MONTHLY') {
+      while (candidate.getTime() < refDay && steps < 500) {
+        candidate.setMonth(candidate.getMonth() + p.interval);
+        steps++;
+      }
+    } else if (p.freq === 'YEARLY') {
+      while (candidate.getTime() < refDay && steps < 200) {
+        candidate.setFullYear(candidate.getFullYear() + p.interval);
+        steps++;
+      }
+    }
+
+    if (p.until && p.until.date && candidate.getTime() > p.until.date.getTime()) return base;
+    return candidate;
+  }
+
+  /**
    * Parse VEVENT or VTODO blocks from raw ICS text.
-   * @param {string} icsText
-   * @param {object} meta - calendar metadata { id, name, color, href, calendarHref }
-   * @param {'VEVENT'|'VTODO'} componentType
    */
   function parseIcsItems(icsText, meta, componentType) {
     const comp = componentType === 'VTODO' ? 'VTODO' : 'VEVENT';
@@ -88,6 +183,7 @@
       let dtstartRaw = '';
       let dtendRaw = '';
       let dueRaw = '';
+      let rrule = '';
       let status = comp === 'VTODO' ? 'NEEDS-ACTION' : 'CONFIRMED';
       let priority = 0;
       const categories = [];
@@ -121,6 +217,7 @@
         else if (propName === 'DTSTART') dtstartRaw = value.trim();
         else if (propName === 'DTEND') dtendRaw = value.trim();
         else if (propName === 'DUE') dueRaw = value.trim();
+        else if (propName === 'RRULE') rrule = value.trim();
         else if (propName === 'STATUS') status = value.trim().toUpperCase();
         else if (propName === 'PRIORITY') priority = Number(value.trim()) || 0;
         else if (propName === 'CATEGORIES') {
@@ -150,6 +247,9 @@
         startTimeStr: start ? start.timeStr : '',
         endTimeStr: end ? end.timeStr : '',
         dueTimeStr: due ? due.timeStr : '',
+        rrule,
+        isRecurring: Boolean(rrule),
+        rruleLabel: formatRruleLabel(rrule),
         status,
         completed: status === 'COMPLETED',
         priority,
@@ -166,7 +266,6 @@
     return items;
   }
 
-  // Backward-compatible alias
   function parseIcsEvents(icsText, meta) {
     return parseIcsItems(icsText, meta, 'VEVENT');
   }
@@ -235,18 +334,10 @@
         matchKeys.add(acc.toLowerCase());
       }
     }
-    for (const ct of crossTags) {
-      matchKeys.add(`@tag:${ct.toLowerCase()}`);
-    }
+    for (const ct of crossTags) matchKeys.add(`@tag:${ct.toLowerCase()}`);
 
     const untagged = paths.length === 0 && crossTags.length === 0;
-    return {
-      paths,
-      crossTags,
-      matchKeys,
-      cleanTitle: cleanTitle || summary,
-      untagged,
-    };
+    return { paths, crossTags, matchKeys, cleanTitle: cleanTitle || summary, untagged };
   }
 
   function buildLabelTree(items, crossCuttingTags) {
@@ -257,7 +348,6 @@
     for (const item of items) {
       const parsed = item._labels || parseEventLabels(item, crossCuttingTags);
       item._labels = parsed;
-
       if (parsed.untagged) {
         untaggedCount += 1;
         continue;
@@ -319,21 +409,31 @@
     };
   }
 
-  function filterEvents(items, selectedKeys, mode) {
-    if (!selectedKeys || selectedKeys.length === 0) return items;
-    const keys = selectedKeys.map((k) => k.toLowerCase());
-    const useAnd = mode === 'AND';
-    return items.filter((item) => {
-      const parsed = item._labels || parseEventLabels(item);
-      const matchesOne = (k) => (k === '@untagged' ? parsed.untagged : parsed.matchKeys.has(k));
-      return useAnd ? keys.every(matchesOne) : keys.some(matchesOne);
-    });
+  /**
+   * Filter items by labels AND recurrenceFilter ('all' | 'oneoff' | 'recurring').
+   */
+  function filterEvents(items, selectedKeys, mode, recurrenceFilter) {
+    let out = items;
+    if (selectedKeys && selectedKeys.length > 0) {
+      const keys = selectedKeys.map((k) => k.toLowerCase());
+      const useAnd = mode === 'AND';
+      out = out.filter((item) => {
+        const parsed = item._labels || parseEventLabels(item);
+        const matchesOne = (k) => (k === '@untagged' ? parsed.untagged : parsed.matchKeys.has(k));
+        return useAnd ? keys.every(matchesOne) : keys.some(matchesOne);
+      });
+    }
+    if (recurrenceFilter === 'recurring') {
+      out = out.filter((item) => Boolean(item.isRecurring || item.rrule));
+    } else if (recurrenceFilter === 'oneoff') {
+      out = out.filter((item) => !(item.isRecurring || item.rrule));
+    }
+    return out;
   }
 
   function makeDtstamp() {
     const now = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+    return `${now.getUTCFullYear()}${pad2(now.getUTCMonth() + 1)}${pad2(now.getUTCDate())}T${pad2(now.getUTCHours())}${pad2(now.getUTCMinutes())}${pad2(now.getUTCSeconds())}Z`;
   }
 
   function buildIcsEvent(opts) {
@@ -348,6 +448,7 @@
     const startTime = String(opts.startTime || DEFAULT_SETTINGS.defaultStartTime).replace(/:/g, '');
     const endTime = String(opts.endTime || DEFAULT_SETTINGS.defaultEndTime).replace(/:/g, '');
     const tz = opts.timezone || DEFAULT_SETTINGS.timezone;
+    const rrule = opts.rrule ? String(opts.rrule).trim().replace(/^RRULE:/i, '') : '';
 
     const slug = (allTokens.join('-') + '-' + rawTitle)
       .toLowerCase()
@@ -359,12 +460,11 @@
     const uid = opts.uid || `${slug}-${dateStr}@${host}`;
     const dtstamp = makeDtstamp();
 
-    const pad = (n) => String(n).padStart(2, '0');
     let dtstartLine;
     let dtendLine;
     if (opts.allDay) {
       const d = new Date(Number(dateStr.slice(0, 4)), Number(dateStr.slice(4, 6)) - 1, Number(dateStr.slice(6, 8)) + 1);
-      const nextDate = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+      const nextDate = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
       dtstartLine = `DTSTART;VALUE=DATE:${dateStr}`;
       dtendLine = `DTEND;VALUE=DATE:${nextDate}`;
     } else {
@@ -373,7 +473,10 @@
     }
 
     const categories = opts.syncCategories !== false ? allTokens : [];
-    const reminders = Array.isArray(opts.reminders) ? opts.reminders.filter(Boolean) : DEFAULT_SETTINGS.defaultReminders;
+    // Rule: recurring events have NO default reminders unless explicitly passed
+    const reminders = Array.isArray(opts.reminders)
+      ? opts.reminders.filter(Boolean)
+      : (rrule ? [] : DEFAULT_SETTINGS.defaultReminders);
 
     const lines = [
       'BEGIN:VCALENDAR',
@@ -384,9 +487,9 @@
       `DTSTAMP:${dtstamp}`,
       dtstartLine,
       dtendLine,
-      `SUMMARY:${escapeIcsText(summary)}`,
     ];
-
+    if (rrule) lines.push(`RRULE:${rrule}`);
+    lines.push(`SUMMARY:${escapeIcsText(summary)}`);
     if (opts.description && String(opts.description).trim()) {
       lines.push(`DESCRIPTION:${escapeIcsText(String(opts.description).trim())}`);
     }
@@ -419,6 +522,7 @@
     const dateStr = String(opts.date || '').replace(/-/g, '');
     const dueTime = String(opts.dueTime || opts.startTime || DEFAULT_SETTINGS.defaultStartTime).replace(/:/g, '');
     const tz = opts.timezone || DEFAULT_SETTINGS.timezone;
+    const rrule = opts.rrule ? String(opts.rrule).trim().replace(/^RRULE:/i, '') : '';
 
     const slug = (allTokens.join('-') + '-' + rawTitle)
       .toLowerCase()
@@ -445,21 +549,14 @@
       `STATUS:${status}`,
     ];
 
-    if (dateStr) {
-      lines.push(`DUE;TZID=${tz}:${dateStr}T${dueTime}00`);
-    }
-    if (status === 'COMPLETED') {
-      lines.push(`COMPLETED:${dtstamp}`, 'PERCENT-COMPLETE:100');
-    }
-    if (priority > 0) {
-      lines.push(`PRIORITY:${priority}`);
-    }
+    if (dateStr) lines.push(`DUE;TZID=${tz}:${dateStr}T${dueTime}00`);
+    if (rrule) lines.push(`RRULE:${rrule}`);
+    if (status === 'COMPLETED') lines.push(`COMPLETED:${dtstamp}`, 'PERCENT-COMPLETE:100');
+    if (priority > 0) lines.push(`PRIORITY:${priority}`);
     if (opts.description && String(opts.description).trim()) {
       lines.push(`DESCRIPTION:${escapeIcsText(String(opts.description).trim())}`);
     }
-    if (categories.length > 0) {
-      lines.push(`CATEGORIES:${categories.map(escapeIcsText).join(',')}`);
-    }
+    if (categories.length > 0) lines.push(`CATEGORIES:${categories.map(escapeIcsText).join(',')}`);
     for (const trig of reminders) {
       lines.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Reminder', `TRIGGER:${trig}`, 'END:VALARM');
     }
@@ -488,6 +585,9 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       DEFAULT_SETTINGS,
+      parseRrule,
+      formatRruleLabel,
+      getEffectiveDate,
       parseIcsItems,
       parseIcsEvents,
       parseEventLabels,
@@ -528,6 +628,7 @@
     settings: Object.assign({}, DEFAULT_SETTINGS, loadJson('cl_settings_v1', {})),
     expanded: new Set(loadJson(`${STORAGE_PREFIX}expanded`, [])),
     selected: loadJson(`${STORAGE_PREFIX}selected`, []),
+    recurrenceFilter: loadJson(`${STORAGE_PREFIX}recFilter`, 'all'), // 'all' | 'oneoff' | 'recurring'
     searchQuery: '',
     listSearchQuery: '',
     calendars: [],
@@ -535,21 +636,18 @@
     tree: { nodes: [], crossTags: [], untaggedCount: 0, totalEvents: 0 },
     loading: false,
     sectionCollapsed: false,
-    listTab: IS_TASKS ? 'open' : 'upcoming', // Calendar: upcoming|all|past ; Tasks: open|all|completed
+    listTab: IS_TASKS ? 'open' : 'upcoming',
     activeItemUid: null,
     editMode: false,
   };
 
-  function persistExpanded() {
-    saveJson(`${STORAGE_PREFIX}expanded`, Array.from(state.expanded));
-  }
+  function persistExpanded() { saveJson(`${STORAGE_PREFIX}expanded`, Array.from(state.expanded)); }
+  function persistSelected() { saveJson(`${STORAGE_PREFIX}selected`, state.selected); }
+  function persistRecFilter() { saveJson(`${STORAGE_PREFIX}recFilter`, state.recurrenceFilter); }
+  function persistSettings() { saveJson('cl_settings_v1', state.settings); }
 
-  function persistSelected() {
-    saveJson(`${STORAGE_PREFIX}selected`, state.selected);
-  }
-
-  function persistSettings() {
-    saveJson('cl_settings_v1', state.settings);
+  function isListViewActive() {
+    return state.selected.length > 0 || state.recurrenceFilter !== 'all';
   }
 
   function showToast(msg) {
@@ -624,8 +722,7 @@
       if (/\/(inbox|outbox|trashbin)\/?$/i.test(href)) continue;
 
       const compEls = Array.from(r.getElementsByTagNameNS('urn:ietf:params:xml:ns:caldav', 'comp'));
-      const supportsTarget = compEls.some((el) => (el.getAttribute('name') || '').toUpperCase() === COMPONENT_TYPE);
-      if (!supportsTarget) continue;
+      if (!compEls.some((el) => (el.getAttribute('name') || '').toUpperCase() === COMPONENT_TYPE)) continue;
 
       const nameEl = r.getElementsByTagNameNS('DAV:', 'displayname')[0];
       const colorEl = r.getElementsByTagNameNS('http://apple.com/ns/ical/', 'calendar-color')[0];
@@ -693,12 +790,6 @@
       const chunks = await Promise.all(calendars.map((c) => fetchCollectionItems(c).catch(() => [])));
       const merged = [];
       for (const arr of chunks) merged.push(...arr);
-      merged.sort((a, b) => {
-        const ta = a.primaryDate ? a.primaryDate.getTime() : Number.MAX_SAFE_INTEGER;
-        const tb = b.primaryDate ? b.primaryDate.getTime() : Number.MAX_SAFE_INTEGER;
-        if (ta !== tb) return ta - tb;
-        return (a.summary || '').localeCompare(b.summary || '');
-      });
       state.items = merged;
       state.tree = buildLabelTree(merged, state.settings.crossCuttingTags);
     } catch (err) {
@@ -737,6 +828,7 @@
       date: item.isoDate || '',
       dueTime: item.dueTimeStr || state.settings.defaultStartTime,
       timezone: state.settings.timezone,
+      rrule: item.rrule,
       completed: !item.completed,
       priority: item.priority,
       description: item.description,
@@ -749,7 +841,7 @@
   }
 
   /* =========================================================================
-   * 4. Sidebar Nested Tree (Vaultwarden-style)
+   * 4. Sidebar Nested Tree (Vaultwarden-style) + Recurrence Quick Pills
    * ========================================================================= */
 
   function collectAllPaths(nodes, out) {
@@ -778,6 +870,15 @@
     state.activeItemUid = null;
     state.editMode = false;
     persistSelected();
+    renderSidebar();
+    renderMainPane();
+  }
+
+  function setRecurrenceFilter(val) {
+    state.recurrenceFilter = val;
+    state.activeItemUid = null;
+    state.editMode = false;
+    persistRecFilter();
     renderSidebar();
     renderMainPane();
   }
@@ -906,6 +1007,19 @@
 
     if (state.sectionCollapsed) return;
 
+    // Recurrence quick filter bar (works globally or combined with selected labels)
+    const recBar = document.createElement('div');
+    recBar.className = 'cl-sidebar-rec-bar';
+    for (const [val, lbl] of [['all', 'All'], ['oneoff', 'One-off'], ['recurring', '↻ Recur']]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cl-rec-pill' + (state.recurrenceFilter === val ? ' cl-active' : '');
+      b.textContent = lbl;
+      b.addEventListener('click', () => setRecurrenceFilter(val));
+      recBar.appendChild(b);
+    }
+    section.appendChild(recBar);
+
     const searchWrap = document.createElement('div');
     searchWrap.className = 'cl-search-wrap';
     const searchInput = document.createElement('input');
@@ -972,8 +1086,9 @@
 
     const meta = document.createElement('div');
     meta.className = 'cl-meta-row';
+    const recCount = state.items.filter((i) => i.isRecurring).length;
     const countLabel = document.createElement('span');
-    countLabel.textContent = `${state.tree.totalEvents} ${IS_TASKS ? 'tasks' : 'events'}`;
+    countLabel.textContent = `${state.tree.totalEvents} ${IS_TASKS ? 'tasks' : 'events'} · ${recCount} ↻`;
     const modeBtn = document.createElement('button');
     modeBtn.type = 'button';
     modeBtn.className = 'cl-mode-toggle';
@@ -1000,14 +1115,16 @@
   function jumpToCalendarDate(isoDate) {
     if (!isoDate) return;
     state.selected = [];
+    state.recurrenceFilter = 'all';
     state.activeItemUid = null;
     persistSelected();
+    persistRecFilter();
     const webroot = (window.OC && window.OC.webroot) || '';
     window.location.href = `${webroot}/apps/calendar/dayGridMonth/${isoDate}`;
   }
 
   function formatDateHeader(isoDate) {
-    if (!isoDate) return { title: 'No Date', sub: '' };
+    if (!isoDate) return { title: 'No Date', sub: '', isPast: false };
     const [y, m, d] = isoDate.split('-').map(Number);
     const dt = new Date(y, m - 1, d);
     const title = dt.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
@@ -1028,9 +1145,8 @@
     if (!contentRoot) return;
 
     let shell = document.getElementById('cl-listview-shell');
-    const isActive = state.selected.length > 0;
+    const isActive = isListViewActive();
 
-    // Toggle native children visibility cleanly
     for (const child of Array.from(contentRoot.children)) {
       if (child.id === 'cl-listview-shell') continue;
       child.classList.toggle('cl-native-hidden', isActive);
@@ -1048,38 +1164,47 @@
       contentRoot.appendChild(shell);
     }
 
-    const baseFiltered = filterEvents(state.items, state.selected, state.settings.filterMode);
+    const baseFiltered = filterEvents(state.items, state.selected, state.settings.filterMode, state.recurrenceFilter);
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const q = state.listSearchQuery.trim().toLowerCase();
 
-    const visibleItems = baseFiltered.filter((item) => {
+    const decorated = [];
+    for (const item of baseFiltered) {
+      const effDate = item.isRecurring ? getEffectiveDate(item, now) : item.primaryDate;
+      const effIso = effDate ? toIsoDate(effDate) : item.isoDate;
+
       if (IS_TASKS) {
-        if (state.listTab === 'open' && item.completed) return false;
-        if (state.listTab === 'completed' && !item.completed) return false;
+        if (state.listTab === 'open' && item.completed) continue;
+        if (state.listTab === 'completed' && !item.completed) continue;
       } else {
-        if (item.primaryDate) {
-          const ts = item.primaryDate.getTime();
-          if (state.listTab === 'upcoming' && ts < startOfToday) return false;
-          if (state.listTab === 'past' && ts >= startOfToday) return false;
+        if (effDate) {
+          const ts = effDate.getTime();
+          if (state.listTab === 'upcoming' && ts < startOfToday) continue;
+          if (state.listTab === 'past' && ts >= startOfToday) continue;
         } else if (state.listTab !== 'all') {
-          return false;
+          continue;
         }
       }
       if (q) {
-        const hay = `${item.summary} ${item.description} ${item.calendarName}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        const hay = `${item.summary} ${item.description} ${item.calendarName} ${item.rruleLabel}`.toLowerCase();
+        if (!hay.includes(q)) continue;
       }
-      return true;
+      decorated.push({ item, effDate, effIso });
+    }
+
+    decorated.sort((a, b) => {
+      const ta = a.effDate ? a.effDate.getTime() : Number.MAX_SAFE_INTEGER;
+      const tb = b.effDate ? b.effDate.getTime() : Number.MAX_SAFE_INTEGER;
+      if (ta !== tb) return ta - tb;
+      return (a.item.summary || '').localeCompare(b.item.summary || '');
     });
 
     shell.innerHTML = '';
 
-    // Left/Main list column
     const mainCol = document.createElement('div');
     mainCol.className = 'cl-listview-main';
 
-    // Toolbar
     const toolbar = document.createElement('div');
     toolbar.className = 'cl-listview-toolbar';
 
@@ -1107,16 +1232,29 @@
 
     const badgeCount = document.createElement('span');
     badgeCount.className = 'cl-badge';
-    badgeCount.textContent = `${visibleItems.length} ${IS_TASKS ? 'task' : 'event'}${visibleItems.length === 1 ? '' : 's'}`;
+    badgeCount.textContent = `${decorated.length} ${IS_TASKS ? 'task' : 'event'}${decorated.length === 1 ? '' : 's'}`;
     left.appendChild(badgeCount);
 
     const right = document.createElement('div');
     right.className = 'cl-toolbar-right';
 
+    // Recurrence filter tabs inside toolbar too
+    const recTabs = document.createElement('div');
+    recTabs.className = 'cl-tabs-group';
+    for (const [val, lbl] of [['all', 'All'], ['oneoff', 'One-off'], ['recurring', '↻ Recurring']]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cl-tab-btn' + (state.recurrenceFilter === val ? ' cl-active' : '');
+      b.textContent = lbl;
+      b.addEventListener('click', () => setRecurrenceFilter(val));
+      recTabs.appendChild(b);
+    }
+
+    // Time/status tabs
     const tabs = document.createElement('div');
     tabs.className = 'cl-tabs-group';
     const tabDefs = IS_TASKS
-      ? [['open', 'Open'], ['all', 'All'], ['completed', 'Completed']]
+      ? [['open', 'Open'], ['all', 'All'], ['completed', 'Done']]
       : [['upcoming', 'Upcoming'], ['all', 'All'], ['past', 'Past']];
     for (const [id, lbl] of tabDefs) {
       const tb = document.createElement('button');
@@ -1150,54 +1288,57 @@
       openCreateModal({
         labels: firstPath ? firstPath.split('/').map((s) => s.charAt(0).toUpperCase() + s.slice(1)) : [],
         isDeadline: isDl,
+        recurring: state.recurrenceFilter === 'recurring',
       });
     });
 
     const btnBack = document.createElement('button');
     btnBack.type = 'button';
     btnBack.className = 'cl-btn';
-    btnBack.textContent = `✕ Back to ${IS_TASKS ? 'Tasks' : 'Calendar'}`;
+    btnBack.textContent = `✕ Back`;
+    btnBack.title = `Back to native ${IS_TASKS ? 'Tasks' : 'Calendar'}`;
     btnBack.addEventListener('click', () => {
       state.selected = [];
+      state.recurrenceFilter = 'all';
       state.activeItemUid = null;
       state.editMode = false;
       persistSelected();
+      persistRecFilter();
       renderSidebar();
       renderMainPane();
     });
 
-    right.append(tabs, search, btnNew, btnBack);
+    right.append(recTabs, tabs, search, btnNew, btnBack);
     toolbar.append(left, right);
     mainCol.appendChild(toolbar);
 
-    // Scrollable contiguous list grouped by date
     const scroll = document.createElement('div');
     scroll.className = 'cl-listview-scroll';
 
-    if (visibleItems.length === 0) {
+    if (decorated.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'cl-empty-state';
-      empty.innerHTML = `<h4>No matching ${IS_TASKS ? 'tasks' : 'events'}</h4><p>Try switching to the <strong>All</strong> tab or creating a new item with this label.</p>`;
+      empty.innerHTML = `<h4>No matching ${IS_TASKS ? 'tasks' : 'events'}</h4><p>Try switching tabs or adjusting the recurrence/label filter.</p>`;
       scroll.appendChild(empty);
     } else {
       const byDate = new Map();
-      for (const item of visibleItems) {
-        const key = item.isoDate || '';
+      for (const entry of decorated) {
+        const key = entry.effIso || '';
         if (!byDate.has(key)) byDate.set(key, []);
-        byDate.get(key).push(item);
+        byDate.get(key).push(entry);
       }
 
-      for (const [isoDate, groupItems] of byDate.entries()) {
+      for (const [isoDate, groupEntries] of byDate.entries()) {
         const sec = document.createElement('div');
         sec.className = 'cl-date-section';
 
         const fmt = formatDateHeader(isoDate);
         const hdr = document.createElement('div');
-        hdr.className = 'cl-date-header' + (IS_TASKS && fmt.isPast && groupItems.some((i) => !i.completed) ? ' cl-overdue' : '');
+        hdr.className = 'cl-date-header' + (IS_TASKS && fmt.isPast && groupEntries.some((e) => !e.item.completed) ? ' cl-overdue' : '');
         hdr.innerHTML = `<span>${fmt.title}</span><span class="cl-date-header-sub">${fmt.sub}</span>`;
         sec.appendChild(hdr);
 
-        for (const item of groupItems) {
+        for (const { item } of groupEntries) {
           const row = document.createElement('div');
           row.className =
             'cl-list-row' +
@@ -1244,6 +1385,12 @@
 
           const meta = document.createElement('div');
           meta.className = 'cl-row-meta';
+          if (item.isRecurring) {
+            const rb = document.createElement('span');
+            rb.className = 'cl-badge cl-badge-recurring';
+            rb.textContent = `↻ ${item.rruleLabel}`;
+            meta.appendChild(rb);
+          }
           if (item._labels) {
             for (const ct of item._labels.crossTags) {
               const b = document.createElement('span');
@@ -1279,11 +1426,87 @@
     mainCol.appendChild(scroll);
     shell.appendChild(mainCol);
 
-    // Right Detail / Edit Panel when an item is selected
     const activeItem = state.activeItemUid ? state.items.find((i) => i.uid === state.activeItemUid) : null;
-    if (activeItem) {
-      shell.appendChild(buildDetailPanel(activeItem));
+    if (activeItem) shell.appendChild(buildDetailPanel(activeItem));
+  }
+
+  /* =========================================================================
+   * 6. Recurrence Form Widget (shared by Create Modal & Inline Edit Panel)
+   * ========================================================================= */
+
+  function mountRecurrenceWidget(container, initialRrule, remindersInput, defaultRemindersList) {
+    const parsed = parseRrule(initialRrule);
+    let freq = parsed ? (['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(parsed.freq) && parsed.interval === 1 ? parsed.freq : 'CUSTOM') : 'NONE';
+    let selectedDays = new Set(parsed && parsed.byday.length > 0 ? parsed.byday : ['SU']);
+    let customVal = parsed ? parsed.raw : '';
+
+    container.innerHTML = `
+      <label>Recurrence</label>
+      <select class="cl-select cl-rec-select">
+        <option value="NONE">One-off (no recurrence)</option>
+        <option value="DAILY">Daily</option>
+        <option value="WEEKLY">Weekly</option>
+        <option value="MONTHLY">Monthly</option>
+        <option value="YEARLY">Yearly</option>
+        <option value="CUSTOM">Custom RRULE</option>
+      </select>
+      <div class="cl-weekdays-bar" style="display:none;"></div>
+      <input type="text" class="cl-input cl-rec-custom" style="display:none;margin-top:6px;" placeholder="e.g. FREQ=WEEKLY;INTERVAL=2;BYDAY=SU" />
+    `;
+
+    const sel = container.querySelector('.cl-rec-select');
+    const daysBar = container.querySelector('.cl-weekdays-bar');
+    const customInp = container.querySelector('.cl-rec-custom');
+    sel.value = freq;
+    customInp.value = customVal;
+
+    function renderDays() {
+      daysBar.innerHTML = '';
+      for (const code of ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cl-weekday-btn' + (selectedDays.has(code) ? ' cl-active' : '');
+        b.textContent = WEEKDAY_LABELS[code];
+        b.onclick = () => {
+          if (selectedDays.has(code)) {
+            if (selectedDays.size > 1) selectedDays.delete(code);
+          } else {
+            selectedDays.add(code);
+          }
+          renderDays();
+        };
+        daysBar.appendChild(b);
+      }
     }
+
+    function syncVisibility(applyReminderRule) {
+      freq = sel.value;
+      daysBar.style.display = freq === 'WEEKLY' ? 'flex' : 'none';
+      customInp.style.display = freq === 'CUSTOM' ? 'block' : 'none';
+      if (freq === 'WEEKLY') renderDays();
+      if (applyReminderRule && remindersInput) {
+        if (freq !== 'NONE') {
+          remindersInput.value = '';
+        } else if (!remindersInput.value.trim()) {
+          remindersInput.value = defaultRemindersList.join(', ');
+        }
+      }
+    }
+
+    sel.addEventListener('change', () => syncVisibility(true));
+    syncVisibility(false);
+
+    return {
+      getRrule() {
+        if (sel.value === 'NONE') return '';
+        if (sel.value === 'CUSTOM') return customInp.value.trim().replace(/^RRULE:/i, '');
+        if (sel.value === 'WEEKLY') {
+          const days = Array.from(selectedDays).join(',');
+          return days ? `FREQ=WEEKLY;BYDAY=${days}` : 'FREQ=WEEKLY';
+        }
+        return `FREQ=${sel.value}`;
+      },
+    };
   }
 
   function buildDetailPanel(item) {
@@ -1315,28 +1538,22 @@
       return panel;
     }
 
-    // Read-only rich detail view
-    const fmtDate = formatDateHeader(item.isoDate);
+    const effDate = item.isRecurring ? getEffectiveDate(item, new Date()) : item.primaryDate;
+    const fmtDate = formatDateHeader(effDate ? toIsoDate(effDate) : item.isoDate);
     const timeStr = IS_TASKS
       ? (item.isoDate ? `${fmtDate.title}${item.dueTimeStr ? ' at ' + item.dueTimeStr : ''}` : 'No due date')
       : (item.allDay ? `${fmtDate.title} (All day)` : `${fmtDate.title} · ${item.startTimeStr || ''} – ${item.endTimeStr || ''}`);
 
     const fields = [
       ['Full Title', item.summary],
-      [IS_TASKS ? 'Due Date' : 'Date & Time', timeStr],
+      [IS_TASKS ? 'Due Date' : 'Next Date & Time', timeStr],
+      ['Recurrence', item.isRecurring ? `${item.rruleLabel} (${item.rrule})` : 'One-off'],
       [IS_TASKS ? 'Task List' : 'Calendar', item.calendarName],
+      ['Reminders', item.reminders && item.reminders.length > 0 ? item.reminders.join(', ') : 'None'],
     ];
-    if (IS_TASKS) {
-      fields.push(['Status', item.completed ? 'Completed' : item.status]);
-    }
-    if (item.reminders && item.reminders.length > 0) {
-      fields.push(['Reminders', item.reminders.join(', ')]);
-    }
-    if (item.description) {
-      fields.push(['Description', item.description]);
-    }
+    if (IS_TASKS) fields.push(['Status', item.completed ? 'Completed' : item.status]);
+    if (item.description) fields.push(['Description', item.description]);
 
-    // Labels section
     const lblField = document.createElement('div');
     lblField.className = 'cl-detail-field';
     lblField.innerHTML = `<div class="cl-detail-label">Labels</div>`;
@@ -1344,6 +1561,12 @@
     badgesWrap.style.display = 'flex';
     badgesWrap.style.flexWrap = 'wrap';
     badgesWrap.style.gap = '6px';
+    if (item.isRecurring) {
+      const rb = document.createElement('span');
+      rb.className = 'cl-badge cl-badge-recurring';
+      rb.textContent = `↻ ${item.rruleLabel}`;
+      badgesWrap.appendChild(rb);
+    }
     if (item._labels) {
       for (const ct of item._labels.crossTags) {
         const b = document.createElement('span');
@@ -1405,7 +1628,7 @@
       btnJump.type = 'button';
       btnJump.className = 'cl-btn';
       btnJump.textContent = 'Open in Grid';
-      btnJump.addEventListener('click', () => jumpToCalendarDate(item.isoDate));
+      btnJump.addEventListener('click', () => jumpToCalendarDate(effDate ? toIsoDate(effDate) : item.isoDate));
       actions.appendChild(btnJump);
     }
 
@@ -1460,18 +1683,27 @@
           ? `<div class="cl-form-group"><label>Due Time</label><input type="time" id="cl-e-start" class="cl-input" value="${item.dueTimeStr || state.settings.defaultStartTime}" /></div>`
           : `<div class="cl-form-group"><div class="cl-row-2"><div><label>Start</label><input type="time" id="cl-e-start" class="cl-input" value="${item.startTimeStr || state.settings.defaultStartTime}" /></div><div><label>End</label><input type="time" id="cl-e-end" class="cl-input" value="${item.endTimeStr || state.settings.defaultEndTime}" /></div></div></div>`
       }
+      <div class="cl-form-group" id="cl-e-rec-wrap"></div>
       <div class="cl-form-group">
-        <label>Reminders (comma-separated)</label>
-        <input type="text" id="cl-e-rem" class="cl-input" value="${(item.reminders && item.reminders.length ? item.reminders : state.settings.defaultReminders).join(', ')}" />
+        <label>Reminders (empty for recurring by default)</label>
+        <input type="text" id="cl-e-rem" class="cl-input" value="${(item.reminders || []).join(', ')}" />
       </div>
       <div class="cl-form-group">
         <label>Description</label>
-        <textarea id="cl-e-desc" class="cl-textarea" rows="4"></textarea>
+        <textarea id="cl-e-desc" class="cl-textarea" rows="3"></textarea>
       </div>
     `;
 
     body.querySelector('#cl-e-title').value = item._labels ? item._labels.cleanTitle : item.summary;
     body.querySelector('#cl-e-desc').value = item.description || '';
+
+    const remInput = body.querySelector('#cl-e-rem');
+    const recWidget = mountRecurrenceWidget(
+      body.querySelector('#cl-e-rec-wrap'),
+      item.rrule,
+      remInput,
+      state.settings.defaultReminders
+    );
 
     const builderEl = body.querySelector('#cl-e-builder');
     const dlCb = body.querySelector('#cl-e-deadline');
@@ -1515,12 +1747,8 @@
       builderEl.appendChild(inp);
     }
 
-    dlCb.onchange = () => {
-      isDeadline = dlCb.checked;
-      drawBuilder();
-    };
+    dlCb.onchange = () => { isDeadline = dlCb.checked; drawBuilder(); };
     drawBuilder();
-
     panel.appendChild(body);
 
     const actions = document.createElement('div');
@@ -1537,11 +1765,9 @@
       const endEl = body.querySelector('#cl-e-end');
       const endTime = endEl ? endEl.value : state.settings.defaultEndTime;
       const desc = body.querySelector('#cl-e-desc').value;
-      const reminders = body.querySelector('#cl-e-rem').value.split(',').map((s) => s.trim()).filter(Boolean);
-      if (!title) {
-        showToast('Title is required.');
-        return;
-      }
+      const rrule = recWidget.getRrule();
+      const reminders = remInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+      if (!title) { showToast('Title is required.'); return; }
       btnSave.disabled = true;
       try {
         const built = IS_TASKS
@@ -1553,6 +1779,7 @@
               date,
               dueTime: startTime,
               timezone: state.settings.timezone,
+              rrule,
               completed: item.completed,
               priority: item.priority,
               description: desc,
@@ -1568,6 +1795,7 @@
               startTime,
               endTime,
               timezone: state.settings.timezone,
+              rrule,
               description: desc,
               reminders,
               syncCategories: state.settings.syncCategoriesFromBrackets,
@@ -1586,17 +1814,14 @@
     btnCancel.type = 'button';
     btnCancel.className = 'cl-btn';
     btnCancel.textContent = 'Cancel';
-    btnCancel.onclick = () => {
-      state.editMode = false;
-      renderMainPane();
-    };
+    btnCancel.onclick = () => { state.editMode = false; renderMainPane(); };
 
     actions.append(btnSave, btnCancel);
     panel.appendChild(actions);
   }
 
   /* =========================================================================
-   * 6. Smart Creator Modal (VEVENT & VTODO) + Settings Modal
+   * 7. Smart Creator Modal (with Recurrence + Auto-Reminder Rule) & Settings
    * ========================================================================= */
 
   function openCreateModal(prefill) {
@@ -1606,20 +1831,19 @@
     const backdrop = document.createElement('div');
     backdrop.id = 'cl-modal-backdrop';
     backdrop.className = 'cl-modal-backdrop';
-    backdrop.onclick = (e) => {
-      if (e.target === backdrop) backdrop.remove();
-    };
+    backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
 
     const modal = document.createElement('div');
     modal.className = 'cl-modal';
 
     const selectedLabels = Array.isArray(prefill.labels) ? [...prefill.labels] : [];
     let isDeadline = Boolean(prefill.isDeadline);
+    const startRecurring = Boolean(prefill.recurring);
     const allExistingPaths = collectAllPaths(state.tree.nodes, []);
 
     const today = new Date();
-    const pad = (n) => String(n).padStart(2, '0');
-    const defaultDate = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+    const defaultDate = toIsoDate(today);
+    const initialReminders = startRecurring ? '' : state.settings.defaultReminders.join(', ');
 
     modal.innerHTML = `
       <div class="cl-modal-head">
@@ -1648,6 +1872,7 @@
             : `<div class="cl-row-3"><div><label for="cl-m-date">Date</label><input type="date" id="cl-m-date" class="cl-input" value="${defaultDate}" /></div><div><label for="cl-m-start">Start</label><input type="time" id="cl-m-start" class="cl-input" value="${state.settings.defaultStartTime}" /></div><div><label for="cl-m-end">End</label><input type="time" id="cl-m-end" class="cl-input" value="${state.settings.defaultEndTime}" /></div></div>`
         }
       </div>
+      <div class="cl-form-group" id="cl-m-rec-wrap"></div>
       <div class="cl-form-group">
         <div class="cl-row-2">
           <div>
@@ -1655,8 +1880,8 @@
             <select id="cl-m-cal" class="cl-select"></select>
           </div>
           <div>
-            <label for="cl-m-rem">Reminders (RFC 5545)</label>
-            <input type="text" id="cl-m-rem" class="cl-input" value="${state.settings.defaultReminders.join(', ')}" />
+            <label for="cl-m-rem">Reminders (auto-cleared if recurring)</label>
+            <input type="text" id="cl-m-rem" class="cl-input" value="${initialReminders}" />
           </div>
         </div>
       </div>
@@ -1686,6 +1911,14 @@
       calSelect.appendChild(opt);
     }
 
+    const remInput = modal.querySelector('#cl-m-rem');
+    const recWidget = mountRecurrenceWidget(
+      modal.querySelector('#cl-m-rec-wrap'),
+      startRecurring ? 'FREQ=WEEKLY;BYDAY=SU' : '',
+      remInput,
+      state.settings.defaultReminders
+    );
+
     const builderEl = modal.querySelector('#cl-m-builder');
     const sugEl = modal.querySelector('#cl-m-suggestions');
     const deadlineCb = modal.querySelector('#cl-m-deadline');
@@ -1697,7 +1930,8 @@
       const prefix = allTokens.map((t) => `[${t}]`).join('');
       const t = titleEl.value.trim() || '<Title>';
       const summary = prefix ? `${prefix} ${t}` : t;
-      previewEl.textContent = `SUMMARY: ${summary}\nCATEGORIES: ${allTokens.join(',') || '(none)'}`;
+      const r = recWidget.getRrule();
+      previewEl.textContent = `SUMMARY: ${summary}\nCATEGORIES: ${allTokens.join(',') || '(none)'}${r ? `\nRRULE: ${r}` : ''}`;
     }
 
     function renderBuilder() {
@@ -1715,10 +1949,7 @@
         const rm = document.createElement('button');
         rm.type = 'button';
         rm.textContent = '×';
-        rm.addEventListener('click', () => {
-          selectedLabels.splice(idx, 1);
-          renderBuilder();
-        });
+        rm.addEventListener('click', () => { selectedLabels.splice(idx, 1); renderBuilder(); });
         chip.appendChild(rm);
         builderEl.appendChild(chip);
       });
@@ -1732,12 +1963,8 @@
           e.preventDefault();
           const v = inp.value.trim().replace(/^\[|\]$/g, '');
           if (v) {
-            if (v.toLowerCase() === 'deadline') {
-              isDeadline = true;
-              deadlineCb.checked = true;
-            } else {
-              selectedLabels.push(v);
-            }
+            if (v.toLowerCase() === 'deadline') { isDeadline = true; deadlineCb.checked = true; }
+            else selectedLabels.push(v);
             renderBuilder();
           }
         } else if (e.key === 'Backspace' && !inp.value && selectedLabels.length > 0) {
@@ -1763,11 +1990,9 @@
       updatePreview();
     }
 
-    deadlineCb.addEventListener('change', () => {
-      isDeadline = deadlineCb.checked;
-      renderBuilder();
-    });
+    deadlineCb.addEventListener('change', () => { isDeadline = deadlineCb.checked; renderBuilder(); });
     titleEl.addEventListener('input', updatePreview);
+    modal.querySelector('#cl-m-rec-wrap').addEventListener('change', updatePreview);
 
     modal.querySelector('#cl-m-close').onclick = () => backdrop.remove();
     modal.querySelector('#cl-m-cancel').onclick = () => backdrop.remove();
@@ -1781,7 +2006,8 @@
       const endTime = endEl ? endEl.value : state.settings.defaultEndTime;
       const calHref = calSelect.value;
       const desc = modal.querySelector('#cl-m-desc').value;
-      const reminders = modal.querySelector('#cl-m-rem').value.split(',').map((s) => s.trim()).filter(Boolean);
+      const rrule = recWidget.getRrule();
+      const reminders = remInput.value.split(',').map((s) => s.trim()).filter(Boolean);
 
       if (!title || (!IS_TASKS && !date) || !calHref) {
         showToast('Please enter a title, date, and calendar.');
@@ -1799,6 +2025,7 @@
               date,
               dueTime: startTime,
               timezone: state.settings.timezone,
+              rrule,
               reminders,
               description: desc,
               syncCategories: state.settings.syncCategoriesFromBrackets,
@@ -1812,6 +2039,7 @@
               startTime,
               endTime,
               timezone: state.settings.timezone,
+              rrule,
               reminders,
               description: desc,
               syncCategories: state.settings.syncCategoriesFromBrackets,
@@ -1841,9 +2069,7 @@
     const backdrop = document.createElement('div');
     backdrop.id = 'cl-modal-backdrop';
     backdrop.className = 'cl-modal-backdrop';
-    backdrop.onclick = (e) => {
-      if (e.target === backdrop) backdrop.remove();
-    };
+    backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
 
     const modal = document.createElement('div');
     modal.className = 'cl-modal';
@@ -1859,7 +2085,7 @@
         </div>
       </div>
       <div class="cl-form-group">
-        <label for="cl-s-rem">Default reminders (comma-separated RFC 5545 triggers)</label>
+        <label for="cl-s-rem">Default reminders for one-off events (recurring events have none by default)</label>
         <input type="text" id="cl-s-rem" class="cl-input" value="${state.settings.defaultReminders.join(', ')}" />
       </div>
       <div class="cl-form-group">
@@ -1895,7 +2121,7 @@
   }
 
   /* =========================================================================
-   * 7. Native Editor Inline Label Helper & Resilient Observer
+   * 8. Native Editor Helper & Resilient Observer
    * ========================================================================= */
 
   function enhanceNativeEventEditor() {
@@ -1931,9 +2157,7 @@
       btn.type = 'button';
       btn.className = 'cl-suggestion-pill';
       btn.textContent = p.split('/').join('▸');
-      btn.addEventListener('click', () => {
-        insertPrefix(p.split('/').map((s) => `[${s}]`).join(''));
-      });
+      btn.addEventListener('click', () => insertPrefix(p.split('/').map((s) => `[${s}]`).join('')));
       bar.appendChild(btn);
     }
 
@@ -1945,7 +2169,7 @@
     if (obsTimer) clearTimeout(obsTimer);
     obsTimer = setTimeout(() => {
       if (!document.getElementById('cl-sidebar-section')) renderSidebar();
-      if (state.selected.length > 0 && !document.getElementById('cl-listview-shell')) renderMainPane();
+      if (isListViewActive() && !document.getElementById('cl-listview-shell')) renderMainPane();
       enhanceNativeEventEditor();
     }, 150);
   }
@@ -1957,7 +2181,6 @@
 
     const observer = new MutationObserver(() => scheduleEnsureUi());
     observer.observe(document.body, { childList: true, subtree: true });
-
     window.addEventListener('focus', () => syncAllItems());
   }
 

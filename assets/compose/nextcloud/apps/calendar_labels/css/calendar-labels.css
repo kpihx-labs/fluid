@@ -1,4 +1,4 @@
-/* Calendar Labels v2 — Native Nextcloud Sidebar Tree, Full-Pane Chronological List View, Detail/Edit Panel & Smart Creator */
+/* Calendar Labels v2.1 — Desktop & Mobile Responsive Native Nextcloud UI */
 
 /* =========================================================================
  * 1. Sidebar Nested Tree (Vaultwarden-style)
@@ -41,8 +41,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border: none;
   border-radius: var(--border-radius-pill, 999px);
   background: transparent;
@@ -58,8 +58,8 @@
 }
 
 .cl-icon-btn.cl-active {
-  background: var(--color-primary-element-light, rgba(0, 130, 201, 0.15));
-  color: var(--color-primary-element, #0082c9);
+  background: var(--color-primary-element-light, rgba(0, 130, 201, 0.16)) !important;
+  color: var(--color-primary-element, #0082c9) !important;
 }
 
 .cl-search-wrap {
@@ -103,6 +103,39 @@
   display: inline-block;
 }
 
+/* Sidebar Recurrence Quick Filter */
+.cl-sidebar-rec-bar {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 0 4px 8px;
+}
+
+.cl-rec-pill {
+  border: 1px solid var(--color-border, rgba(128, 128, 128, 0.35));
+  background: transparent;
+  color: var(--color-text-maxcontrast, #888);
+  border-radius: 999px;
+  padding: 3px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.cl-rec-pill:hover {
+  background: var(--color-background-hover, rgba(255, 255, 255, 0.06));
+  color: var(--color-main-text, #eee);
+}
+
+.cl-rec-pill.cl-active {
+  background: var(--color-primary-element, #0082c9) !important;
+  border-color: var(--color-primary-element, #0082c9) !important;
+  color: var(--color-primary-element-text, #fff) !important;
+}
+
 .cl-tree {
   list-style: none;
   margin: 0;
@@ -124,7 +157,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 30px;
+  min-height: 32px;
   padding: 2px 6px;
   border-radius: var(--border-radius-large, 8px);
   cursor: pointer;
@@ -138,8 +171,8 @@
 }
 
 .cl-node-row.cl-selected {
-  background: var(--color-primary-element-light, rgba(0, 130, 201, 0.16));
-  color: var(--color-primary-element-text-dark, var(--color-primary-element, #0082c9));
+  background: var(--color-primary-element-light, rgba(0, 130, 201, 0.18)) !important;
+  color: var(--color-primary-element-text-dark, var(--color-primary-element, #0082c9)) !important;
   font-weight: 600;
 }
 
@@ -147,8 +180,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
   color: var(--color-text-maxcontrast, #777);
   transition: transform 0.14s ease;
@@ -183,26 +216,26 @@
   font-size: 11px;
   padding: 1px 6px;
   border-radius: var(--border-radius-pill, 999px);
-  background: var(--color-background-dark, rgba(0, 0, 0, 0.07));
-  color: var(--color-text-maxcontrast, #555);
+  background: var(--color-background-dark, rgba(128, 128, 128, 0.18));
+  color: var(--color-text-maxcontrast, #888);
   flex-shrink: 0;
 }
 
 .cl-node-row.cl-selected .cl-node-count {
-  background: var(--color-primary-element, #0082c9);
-  color: var(--color-primary-element-text, #fff);
+  background: var(--color-primary-element, #0082c9) !important;
+  color: var(--color-primary-element-text, #fff) !important;
 }
 
 .cl-node-quickadd {
   display: none;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border: none;
   border-radius: 50%;
-  background: var(--color-primary-element, #0082c9);
-  color: var(--color-primary-element-text, #fff);
+  background: var(--color-primary-element, #0082c9) !important;
+  color: var(--color-primary-element-text, #fff) !important;
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
@@ -234,7 +267,7 @@
   background: transparent;
   color: var(--color-main-text, #222);
   border-radius: 6px;
-  padding: 1px 6px;
+  padding: 2px 7px;
   font-size: 11px;
   cursor: pointer;
 }
@@ -258,6 +291,7 @@
   background: var(--color-main-background, #fff);
   color: var(--color-main-text, #222);
   overflow: hidden;
+  position: relative;
 }
 
 .cl-listview-main {
@@ -275,7 +309,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 14px 22px 14px 54px;
+  padding: 12px 20px 12px 54px;
   border-bottom: 1px solid var(--color-border, #e5e5e5);
   background: var(--color-main-background, #fff);
   position: sticky;
@@ -302,8 +336,8 @@
   gap: 5px;
   padding: 3px 10px;
   border-radius: 999px;
-  background: var(--color-primary-element-light, rgba(0, 130, 201, 0.15));
-  color: var(--color-primary-element, #0082c9);
+  background: rgba(0, 130, 201, 0.18) !important;
+  color: var(--color-primary-element, #38a9ec) !important;
   font-weight: 600;
   font-size: 12px;
 }
@@ -337,11 +371,12 @@
   border: none;
   background: transparent;
   color: var(--color-main-text, #222);
-  padding: 5px 12px;
+  padding: 5px 11px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color 0.12s ease, color 0.12s ease;
+  white-space: nowrap;
 }
 
 .cl-tab-btn.cl-active {
@@ -352,7 +387,7 @@
 
 .cl-inline-search {
   height: 30px;
-  width: 190px;
+  width: 175px;
   padding: 4px 10px;
   border: 1px solid var(--color-border, #ddd);
   border-radius: 999px;
@@ -369,12 +404,13 @@
 .cl-listview-scroll {
   flex: 1;
   overflow-y: auto;
-  padding: 18px 22px 48px;
+  padding: 16px 20px 56px;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* Nextcloud List-view inspired contiguous date blocks */
 .cl-date-section {
-  margin-bottom: 18px;
+  margin-bottom: 16px;
   border: 1px solid var(--color-border, #e5e5e5);
   border-radius: var(--border-radius-large, 12px);
   overflow: hidden;
@@ -385,8 +421,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 9px 16px;
-  background: var(--color-background-hover, rgba(0, 0, 0, 0.035));
+  background: var(--color-background-hover, rgba(128, 128, 128, 0.08));
   border-bottom: 1px solid var(--color-border, #e5e5e5);
   font-weight: 700;
   font-size: 13px;
@@ -394,14 +431,15 @@
 }
 
 .cl-date-header.cl-overdue {
-  background: rgba(217, 48, 37, 0.08);
-  color: #d93025;
+  background: rgba(217, 48, 37, 0.12);
+  color: #ff6b6b;
 }
 
 .cl-date-header-sub {
   font-weight: 500;
   font-size: 12px;
-  color: var(--color-text-maxcontrast, #666);
+  color: var(--color-text-maxcontrast, #888);
+  white-space: nowrap;
 }
 
 .cl-list-row {
@@ -419,11 +457,11 @@
 }
 
 .cl-list-row:hover {
-  background: var(--color-background-hover, rgba(0, 0, 0, 0.04));
+  background: var(--color-background-hover, rgba(128, 128, 128, 0.08));
 }
 
 .cl-list-row.cl-row-active {
-  background: var(--color-primary-element-light, rgba(0, 130, 201, 0.12));
+  background: rgba(0, 130, 201, 0.14) !important;
 }
 
 .cl-list-row.cl-completed .cl-row-title {
@@ -436,13 +474,13 @@
   flex-shrink: 0;
   font-size: 12px;
   font-weight: 600;
-  color: var(--color-text-maxcontrast, #555);
+  color: var(--color-text-maxcontrast, #888);
   font-variant-numeric: tabular-nums;
 }
 
 .cl-row-check {
-  width: 18px;
-  height: 18px;
+  width: 19px;
+  height: 19px;
   flex-shrink: 0;
   cursor: pointer;
   accent-color: var(--color-primary-element, #0082c9);
@@ -474,7 +512,7 @@
 
 .cl-row-desc {
   font-size: 12px;
-  color: var(--color-text-maxcontrast, #666);
+  color: var(--color-text-maxcontrast, #888);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -487,7 +525,7 @@
   flex-wrap: wrap;
   justify-content: flex-end;
   flex-shrink: 0;
-  max-width: 42%;
+  max-width: 44%;
 }
 
 .cl-badge {
@@ -506,6 +544,12 @@
   border: 1px solid rgba(217, 48, 37, 0.45);
 }
 
+.cl-badge-recurring {
+  background: rgba(0, 130, 201, 0.18) !important;
+  color: #4db8ff !important;
+  border: 1px solid rgba(0, 130, 201, 0.4);
+}
+
 .cl-badge-cal {
   display: inline-flex;
   align-items: center;
@@ -513,14 +557,15 @@
   font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--color-border, #ddd);
-  color: var(--color-text-maxcontrast, #555);
+  border: 1px solid var(--color-border, #555);
+  color: var(--color-text-maxcontrast, #aaa);
+  white-space: nowrap;
 }
 
 .cl-empty-state {
   text-align: center;
   padding: 56px 20px;
-  color: var(--color-text-maxcontrast, #666);
+  color: var(--color-text-maxcontrast, #888);
 }
 
 .cl-empty-state h4 {
@@ -566,6 +611,7 @@
   flex: 1;
   overflow-y: auto;
   padding: 16px;
+  -webkit-overflow-scrolling: touch;
 }
 
 .cl-detail-field {
@@ -577,7 +623,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--color-text-maxcontrast, #777);
+  color: var(--color-text-maxcontrast, #888);
   margin-bottom: 4px;
 }
 
@@ -598,29 +644,30 @@
 }
 
 /* =========================================================================
- * 4. Modals, Buttons, Form Controls & Native Editor Helper
+ * 4. Modals, Weekday Picker, Buttons & Form Controls
  * ========================================================================= */
 .cl-modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.44);
+  background: rgba(0, 0, 0, 0.48);
   z-index: 9900;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px;
+  padding: 14px;
 }
 
 .cl-modal {
-  width: 530px;
+  width: 540px;
   max-width: 100%;
-  max-height: 90vh;
+  max-height: 92dvh;
   overflow-y: auto;
   background: var(--color-main-background, #fff);
   color: var(--color-main-text, #222);
   border-radius: var(--border-radius-large, 14px);
-  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 14px 44px rgba(0, 0, 0, 0.35);
   padding: 20px 22px;
+  box-sizing: border-box;
 }
 
 .cl-modal-head {
@@ -645,7 +692,7 @@
   font-size: 12px;
   font-weight: 600;
   margin-bottom: 4px;
-  color: var(--color-text-maxcontrast, #555);
+  color: var(--color-text-maxcontrast, #888);
 }
 
 .cl-input,
@@ -654,10 +701,10 @@
   width: 100%;
   box-sizing: border-box;
   padding: 7px 10px;
-  border: 1px solid var(--color-border, #ccc);
+  border: 1px solid var(--color-border, #555);
   border-radius: 8px;
-  background: var(--color-main-background, #fff);
-  color: var(--color-main-text, #222);
+  background: var(--color-main-background, #181818);
+  color: var(--color-main-text, #eee);
   font-size: 13px;
   font-family: inherit;
 }
@@ -681,15 +728,39 @@
   gap: 8px;
 }
 
+.cl-weekdays-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.cl-weekday-btn {
+  border: 1px solid var(--color-border, #555);
+  background: transparent;
+  color: var(--color-main-text, #eee);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cl-weekday-btn.cl-active {
+  background: var(--color-primary-element, #0082c9) !important;
+  border-color: var(--color-primary-element, #0082c9) !important;
+  color: var(--color-primary-element-text, #fff) !important;
+}
+
 .cl-label-builder {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
-  border: 1px solid var(--color-border, #ccc);
+  border: 1px solid var(--color-border, #555);
   border-radius: 8px;
-  background: var(--color-background-hover, rgba(0, 0, 0, 0.02));
+  background: var(--color-background-hover, rgba(128, 128, 128, 0.05));
 }
 
 .cl-builder-chip {
@@ -698,14 +769,14 @@
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: var(--color-primary-element, #0082c9);
-  color: var(--color-primary-element-text, #fff);
+  background: var(--color-primary-element, #0082c9) !important;
+  color: var(--color-primary-element-text, #fff) !important;
   font-size: 12px;
   font-weight: 600;
 }
 
 .cl-builder-chip.cl-deadline-chip {
-  background: #d93025;
+  background: #d93025 !important;
 }
 
 .cl-builder-chip button {
@@ -720,7 +791,7 @@
 .cl-builder-input {
   border: none;
   background: transparent;
-  color: var(--color-main-text, #222);
+  color: var(--color-main-text, #eee);
   font-size: 13px;
   min-width: 110px;
   flex: 1;
@@ -735,9 +806,9 @@
 }
 
 .cl-suggestion-pill {
-  border: 1px solid var(--color-border, #ccc);
+  border: 1px solid var(--color-border, #555);
   background: transparent;
-  color: var(--color-main-text, #222);
+  color: var(--color-main-text, #eee);
   border-radius: 999px;
   padding: 2px 8px;
   font-size: 11px;
@@ -752,7 +823,7 @@
 .cl-preview-box {
   padding: 8px 10px;
   border-radius: 8px;
-  background: var(--color-background-dark, rgba(0, 0, 0, 0.05));
+  background: var(--color-background-dark, rgba(128, 128, 128, 0.12));
   font-size: 12px;
   font-family: monospace;
   white-space: pre-wrap;
@@ -769,9 +840,9 @@
 .cl-btn {
   padding: 6px 13px;
   border-radius: var(--border-radius-pill, 999px);
-  border: 1px solid var(--color-border, #ccc);
+  border: 1px solid var(--color-border, #666);
   background: transparent;
-  color: var(--color-main-text, #222);
+  color: var(--color-main-text, #eee);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -779,7 +850,7 @@
 }
 
 .cl-btn:hover {
-  background: var(--color-background-hover, rgba(0, 0, 0, 0.06));
+  background: var(--color-background-hover, rgba(128, 128, 128, 0.12));
 }
 
 .cl-btn-primary {
@@ -798,7 +869,7 @@
 }
 
 .cl-btn-danger:hover {
-  background: rgba(217, 48, 37, 0.1);
+  background: rgba(217, 48, 37, 0.14) !important;
 }
 
 .cl-btn:disabled {
@@ -816,7 +887,7 @@
 }
 
 .cl-native-helper-label {
-  color: var(--color-text-maxcontrast, #777);
+  color: var(--color-text-maxcontrast, #888);
   font-weight: 600;
   margin-right: 4px;
 }
@@ -835,18 +906,112 @@
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
 }
 
-@media (max-width: 900px) {
-  .cl-listview-shell {
-    flex-direction: column;
+/* =========================================================================
+ * 5. Mobile / Phone Responsive Layout (<= 768px)
+ * ========================================================================= */
+@media (max-width: 768px) {
+  .cl-listview-toolbar {
+    padding: 10px 12px 10px 52px;
+    gap: 8px;
   }
+
+  .cl-toolbar-right {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+
+  .cl-inline-search {
+    width: 100%;
+    height: 34px;
+  }
+
+  .cl-listview-scroll {
+    padding: 12px 10px 72px;
+  }
+
+  .cl-date-header {
+    padding: 8px 12px;
+    font-size: 12px;
+  }
+
+  /* Stack row cleanly on phone while keeping badges visible! */
+  .cl-list-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 6px 10px;
+    padding: 11px 12px;
+  }
+
+  .cl-row-time {
+    width: auto;
+    font-size: 11px;
+    order: 2;
+  }
+
+  .cl-row-dot {
+    margin-top: 4px;
+    order: 1;
+  }
+
+  .cl-row-content {
+    flex: 1 1 100%;
+    order: 3;
+  }
+
+  .cl-row-title {
+    white-space: normal;
+    line-height: 1.35;
+  }
+
+  .cl-row-meta {
+    flex: 1 1 100%;
+    max-width: 100%;
+    justify-content: flex-start;
+    order: 4;
+    margin-top: 2px;
+  }
+
+  /* Full-screen detail sheet on mobile */
   .cl-detail-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 9850;
     width: 100%;
     max-width: 100%;
+    height: 100dvh;
     border-left: none;
-    border-top: 1px solid var(--color-border, #e5e5e5);
-    max-height: 55vh;
   }
-  .cl-row-meta {
-    display: none;
+
+  .cl-detail-head {
+    padding: 14px 14px;
+  }
+
+  .cl-detail-actions {
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .cl-btn {
+    min-height: 36px;
+    padding: 7px 14px;
+  }
+
+  .cl-modal {
+    padding: 16px;
+  }
+
+  .cl-row-2,
+  .cl-row-3 {
+    grid-template-columns: 1fr;
+  }
+
+  .cl-node-row {
+    min-height: 36px;
+  }
+
+  .cl-node-quickadd {
+    display: inline-flex;
+    width: 24px;
+    height: 24px;
   }
 }
