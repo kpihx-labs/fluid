@@ -41,11 +41,12 @@ class MailNotifier implements INotifier {
 		}
 
 		try {
-			$base = $this->urlGenerator->linkToRouteAbsolute('mail.page.index');
-			if ($mailboxId !== '' && $messageId !== '') {
-				$notification->setLink($base . '#/box/' . $mailboxId . '/message/' . $messageId);
+			if ($messageId !== '') {
+				$notification->setLink(
+					$this->urlGenerator->linkToRouteAbsolute('mail.deep_link.open', ['messageId' => (int)$messageId])
+				);
 			} else {
-				$notification->setLink($base);
+				$notification->setLink($this->urlGenerator->linkToRouteAbsolute('mail.page.index'));
 			}
 			$notification->setIcon($this->urlGenerator->getAbsoluteURL(
 				$this->urlGenerator->imagePath('mail', 'mail.svg')

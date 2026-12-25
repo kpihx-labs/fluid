@@ -807,7 +807,13 @@
   function persistListOpen() { saveJson(`${STORAGE_PREFIX}listOpen`, state.listOpen); }
   function persistSettings() { saveJson('cl_settings_v1', state.settings); }
 
+  function isNativeEventDeepLink() {
+    const p = window.location.pathname || '';
+    return /\/apps\/calendar\/(?:[^/]+\/[^/]+\/)?edit\//.test(p);
+  }
+
   function isListViewActive() {
+    if (isNativeEventDeepLink()) return false;
     return Boolean(state.listOpen || state.selected.length > 0 || state.recurrenceFilter !== 'all');
   }
 
