@@ -630,6 +630,7 @@
     expanded: new Set(loadJson(`${STORAGE_PREFIX}expanded`, [])),
     selected: loadJson(`${STORAGE_PREFIX}selected`, []),
     recurrenceFilter: loadJson(`${STORAGE_PREFIX}recFilter`, 'all'), // 'all' | 'oneoff' | 'recurring'
+    listOpen: loadJson(`${STORAGE_PREFIX}listOpen`, false),
     searchQuery: '',
     listSearchQuery: '',
     calendars: [],
@@ -645,10 +646,25 @@
   function persistExpanded() { saveJson(`${STORAGE_PREFIX}expanded`, Array.from(state.expanded)); }
   function persistSelected() { saveJson(`${STORAGE_PREFIX}selected`, state.selected); }
   function persistRecFilter() { saveJson(`${STORAGE_PREFIX}recFilter`, state.recurrenceFilter); }
+  function persistListOpen() { saveJson(`${STORAGE_PREFIX}listOpen`, state.listOpen); }
   function persistSettings() { saveJson('cl_settings_v1', state.settings); }
 
   function isListViewActive() {
-    return state.selected.length > 0 || state.recurrenceFilter !== 'all';
+    return Boolean(state.listOpen || state.selected.length > 0 || state.recurrenceFilter !== 'all');
+  }
+
+  function closeListView() {
+    state.selected = [];
+    state.recurrenceFilter = 'all';
+    state.listOpen = false;
+    state.activeItemUid = null;
+    state.editMode = false;
+    persistSelected();
+    persistRecFilter();
+    persistListOpen();
+    renderSidebar();
+    renderMainPane();
+    window.requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
   }
 
   function showToast(msg) {
@@ -868,18 +884,26 @@
       if (idx >= 0 && state.selected.length === 1) state.selected = [];
       else state.selected = [key];
     }
+    state.listOpen = state.selected.length > 0 || state.recurrenceFilter !== 'all';
     state.activeItemUid = null;
     state.editMode = false;
     persistSelected();
+    persistListOpen();
     renderSidebar();
     renderMainPane();
   }
 
-  function setRecurrenceFilter(val) {
+  function setRecurrenceFilter(val, fromSidebar) {
+    if (fromSidebar && val === 'all' && state.listOpen && state.recurrenceFilter === 'all' && state.selected.length === 0) {
+      closeListView();
+      return;
+    }
     state.recurrenceFilter = val;
+    state.listOpen = true;
     state.activeItemUid = null;
     state.editMode = false;
     persistRecFilter();
+    persistListOpen();
     renderSidebar();
     renderMainPane();
   }
@@ -1014,9 +1038,9 @@
     for (const [val, lbl] of [['all', 'All'], ['oneoff', 'One-off'], ['recurring', '↻ Recur']]) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'cl-rec-pill' + (state.recurrenceFilter === val ? ' cl-active' : '');
+      b.className = 'cl-rec-pill' + (isListViewActive() && state.recurrenceFilter === val ? ' cl-active' : '');
       b.textContent = lbl;
-      b.addEventListener('click', () => setRecurrenceFilter(val));
+      b.addEventListener('click', () => setRecurrenceFilter(val, true));
       recBar.appendChild(b);
     }
     section.appendChild(recBar);
@@ -1298,16 +1322,7 @@
     btnBack.className = 'cl-btn';
     btnBack.textContent = `✕ Back`;
     btnBack.title = `Back to native ${IS_TASKS ? 'Tasks' : 'Calendar'}`;
-    btnBack.addEventListener('click', () => {
-      state.selected = [];
-      state.recurrenceFilter = 'all';
-      state.activeItemUid = null;
-      state.editMode = false;
-      persistSelected();
-      persistRecFilter();
-      renderSidebar();
-      renderMainPane();
-    });
+    btnBack.addEventListener('click', () => closeListView());
 
     right.append(recTabs, tabs, search, btnNew, btnBack);
     toolbar.append(left, right);
