@@ -43,9 +43,7 @@ class CalendarReminderLinkApp implements IApp {
 				return;
 			}
 
-			$link = $this->urlGenerator->linkToRouteAbsolute('calendar.view.direct.edit', [
-				'objectId' => $objectId,
-			]);
+			$link = $this->urlGenerator->getAbsoluteURL('/apps/calendar/edit/' . $objectId);
 			if ($link === '') {
 				return;
 			}
