@@ -84,6 +84,7 @@ class Report(Input):
     ssid: SSID | None = None
     bssids: list[WiFi] = Field(default_factory=list, max_length=64)
     ble_beacons: list[Beacon] = Field(default_factory=list, max_length=64)
+    gateway_mac: str | None = Field(default=None, pattern=r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
     public_ip: IPv4Address | IPv6Address | None = None
     derp_region: Identifier | int | None = None
     lid_state: Literal["open", "closed", "unknown"] | None = None
@@ -116,3 +117,15 @@ class Command(Input):
 class Ack(Input):
     status: Literal["executed", "failed"]
     detail: str = Field(default="", max_length=500)
+
+
+class Anchor(Input):
+    name: str = Field(min_length=1, max_length=100)
+    lat: Latitude
+    lon: Longitude
+    accuracy_m: Accuracy = 30.0
+    bssids: list[str] = Field(default_factory=list, max_length=128)
+    ssids: list[str] = Field(default_factory=list, max_length=32)
+    gateway_macs: list[str] = Field(default_factory=list, max_length=32)
+    public_ips: list[str] = Field(default_factory=list, max_length=32)
+    from_device_id: Identifier | None = None

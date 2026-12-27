@@ -5,8 +5,8 @@ const categories = {
   vehicle: ['Vehicle', '▰'], other: ['Other', '＋'],
 };
 const sources = {
-  gps: 'GPS / network', beacondb: 'BeaconDB', 'phone-witness': 'Phone witness',
-  'ble-witness': 'BLE witness', ip: 'IP estimate', derp: 'DERP region', fmdn: 'Find Hub', fmd: 'FMD',
+  gps: 'GPS / network', anchor: 'Known location', beacondb: 'BeaconDB', 'phone-witness': 'Phone witness',
+  'ble-witness': 'BLE witness', ip: 'IP estimate', derp: 'Coarse region', fmdn: 'Find Hub', fmd: 'FMD',
 };
 const protocolNames = {owntracks: 'OwnTracks', osmand: 'Traccar OsmAnd', fmdn: 'Google Find Hub', fmd: 'FindMyDevice'};
 const labels = {ring: 'Ring', locate_now: 'Locate now', lost_mode: 'Lost mode', lock_notice: 'Lock notice', cancel: 'Cancel'};
@@ -309,11 +309,14 @@ function renderTelemetry() {
   }
   const fixAge = element('span', age(device.fix_ts), `status ${device.fix_freshness}`);
   const attribution = device.attribution;
-  let witness = attribution?.device_name;
-  if (witness && attribution.distance_hint_m != null) {
+  let witness = attribution?.anchor_name || attribution?.device_name;
+  if (witness && attribution.anchor_name) {
+    witness += ` · ${attribution.matched_by}${attribution.auto_learned ? ' (auto-learned)' : ''}`;
+  } else if (witness && attribution.distance_hint_m != null) {
     witness += ` · ${sources[attribution.observer_source]} · ~${attribution.distance_hint_m} m from observer`;
+  } else if (witness && attribution.matched_by) {
+    witness += ` · ${attribution.matched_by} · ${date(attribution.ts)}`;
   }
-  if (witness && attribution.matched_by) witness += ` · ${attribution.matched_by} · ${date(attribution.ts)}`;
   if (attribution?.region) witness = attribution.region.toUpperCase();
   const values = [
     ['Last report', element('span', age(device.last_seen), `status ${device.freshness}`)],
@@ -655,9 +658,10 @@ async function showManagement(tab, reveal = null) {
     control.setAttribute('aria-pressed', String(control.dataset.tab === tab));
   }
   try {
-    let records, devices, connectors;
+    let records, devices, connectors, bridges;
     if (tab === 'tokens') [records, devices, connectors] = await Promise.all(['tokens', 'devices', 'connectors'].map((path) => api(path)));
-    if (tab === 'connectors') [records, devices] = await Promise.all(['connectors', 'devices'].map((path) => api(path)));
+    if (tab === 'connectors') [records, devices, bridges] = await Promise.all(['connectors', 'devices', 'bridges'].map((path) => api(path)));
+    if (tab === 'anchors') [records, devices] = await Promise.all(['anchors', 'devices'].map((path) => api(path)));
     if (tab === 'devices' || tab === 'activity') records = await api(tab === 'activity' ? 'events' : 'devices');
     if (version !== managementVersion || !$('manage').open) return;
     root.replaceChildren();
@@ -703,7 +707,51 @@ async function showManagement(tab, reveal = null) {
         }
         root.append(managementItem(token.label, `${token.prefix}… · ${scope}${token.revoked_at ? ' · Revoked' : ''}`, controls));
       }
+    } else if (tab === 'anchors') {
+      const gpsDev = devices.find((d) => d.source === 'gps' && d.lat != null);
+      const anchorFields = [
+        field('Location name', 'name', {required: true, max: 100}),
+        field('Latitude', 'lat', {required: true, value: gpsDev ? String(gpsDev.lat) : ''}),
+        field('Longitude', 'lon', {required: true, value: gpsDev ? String(gpsDev.lon) : ''}),
+        field('Accuracy (m)', 'accuracy_m', {value: '30'}),
+        field('Capture network from device', 'from_device_id', {
+          options: [['', 'None (manual)'], ...devices.map(({id, name}) => [id, name])],
+          value: devices.find((d) => d.category === 'laptop' || d.category === 'server')?.id || '',
+        }),
+      ];
+      root.append(form(anchorFields, 'Save known location', async (data) => {
+        const body = {
+          name: data.get('name'),
+          lat: Number(data.get('lat')),
+          lon: Number(data.get('lon')),
+          accuracy_m: Number(data.get('accuracy_m') || 30),
+          from_device_id: data.get('from_device_id') || null,
+        };
+        await api('anchors', 'POST', body);
+        await showManagement('anchors');
+        notify('Known location saved — matching devices will resolve here on next check-in');
+      }));
+      for (const a of records) {
+        const stats = `${a.lat.toFixed(5)}, ${a.lon.toFixed(5)} · ±${Math.round(a.accuracy_m)} m · ` +
+          `${a.bssids.length} BSSIDs · ${a.gateway_macs.length} GW · ${a.public_ips.length} IPs` +
+          (a.auto_learned ? ' · Auto-learned' : '');
+        root.append(managementItem(a.name, stats, [
+          removeButton('Delete', 'anchors', a.id, `Delete known location "${a.name}"?`),
+        ]));
+      }
+      if (!records.length) root.append(element('p', 'No known locations yet. Phone GPS fixes auto-learn nearby networks, or add a site above.', 'muted'));
     } else if (tab === 'connectors') {
+      if (bridges) {
+        const origin = window.location.origin;
+        const fmdInfo = bridges.fmd?.up ? `Online · Android FMD Server URL: ${origin}/fmd` : 'Internal bridge offline';
+        const fmdLink = element('a', 'Open FMD (/fmd/)', 'link-button');
+        fmdLink.href = '/fmd/'; fmdLink.target = '_blank'; fmdLink.rel = 'noopener';
+        root.append(managementItem('Unified FMD Server', fmdInfo, bridges.fmd?.configured ? [fmdLink] : []));
+        const fmdnInfo = bridges.fmdn?.up ? `Online · Forwarder target: http://find:8080/ingest/fmdn` : 'Internal bridge offline';
+        const fmdnLink = element('a', 'Open Find Hub Bridge', 'link-button');
+        fmdnLink.href = '/api/admin/bridges/fmdn/'; fmdnLink.target = '_blank'; fmdnLink.rel = 'noopener';
+        root.append(managementItem('Unified Google Find Hub Bridge', fmdnInfo, bridges.fmdn?.configured ? [fmdnLink] : []));
+      }
       root.append(setupSnippets());
       if (devices.length) root.append(connectorForm(devices));
       else root.append(element('p', 'Add a target device before creating a connector.', 'muted'));

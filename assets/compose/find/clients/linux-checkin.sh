@@ -6,7 +6,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 collect() {
     local battery='' charging='' capacity state total=0 count=0 ssid='' bssids='[]'
-    local beacons='[]' derp='' lid='' uptime='' network='' scan ip=${FIND_PUBLIC_IP:-}
+    local beacons='[]' derp='' lid='' uptime='' network='' scan ip=${FIND_PUBLIC_IP:-} gw_mac=''
     local power
     for power in /sys/class/power_supply/*; do
         [[ $(cat "$power/type" 2>/dev/null) == Battery ]] || continue
@@ -44,18 +44,27 @@ collect() {
     if [[ -z $ip ]]; then
         ip=$(timeout 3 curl -fsS https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n1)
     fi
+    if command -v ip >/dev/null; then
+        local gw_ip
+        gw_ip=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')
+        if [[ -n $gw_ip ]]; then
+            gw_mac=$(ip neigh show "$gw_ip" 2>/dev/null | awk '/lladdr/ {print tolower($5); exit}')
+            [[ $gw_mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || gw_mac=''
+        fi
+    fi
     lid=$(awk 'tolower($2) ~ /^(open|closed)$/ {print tolower($2); exit}' /proc/acpi/button/lid/*/state 2>/dev/null)
     read -r uptime _ </proc/uptime || uptime=''
     uptime=${uptime%%.*}
     jq -nc --arg battery "$battery" --arg charging "$charging" --arg ssid "$ssid" \
         --argjson bssids "${bssids:-[]}" --argjson beacons "${beacons:-[]}" --arg derp "$derp" \
-        --arg lid "$lid" --arg uptime "$uptime" --arg network "${FIND_NETWORK_TYPE:-$network}" --arg ip "$ip" '
+        --arg lid "$lid" --arg uptime "$uptime" --arg network "${FIND_NETWORK_TYPE:-$network}" --arg ip "$ip" --arg gw_mac "$gw_mac" '
         {} + (if $battery!="" then {battery_pct:($battery|tonumber),charging:($charging=="true")} else {} end)
         + (if $ssid!="" then {ssid:$ssid} else {} end) + {bssids:$bssids,ble_beacons:$beacons}
         + (if $derp!="" then {derp_region:$derp} else {} end)
         + (if $lid!="" then {lid_state:$lid} else {} end)
         + (if $uptime!="" then {uptime_s:($uptime|tonumber)} else {} end)
         + (if $network!="" then {network_type:$network} else {} end)
+        + (if $gw_mac!="" then {gateway_mac:$gw_mac} else {} end)
         + (if $ip!="" then {public_ip:$ip} else {} end)'
 }
 

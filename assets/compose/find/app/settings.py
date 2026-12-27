@@ -21,6 +21,8 @@ class Settings(BaseModel):
     mmdb_path: str
     derp_enabled: bool
     history_days: int = Field(ge=30, le=3650)
+    fmd_upstream: str = ""
+    fmdn_upstream: str = ""
 
     @classmethod
     def load(cls):

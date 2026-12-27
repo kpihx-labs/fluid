@@ -49,6 +49,13 @@ CREATE INDEX IF NOT EXISTS command_queue ON commands(device_id, status, created_
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, ts REAL NOT NULL, action TEXT NOT NULL, target TEXT, detail TEXT
 );
+CREATE TABLE IF NOT EXISTS anchors (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
+    accuracy_m REAL NOT NULL DEFAULT 30, bssids TEXT NOT NULL DEFAULT '[]',
+    ssids TEXT NOT NULL DEFAULT '[]', gateway_macs TEXT NOT NULL DEFAULT '[]',
+    public_ips TEXT NOT NULL DEFAULT '[]', auto_learned INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
 """
 
 

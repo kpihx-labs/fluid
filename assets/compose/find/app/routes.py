@@ -9,12 +9,13 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Query, Request, Response
+import httpx
 
 from app.auth import digest
 from app.db import event, row_json
 from app.geo import ble_fix, witness_fix
 from app.ingest import normalize, wire_data
-from app.models import Ack, Command, Connector, Device, Report, Token, TokenLabel
+from app.models import Ack, Anchor, Command, Connector, Device, Report, Token, TokenLabel
 
 COMMAND_TTL = 7 * 86400
 DELIVERY_LEASE = 180
@@ -146,6 +147,29 @@ def backfill_witnesses(conn, observer, ts, now, telemetry, fix):
             )
 
 
+def learn_anchor_from_gps(conn, observer, now, telemetry, fix):
+    if fix.accuracy_m is not None and fix.accuracy_m > 150:
+        return
+    bssids = sorted({ap["mac"].lower() for ap in telemetry.get("bssids", []) if ap.get("mac")})
+    gws = [telemetry["gateway_mac"].lower()] if telemetry.get("gateway_mac") else []
+    ips = [str(telemetry["public_ip"])] if telemetry.get("public_ip") else []
+    ssids = [telemetry["ssid"]] if telemetry.get("ssid") else []
+    if not (bssids or gws or ips):
+        return
+    aid = f"auto_{observer['id'][:12]}"
+    conn.execute(
+        """INSERT INTO anchors(id,name,lat,lon,accuracy_m,bssids,ssids,gateway_macs,public_ips,auto_learned,updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             lat=excluded.lat, lon=excluded.lon, accuracy_m=excluded.accuracy_m,
+             bssids=excluded.bssids, ssids=excluded.ssids,
+             gateway_macs=excluded.gateway_macs, public_ips=excluded.public_ips,
+             updated_at=excluded.updated_at""",
+        (aid, f"Auto · {observer['name']}", fix.lat, fix.lon, max(25.0, float(fix.accuracy_m or 30.0)),
+         json.dumps(bssids), json.dumps(ssids), json.dumps(gws), json.dumps(ips), now),
+    )
+
+
 def apply_report(request, db, hashed, channel, report, external=None, extra=None):
     with db.connect() as conn:
         target = authorized(conn, hashed, channel, external)
@@ -185,13 +209,14 @@ def apply_report(request, db, hashed, channel, report, external=None, extra=None
         # Revocations or connector changes during the lookup take effect before writes.
         if authorized(conn, hashed, channel, external) != target:
             raise HTTPException(403, "Connector routing changed")
-        fix = primary or resolver.witness(conn, target, ts, report) or resolver.coarse(report)
+        fix = primary or resolver.witness(conn, target, ts, report) or resolver.anchor(conn, report, ts) or resolver.coarse(report)
         inserted = save_report(conn, target, ts, now, channel, telemetry, fix)
         if inserted and fix:
             observer = conn.execute("SELECT id,name,category FROM devices WHERE id=?", (target,)).fetchone()
             propagate_ble(conn, observer, ts, now, telemetry.get("ble_beacons"), fix)
             if fix.source == "gps" and observer["category"] in {"phone", "tablet"}:
                 backfill_witnesses(conn, observer, ts, now, telemetry, fix)
+                learn_anchor_from_gps(conn, observer, now, telemetry, fix)
         if not inserted:
             saved = conn.execute(
                 "SELECT source FROM reports WHERE device_id=? AND ts=? AND channel=?", (target, ts, channel)
@@ -436,3 +461,98 @@ def register_routes(app, DB, Admin):
             )
             event(conn, "command_" + data.status, target, row["type"])
         return {"id": cmd_id, "status": data.status}
+
+    @app.get("/api/admin/anchors")
+    def list_anchors(admin: Admin, db: DB):
+        with db.connect() as conn:
+            rows = conn.execute("SELECT * FROM anchors ORDER BY auto_learned ASC, updated_at DESC").fetchall()
+        return [row_json(r, "bssids", "ssids", "gateway_macs", "public_ips") for r in rows]
+
+    @app.post("/api/admin/anchors", status_code=201)
+    def create_anchor(data: Anchor, admin: Admin, db: DB):
+        ident, now = uuid4().hex, time.time()
+        bssids = {m.lower() for m in data.bssids if m}
+        ssids = {s for s in data.ssids if s}
+        gws = {m.lower() for m in data.gateway_macs if m}
+        ips = {ip for ip in data.public_ips if ip}
+        with db.connect(write=True) as conn:
+            if data.from_device_id:
+                row = conn.execute(
+                    "SELECT telemetry FROM reports WHERE device_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+                    (data.from_device_id,),
+                ).fetchone()
+                if row:
+                    tel = json.loads(row["telemetry"])
+                    bssids.update(ap["mac"].lower() for ap in tel.get("bssids", []) if ap.get("mac"))
+                    if tel.get("ssid"):
+                        ssids.add(tel["ssid"])
+                    if tel.get("gateway_mac"):
+                        gws.add(tel["gateway_mac"].lower())
+                    if tel.get("public_ip"):
+                        ips.add(str(tel["public_ip"]))
+            conn.execute(
+                """INSERT INTO anchors(id,name,lat,lon,accuracy_m,bssids,ssids,gateway_macs,public_ips,auto_learned,updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                (ident, data.name, data.lat, data.lon, data.accuracy_m,
+                 json.dumps(sorted(bssids)), json.dumps(sorted(ssids)),
+                 json.dumps(sorted(gws)), json.dumps(sorted(ips)), now),
+            )
+            event(conn, "anchor_created", ident, data.name)
+            row = conn.execute("SELECT * FROM anchors WHERE id=?", (ident,)).fetchone()
+        return row_json(row, "bssids", "ssids", "gateway_macs", "public_ips")
+
+    @app.delete("/api/admin/anchors/{anchor_id}", status_code=204)
+    def delete_anchor(anchor_id: str, admin: Admin, db: DB):
+        with db.connect(write=True) as conn:
+            cur = conn.execute("DELETE FROM anchors WHERE id=?", (anchor_id,))
+            if cur.rowcount == 0:
+                raise HTTPException(404, "Anchor not found")
+            event(conn, "anchor_deleted", anchor_id)
+
+    @app.get("/api/admin/bridges")
+    def bridge_status(admin: Admin, request: Request):
+        settings = request.app.state.settings
+        out = {}
+        for key, upstream, mount in (
+            ("fmd", settings.fmd_upstream, "/fmd/"),
+            ("fmdn", settings.fmdn_upstream, "/api/admin/bridges/fmdn/"),
+        ):
+            up = False
+            if upstream:
+                try:
+                    r = httpx.get(upstream.rstrip("/") + "/", timeout=1.5)
+                    up = r.status_code < 500
+                except httpx.HTTPError:
+                    up = False
+            out[key] = {"configured": bool(upstream), "up": up, "url": mount}
+        return out
+
+    async def _proxy_to(request: Request, upstream: str, subpath: str):
+        if not upstream:
+            raise HTTPException(503, "Bridge not configured")
+        target_url = upstream.rstrip("/") + "/" + subpath.lstrip("/")
+        if request.url.query:
+            target_url += "?" + request.url.query
+        body = await request.body()
+        hop = {"host", "connection", "content-length", "transfer-encoding", "keep-alive", "cookie"}
+        fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in hop}
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+            try:
+                resp = await client.request(request.method, target_url, content=body, headers=fwd_headers)
+            except httpx.HTTPError:
+                raise HTTPException(502, "Bridge unreachable") from None
+        resp_headers = {
+            k: v for k, v in resp.headers.items()
+            if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
+        }
+        return Response(content=resp.content, status_code=resp.status_code, headers=resp_headers)
+
+    @app.api_route("/fmd", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+    @app.api_route("/fmd/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+    async def proxy_fmd(request: Request, path: str = ""):
+        return await _proxy_to(request, request.app.state.settings.fmd_upstream, path)
+
+    @app.api_route("/api/admin/bridges/fmdn", methods=["GET", "POST", "PUT", "DELETE"])
+    @app.api_route("/api/admin/bridges/fmdn/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+    async def proxy_fmdn(request: Request, admin: Admin, path: str = ""):
+        return await _proxy_to(request, request.app.state.settings.fmdn_upstream, path)

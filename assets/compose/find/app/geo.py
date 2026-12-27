@@ -73,6 +73,44 @@ class Resolver:
         finally:
             self.wifi_slots.release()
 
+    def anchor(self, conn, report, ts=None):
+        macs = {ap.mac.lower() for ap in report.bssids}
+        gw = report.gateway_mac.lower() if report.gateway_mac else None
+        pub_ip = str(report.public_ip) if report.public_ip and report.public_ip.is_global else None
+        if not (macs or gw or pub_ip):
+            return None
+        rows = conn.execute(
+            "SELECT * FROM anchors ORDER BY auto_learned ASC, updated_at DESC"
+        ).fetchall()
+        best = None
+        for row in rows:
+            if row["auto_learned"] and ts is not None and ts < row["updated_at"] - 600:
+                continue
+            a_bssids = {m.lower() for m in json.loads(row["bssids"])}
+            a_gws = {m.lower() for m in json.loads(row["gateway_macs"])}
+            a_ips = set(json.loads(row["public_ips"]))
+            shared_b = macs.intersection(a_bssids)
+            min_b = 2 if row["auto_learned"] else 1
+            if len(shared_b) >= min_b:
+                return Fix(row["lat"], row["lon"], row["accuracy_m"], "anchor", {
+                    "anchor_id": row["id"], "anchor_name": row["name"],
+                    "matched_by": "bssid", "shared_bssids": len(shared_b),
+                    "auto_learned": bool(row["auto_learned"]),
+                })
+            if gw and gw in a_gws and best is None:
+                best = Fix(row["lat"], row["lon"], row["accuracy_m"], "anchor", {
+                    "anchor_id": row["id"], "anchor_name": row["name"],
+                    "matched_by": "gateway_mac",
+                    "auto_learned": bool(row["auto_learned"]),
+                })
+            elif pub_ip and pub_ip in a_ips and best is None:
+                best = Fix(row["lat"], row["lon"], max(row["accuracy_m"], 100), "anchor", {
+                    "anchor_id": row["id"], "anchor_name": row["name"],
+                    "matched_by": "public_ip",
+                    "auto_learned": bool(row["auto_learned"]),
+                })
+        return best
+
     def witness(self, conn, device_id, ts, report):
         macs = {ap.mac.lower() for ap in report.bssids}
         pub_ip = str(report.public_ip) if report.public_ip and report.public_ip.is_global else None
