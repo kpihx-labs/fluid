@@ -7,7 +7,9 @@ No domains, IPs, model names or secrets are hardcoded here.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -16,7 +18,19 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from app.db import utc_now
 from app.runtime import GatewayState, safe_upstream_url
+
+STUDIO_SCHEMA_VERSION = 4
+STUDIO_SCHEMA_TTL_SEC = 30.0
+STUDIO_INTROSPECT_TIMEOUT_SEC = 8.0
+STUDIO_SCHEMA_MAX_BYTES = 1_200_000
+_SENSITIVE_KEY = re.compile(
+    r"^(authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|x-api-key|token|token_hash"
+    r"|[a-z0-9_-]*(secret|password|passwd|credential)[a-z0-9_-]*"
+    r"|(access|refresh|bearer|api|session|auth)[_-]?token)$",
+    re.I,
+)
 
 CONTROL_FIELDS = frozenset({"method", "path", "backend", "body", "form_data", "query"})
 BLOCKED_REQUEST_HEADERS = frozenset({
@@ -439,3 +453,385 @@ def _parse_json_object(value: Any) -> dict[str, Any] | None:
             return None
         return parsed if isinstance(parsed, dict) else None
     return None
+
+
+# ------------------------------------------------- Studio v4 live introspection
+
+
+def _sanitize_introspection(value: Any, depth: int = 0) -> Any:
+    """Strip credential-like keys and bound untrusted upstream introspection payloads."""
+    if depth > 12:
+        return None
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key = str(k)
+            if _SENSITIVE_KEY.search(key):
+                continue
+            out[key[:128]] = _sanitize_introspection(v, depth + 1)
+        return out
+    if isinstance(value, list):
+        return [_sanitize_introspection(v, depth + 1) for v in value[:400]]
+    if isinstance(value, str):
+        return value[:2000]
+    return value
+
+
+def _parse_response_payload(resp: httpx.Response) -> Any:
+    """Accept JSON or SSE ('data: {...}') capability/MCP responses."""
+    ct = resp.headers.get("content-type", "").lower()
+    if "text/event-stream" in ct:
+        messages = []
+        for line in resp.text.splitlines():
+            if line.startswith("data:"):
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    messages.append(json.loads(raw))
+                except ValueError:
+                    continue
+        return messages[-1] if messages else None
+    return resp.json()
+
+
+async def _upstream_introspect(
+    cfg: dict[str, Any],
+    path: str,
+    *,
+    method: str = "GET",
+    body: Any = None,
+    timeout: float = STUDIO_INTROSPECT_TIMEOUT_SEC,
+) -> tuple[Any, dict[str, str]]:
+    """Try each ordered upstream for one introspection request; return (payload, response_headers)."""
+    headers: dict[str, str] = {"Accept": "application/json, text/event-stream"}
+    host_header = cfg.get("host_header") or ""
+    if host_header:
+        headers["Host"] = host_header
+    if cfg.get("upstream_api_key"):
+        headers["Authorization"] = f"Bearer {cfg['upstream_api_key']}"
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    content = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
+    for url in cfg["upstreams"]:
+        try:
+            async with httpx.AsyncClient(
+                base_url=url,
+                verify=cfg["verify_tls"],
+                timeout=httpx.Timeout(connect=2.0, read=timeout, write=2.0, pool=2.0),
+                follow_redirects=False,
+            ) as client:
+                resp = await client.request(method, path, headers=headers, content=content)
+            if resp.status_code >= 400 or len(resp.content) > STUDIO_SCHEMA_MAX_BYTES:
+                continue
+            return _sanitize_introspection(_parse_response_payload(resp)), dict(resp.headers)
+        except Exception:
+            continue
+    return None, {}
+
+
+def _dict_items(container: Any, *keys: str) -> list[dict[str, Any]]:
+    if isinstance(container, list):
+        return [item for item in container if isinstance(item, dict)]
+    if isinstance(container, dict):
+        for key in keys:
+            if isinstance(container.get(key), list):
+                return [item for item in container[key] if isinstance(item, dict)]
+    return []
+
+
+def _model_id(item: Any) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("id", "model_name", "name", "model"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _merge_model_info(
+    models: list[dict[str, Any]],
+    info_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    by_name: dict[str, dict[str, Any]] = {}
+    for item in info_items:
+        name = _model_id(item)
+        if name:
+            by_name[name] = item
+    out: list[dict[str, Any]] = []
+    for model in models:
+        row = dict(model)
+        info = by_name.get(str(row.get("id") or ""), {})
+        mi = info.get("model_info") if isinstance(info.get("model_info"), dict) else {}
+        arch = row.get("architecture") if isinstance(row.get("architecture"), dict) else {}
+        modalities = (
+            arch.get("input_modalities")
+            or (mi.get("modalities") or {}).get("input")
+            or row.get("input_modalities")
+            or []
+        )
+        row["context_length"] = (
+            row.get("context_length") or row.get("max_model_len")
+            or mi.get("max_input_tokens") or info.get("max_input_tokens")
+        )
+        row["max_output_tokens"] = row.get("max_output_tokens") or mi.get("max_output_tokens")
+        row["modalities"] = modalities if isinstance(modalities, list) else []
+        row["device"] = row.get("device") or mi.get("device")
+        row["pipeline_kind"] = row.get("pipeline_kind") or mi.get("pipeline_kind")
+        row["supports_reasoning"] = mi.get("supports_reasoning")
+        if not row.get("description") and isinstance(info.get("description"), str):
+            row["description"] = info["description"]
+        out.append(row)
+    return out
+
+
+async def introspect_openvino(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Live OpenAI /v1/models + LiteLLM /v1/model/info (context length, modalities)."""
+    (models_raw, _), (info_raw, _) = await asyncio.gather(
+        _upstream_introspect(cfg, "/v1/models"),
+        _upstream_introspect(cfg, "/v1/model/info"),
+    )
+    candidates = _dict_items(models_raw, "data", "models", "items")
+    if not candidates and isinstance(models_raw, dict):
+        candidates = [{"id": m} for m in (models_raw.get("items") or []) if isinstance(m, str)]
+    info_items = _dict_items(info_raw, "data", "models", "items")
+    models = _merge_model_info(
+        [{"id": _model_id(item), **item} if _model_id(item) else item for item in candidates],
+        info_items,
+    )
+    return {"models": models, "model_info": info_items}
+
+
+async def introspect_colibri(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Live /v1/models with OpenAI data plus Colibri descriptions/capabilities."""
+    raw, _ = await _upstream_introspect(cfg, "/v1/models")
+    data = _dict_items(raw, "data", "models", "items")
+    descriptions: dict[str, str] = {}
+    for item in _dict_items(raw.get("models") if isinstance(raw, dict) else None):
+        name = _model_id(item)
+        if name and isinstance(item.get("description"), str):
+            descriptions[name] = item["description"]
+    models = []
+    seen: set[str] = set()
+    for item in data:
+        mid = _model_id(item)
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        row = dict(item)
+        row["id"] = mid
+        if not row.get("description") and mid in descriptions:
+            row["description"] = descriptions[mid]
+        row["context_length"] = row.get("context_length") or row.get("max_model_len")
+        row["modalities"] = row.get("input_modalities") or row.get("modalities") or []
+        models.append(row)
+    for item in _dict_items(raw.get("models") if isinstance(raw, dict) else None):
+        mid = _model_id(item)
+        if mid and mid not in seen:
+            seen.add(mid)
+            models.append({**item, "id": mid})
+    return {"models": models}
+
+
+async def introspect_ollaya(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Live /v1/models (id + description) for System-1 typed decisions."""
+    raw, _ = await _upstream_introspect(cfg, "/v1/models")
+    candidates = _dict_items(raw, "models", "data", "items")
+    models = []
+    seen: set[str] = set()
+    for item in candidates:
+        mid = _model_id(item)
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        models.append({
+            "id": mid,
+            "name": mid,
+            "description": item.get("description") or "",
+            "release_date": item.get("release_date"),
+        })
+    return {"models": models, "default_model": models[0]["id"] if models else ""}
+
+
+async def introspect_capabilities(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Live /capabilities full schema/options (k-ais and web share this discovery path)."""
+    raw, _ = await _upstream_introspect(cfg, "/capabilities")
+    if not isinstance(raw, dict):
+        return {}
+    schema = raw.get("schema") if isinstance(raw.get("schema"), dict) else None
+    options = raw.get("options") if isinstance(raw.get("options"), dict) else None
+    schema = schema or options or {}
+    options = options or schema
+    return {
+        "version": raw.get("version"),
+        "schema": schema,
+        "options": options,
+        "capabilities": raw.get("capabilities"),
+        "tools": raw.get("tools"),
+        "available": raw.get("available"),
+        "native": raw.get("native"),
+    }
+
+
+def _parse_mcp_message(raw: str) -> Any:
+    for line in str(raw or "").splitlines():
+        if line.startswith("data:"):
+            payload = line[5:].strip()
+            if payload and payload != "[DONE]":
+                try:
+                    return json.loads(payload)
+                except ValueError:
+                    continue
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+
+
+async def introspect_qmd(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Live MCP initialize + tools/list introspection over POST /mcp."""
+    init_body = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "ai-gateway-studio", "version": "4.0"},
+        },
+    }
+    init_raw, init_headers = await _upstream_introspect(cfg, "/mcp", method="POST", body=init_body)
+    if isinstance(init_raw, dict):
+        init_msg = init_raw
+    else:
+        init_msg = _parse_mcp_message(str(init_raw or ""))
+    session_id = ""
+    for k, v in init_headers.items():
+        if k.lower() == "mcp-session-id":
+            session_id = str(v)
+            break
+    extra = {"Mcp-Session-Id": session_id} if session_id else {}
+    list_body = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+    tools_raw, _ = await _upstream_introspect(cfg, "/mcp", method="POST", body=list_body)
+    if isinstance(tools_raw, dict):
+        list_msg = tools_raw
+    else:
+        list_msg = _parse_mcp_message(str(tools_raw or ""))
+    result = (list_msg or {}).get("result") if isinstance(list_msg, dict) else None
+    tools = []
+    if isinstance(result, dict) and isinstance(result.get("tools"), list):
+        for tool in result["tools"]:
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                tools.append({
+                    "name": tool["name"],
+                    "description": tool.get("description") or "",
+                    "inputSchema": tool.get("inputSchema") or {},
+                })
+    init_result = (init_msg or {}).get("result") if isinstance(init_msg, dict) else None
+    if isinstance(init_result, dict) and not tools:
+        # Some MCP servers embed tools in initialize capabilities/instructions; keep serverInfo.
+        pass
+    return {
+        "tools": tools,
+        "serverInfo": init_result.get("serverInfo") if isinstance(init_result, dict) else None,
+        "instructions": init_result.get("instructions") if isinstance(init_result, dict) else None,
+        "transport": "mcp",
+    }
+
+
+INTROSPECTORS = {
+    "openvino": introspect_openvino,
+    "colibri": introspect_colibri,
+    "ollaya": introspect_ollaya,
+    "k-ais": introspect_capabilities,
+    "web": introspect_capabilities,
+    "qmd": introspect_qmd,
+}
+
+
+async def build_studio_schema(gw: GatewayState, *, refresh: bool = False) -> tuple[dict[str, Any], bool]:
+    """Build (or return cached) live dynamic UI schema across all enabled backends."""
+    now = time.monotonic()
+    cached = gw.studio_schema_cache
+    if not refresh and cached and now - cached[0] < STUDIO_SCHEMA_TTL_SEC:
+        return cached[1], True
+    names = [
+        name for name in sorted(gw.backends)
+        if gw.backend_enabled(name) and gw.backend_urls(name)
+    ]
+
+    async def one(name: str) -> dict[str, Any]:
+        cfg = gw.backend_config(name)
+        assert cfg is not None
+        fn = INTROSPECTORS.get(name, introspect_capabilities)
+        error = ""
+        try:
+            data = await asyncio.wait_for(fn(cfg), timeout=STUDIO_INTROSPECT_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            data, error = {}, "introspection timeout"
+        except Exception as exc:
+            data, error = {}, type(exc).__name__
+        if not isinstance(data, dict):
+            data = {}
+        has_payload = bool(data.get("models") or data.get("schema") or data.get("options") or data.get("tools"))
+        error = error or ("discovery unavailable" if not has_payload else "")
+        if error:
+            data["error"] = error
+        return {
+            "enabled": True,
+            "status": "up" if has_payload and not error else ("degraded" if has_payload else "down"),
+            "error": error,
+            "discovery_error": "" if has_payload else error,
+            **data,
+        }
+
+    pairs = await asyncio.gather(*(one(name) for name in names), return_exceptions=True)
+    backends: dict[str, dict[str, Any]] = {}
+    for name, result in zip(names, pairs):
+        if isinstance(result, BaseException):
+            backends[name] = {"enabled": True, "status": "down", "error": type(result).__name__}
+        else:
+            backends[name] = result
+    payload = {
+        "version": STUDIO_SCHEMA_VERSION,
+        "server_time": utc_now(),
+        "cached": False,
+        "refreshed": bool(refresh),
+        "ttl_sec": STUDIO_SCHEMA_TTL_SEC,
+        "backends": backends,
+        "capabilities": STUDIO_CAPABILITIES,
+    }
+    gw.studio_schema_cache = (now, payload)
+    return payload, False
+
+
+def filter_studio_schema_for_token(
+    payload: dict[str, Any],
+    tok: dict[str, Any],
+    gw: GatewayState,
+) -> dict[str, Any]:
+    """Return a copy of the live schema limited to the token's scopes and allowed models."""
+    scopes = tok["scopes"]
+    allowed_models = tok["allowed_models"]
+    model_filter = None if (not allowed_models or "*" in allowed_models) else set(allowed_models)
+    out: dict[str, Any] = {}
+    for name, entry in (payload.get("backends") or {}).items():
+        if "*" not in scopes and gw.backend_scope(name) not in scopes:
+            continue
+        item = dict(entry)
+        if model_filter is not None:
+            if isinstance(item.get("models"), list):
+                item["models"] = [m for m in item["models"] if _model_id(m) in model_filter]
+            if isinstance(item.get("model_info"), list):
+                item["model_info"] = [m for m in item["model_info"] if _model_id(m) in model_filter]
+            image_schema = (item.get("schema") or {}).get("image")
+            if isinstance(image_schema, dict) and isinstance(image_schema.get("models"), list):
+                image_schema = dict(image_schema)
+                image_schema["models"] = [m for m in image_schema["models"] if _model_id(m) in model_filter]
+                item["schema"] = {**(item.get("schema") or {}), "image": image_schema}
+        out[name] = item
+    return {
+        **payload,
+        "auth_mode": "bearer",
+        "token_prefix": tok["prefix"],
+        "backends": out,
+    }

@@ -111,6 +111,7 @@ class GatewayState:
     upstream_health: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     catalog_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
     model_info_cache: dict[str, tuple[float, bool, list[dict[str, Any]]]] = field(default_factory=dict)
+    studio_schema_cache: tuple[float, dict[str, Any]] | None = None
 
     def reload_settings(self) -> dict[str, Any]:
         self.settings = self.db.get_settings()

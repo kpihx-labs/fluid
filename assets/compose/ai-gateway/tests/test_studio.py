@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 import subprocess
 import sys
 import tempfile
@@ -565,3 +566,272 @@ def test_studio_token_simulation_real_scopes_models_and_limits(gw):
     assert client.get("/openvino/v1/models", headers=auth_header(raw)).status_code == 200
     limited = client.get("/openvino/v1/models", headers=auth_header(raw))
     assert limited.status_code == 429 and "token" in limited.json()["detail"].lower()
+
+
+# ------------------------------------------------------- Studio v4 /studio/schema
+
+@contextmanager
+def _studio_schema_app(tmp_path, monkeypatch):
+    """Six distinct mock upstreams exposing their real live introspection contracts."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        MODELS = ["ov-chat-1"]
+        OLLAYA_MODELS = [{"name": "largha:latest", "description": "Typed decisions model"}]
+        CAPABILITIES = {"schema": {"stt": {"engines": ["hex"]}}, "options": {"search": {"categories": ["general"]}}}
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code, payload, content_type="application/json"):
+            body = json.dumps(payload).encode() if not isinstance(payload, bytes) else payload
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                if self.server.backend == "ollaya":
+                    return self._send(200, {"models": self.OLLAYA_MODELS})
+                if self.server.backend == "colibri":
+                    return self._send(200, {
+                        "object": "list",
+                        "data": [{"id": "bonsai-4b", "context_length": 65536}],
+                        "models": [{"name": "bonsai-4b", "description": "Colibri decision model"}],
+                    })
+                return self._send(200, {"object": "list", "data": [{"id": m} for m in self.MODELS]})
+            if self.path == "/v1/model/info":
+                if self.server.backend != "openvino":
+                    return self._send(404, {"detail": "Not Found"})
+                return self._send(200, {"object": "list", "data": [{
+                    "model_name": m,
+                    "model_info": {"max_input_tokens": 32768, "max_output_tokens": 8192,
+                                   "modalities": {"input": ["text", "image"]}, "device": "GPU"},
+                } for m in self.MODELS]})
+            if self.path == "/capabilities":
+                if self.server.backend == "web":
+                    return self._send(200, {
+                        "version": "2.4.0",
+                        "options": {"search": {"categories": ["general", "news"], "active_engines_count": 85,
+                                               "languages": ["auto", "en"], "time_ranges": ["", "day"]},
+                                    "audio": {"modes": [{"value": "recording"}, {"value": "hum"}],
+                                              "defaults": {"offset": 0, "duration": 12}},
+                                    "map": {"actions": {"search": {"fields": ["query", "limit"]},
+                                                        "query": {"fields": ["query"]},
+                                                        "route": {"fields": ["vertices", "profile"]}}}},
+                        "schema": {"search": {"fields": {"limit": {"default": 10}}}},
+                    })
+                return self._send(200, {
+                    "schema": {
+                        "stt": {"engines": ["hex"], "models": [{"id": "orukeet", "label": "Orukeet"}],
+                                "default_model": "orukeet", "languages": ["auto", "en", "fr"]},
+                        "tts": {"voices": [{"id": "en-US-AriaNeural", "label": "Aria", "locale": "en-US"}],
+                                "popular_voices": ["en-US-AriaNeural"], "locales": ["en-US"],
+                                "default_voice": "en-US-AriaNeural", "rate": {"default": "+0%", "format": "[+-]N%"},
+                                "pitch": {"default": "+0Hz", "format": "[+-]NHz"}},
+                        "ocr": {"languages": ["eng", "fra"], "combos": ["eng+fra"], "default_lang": "eng+fra"},
+                        "image": {"models": ["checkpoint.safetensors"], "default_model": "checkpoint.safetensors",
+                                  "sizes": [{"width": 512, "height": 512, "label": "512x512"}], "steps": {"min": 1, "max": 100, "default": 20}},
+                        "detect": {"backends": [{"id": "auto", "label": "Auto", "description": "First available"},
+                                                {"id": "uncanny", "label": "Uncanny", "description": "Local detector"}],
+                                   "default_backend": "auto"},
+                        "pdf": {"extract_modes": ["fast", "ocr", "rich"], "pages_pattern": "^[0-9]+(-[0-9]+)?$"},
+                        "video": {"asr_models": ["whisper_turbo"], "default_asr_model": "whisper_turbo",
+                                  "sampling_modes": ["scene", "fixed"], "ocr_keyframes": True},
+                        "nobg": {"devices": ["auto", "cpu", "cuda"], "default_device": "auto"},
+                    },
+                    "options": {"stt": {"engines": ["hex"]}},
+                    "capabilities": {"pdf_fast": True},
+                    "tools": {"stt": {"hex": {"available": True}}, "ocr": {"tesseract": {"available": True}}},
+                })
+            return self._send(200, {"path": self.path})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            try:
+                payload = json.loads(raw) if raw else {}
+            except ValueError:
+                payload = {}
+            if self.path == "/mcp" and self.server.backend == "qmd":
+                method = payload.get("method")
+                if method == "initialize":
+                    return self._send(200, (
+                        'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":'
+                        '{"serverInfo":{"name":"qmd","version":"2.9.0"},"instructions":"local search"}}\n\n'
+                    ).encode(), "text/event-stream")
+                if method == "tools/list":
+                    return self._send(200, (
+                        'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":'
+                        '[{"name":"query","description":"Search docs","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},'
+                        '{"name":"get","description":"Read doc","inputSchema":{"type":"object","properties":{"file":{"type":"string"}},"required":["file"]}}]}}\n\n'
+                    ).encode(), "text/event-stream")
+                return self._send(200, b'{"jsonrpc":"2.0","id":0,"result":{}}')
+            return self._send(200, {"path": self.path, "method": payload.get("method")})
+
+    servers = []
+    try:
+        env = {}
+        for backend in ("openvino", "colibri", "ollaya", "k-ais", "web", "qmd"):
+            sub = type(f"Handler_{backend.replace('-', '_')}", (Handler,), {})
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), sub)
+            srv.backend = backend
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append((backend, srv))
+            key = backend.upper().replace("-", "_")
+            env[f"{key}_ENABLED"] = "true"
+            env[f"{key}_UPSTREAM_URL"] = f"http://127.0.0.1:{srv.server_port}"
+        app = _isolated_app(tmp_path, monkeypatch, f"http://127.0.0.1:{servers[0][1].server_port}",
+                            db_name="studio_schema.db", **env)
+        with TestClient(app, base_url="https://testserver") as client:
+            yield SimpleNamespace(client=client, gw=app.state.gw, handler=Handler, servers=servers)
+    finally:
+        for _name, srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_studio_schema_live_introspection_admin_cache_refresh(tmp_path, monkeypatch):
+    with _studio_schema_app(tmp_path, monkeypatch) as fixture:
+        client = fixture.client
+        assert client.get("/studio/schema").status_code == 401
+        assert client.get("/studio/schema", headers={"Authorization": "Bearer invalid"}).status_code == 401
+        headers = login(client)
+
+        data = client.get("/studio/schema", headers=headers)
+        assert data.status_code == 200, data.text
+        payload = data.json()
+        assert payload["version"] == 4
+        assert payload["auth_mode"] == "admin"
+        assert payload["cached"] is False and payload["refreshed"] is False
+        assert payload["ttl_sec"] == 30
+        backends = payload["backends"]
+        assert set(backends) == {"openvino", "colibri", "ollaya", "k-ais", "web", "qmd"}
+
+        # openvino: /v1/models + /v1/model/info (context_length, modalities)
+        ov = backends["openvino"]
+        assert ov["status"] == "up" and ov["models"][0]["id"] == "ov-chat-1"
+        assert ov["models"][0]["context_length"] == 32768
+        assert ov["models"][0]["max_output_tokens"] == 8192
+        assert ov["models"][0]["modalities"] == ["text", "image"]
+
+        # colibri / ollaya live models
+        assert backends["colibri"]["models"][0]["description"] == "Colibri decision model"
+        assert backends["ollaya"]["default_model"] == "largha:latest"
+        assert "largha:latest" in [m["id"] for m in backends["ollaya"]["models"]]
+
+        # k-ais full capability schema, web live options, qmd MCP tools
+        k_ais = backends["k-ais"]
+        assert set(k_ais["schema"]) >= {"stt", "tts", "ocr", "image", "detect", "pdf", "video", "nobg"}
+        assert k_ais["schema"]["stt"]["models"][0]["id"] == "orukeet"
+        assert len(k_ais["schema"]["stt"]["languages"]) == 3
+        assert k_ais["schema"]["detect"]["backends"][1]["id"] == "uncanny"
+        assert len(backends["web"]["options"]["search"]["categories"]) == 2
+        assert backends["web"]["options"]["search"]["active_engines_count"] == 85
+        assert set(backends["web"]["options"]["map"]["actions"]) == {"search", "query", "route"}
+        assert [t["name"] for t in backends["qmd"]["tools"]] == ["query", "get"]
+        assert backends["qmd"]["serverInfo"]["name"] == "qmd"
+        assert "api_key" not in json.dumps(payload)
+
+        # 30s TTL cache, bypassed by ?refresh=true
+        cached = client.get("/studio/schema", headers=headers).json()
+        assert cached["cached"] is True
+        try:
+            fixture.handler.MODELS = ["ov-chat-2"]
+            still = client.get("/studio/schema", headers=headers).json()
+            assert still["backends"]["openvino"]["models"][0]["id"] == "ov-chat-1"
+            refreshed = client.get("/studio/schema?refresh=true", headers=headers).json()
+            assert refreshed["cached"] is False and refreshed["refreshed"] is True
+            assert refreshed["backends"]["openvino"]["models"][0]["id"] == "ov-chat-2"
+        finally:
+            fixture.handler.MODELS = ["ov-chat-1"]
+
+
+def test_studio_schema_bearer_scope_and_model_filtering(tmp_path, monkeypatch):
+    with _studio_schema_app(tmp_path, monkeypatch) as fixture:
+        client = fixture.client
+        admin_headers = login(client)
+        user = create_user(client, admin_headers, "schema-user")
+
+        full_scope = create_token(client, admin_headers, user["id"], scopes=["*"])
+        ok = client.get("/studio/schema", headers=auth_header(full_scope["token"]))
+        assert ok.status_code == 200
+        assert ok.json()["auth_mode"] == "bearer"
+        assert ok.json()["token_prefix"] == full_scope["prefix"]
+        assert set(ok.json()["backends"]) == {"openvino", "colibri", "ollaya", "k-ais", "web", "qmd"}
+
+        scoped = create_token(client, admin_headers, user["id"], scopes=["ollaya", "openvino"],
+                              allowed_models=["largha:latest"])
+        limited = client.get("/studio/schema", headers=auth_header(scoped["token"]))
+        assert limited.status_code == 200
+        backends = limited.json()["backends"]
+        assert set(backends) == {"ollaya", "openvino"}
+        assert [m["id"] for m in backends["ollaya"]["models"]] == ["largha:latest"]
+        assert backends["openvino"]["models"] == []
+
+        blocked = create_token(client, admin_headers, user["id"], scopes=["*"])
+        assert client.post(f"/api/admin/tokens/{blocked['id']}/status",
+                           json={"status": "blocked"}, headers=admin_headers).status_code == 200
+        assert client.get("/studio/schema", headers=auth_header(blocked["token"])).status_code == 403
+
+
+def test_studio_schema_graceful_per_backend_fallback(tmp_path, monkeypatch):
+    with _studio_schema_app(tmp_path, monkeypatch) as fixture:
+        client = fixture.client
+        headers = login(client)
+        # A dead upstream for only one backend must not break parallel introspection.
+        dead = dead_upstream
+        cfg = fixture.gw.backends["qmd"]
+        cfg["upstreams"] = [dead]
+        resp = client.get("/studio/schema?refresh=true", headers=headers)
+        assert resp.status_code == 200, resp.text
+        backends = resp.json()["backends"]
+        assert backends["qmd"]["status"] == "down"
+        assert backends["qmd"]["error"]
+        assert backends["openvino"]["status"] == "up"
+        assert backends["web"]["options"]["map"]["actions"]
+
+
+def test_studio_v4_js_sanity():
+    """Guard dynamic live discovery, Simple+Advanced UX and zero hardcoded options."""
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    css = (ROOT / "www" / "studio.css").read_text(encoding="utf-8")
+    schema_py = (ROOT / "app" / "studio.py").read_text(encoding="utf-8")
+    main_py = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+
+    # Backend: parallel introspection, 30s TTL, auth/scope filtering.
+    assert "STUDIO_SCHEMA_TTL_SEC = 30.0" in schema_py
+    assert "asyncio.gather" in schema_py and "STUDIO_INTROSPECT_TIMEOUT_SEC" in schema_py
+    assert "introspect_qmd" in schema_py and "filter_studio_schema_for_token" in schema_py
+    assert '@app.get("/studio/schema"' in main_py
+    assert "filter_studio_schema_for_token(full, tok, gw)" in main_py
+
+    # Frontend: fetch /studio/schema on load + Refresh Catalog button (?refresh=true).
+    assert "this.loadSchema();" in js
+    assert "'↻ Refresh Catalog'" in js and "this.loadSchema(true)" in js
+    assert "`/studio/schema${refresh ? '?refresh=true' : ''}`" in js
+    assert "this.onSchemaRefresh" in js and "app.onSchemaRefresh" in js
+    assert "app.schemaFor(" in js and "app.optionsFor(" in js and "app.modelsFor(" in js
+
+    # Simple by default + collapsible Advanced Parameters accordion on every capability.
+    assert js.count("advanced('Advanced Parameters'") >= 9
+    assert ".st-advanced" in css and ".st-chip" in css
+
+    # Zero hardcoded model/voice/language/category/detector option lists.
+    assert "const VOICES" not in js
+    for forbidden in ("largha:latest", "eng+fra", "whisper_turbo", "en-US-EmmaMultilingualNeural",
+                      "lynote-ai", "houtini-ai", "orukeet", "bonsai-4b", "en-US-AriaNeural"):
+        assert forbidden not in js, f"hardcoded option leaked into studio.js: {forbidden}"
+
+    # Real-time Human -> Dev Inspector sync preserved.
+    assert "instance.node.addEventListener('input', syncInspector)" in js
+    assert "instance.node.addEventListener('change', syncInspector)" in js

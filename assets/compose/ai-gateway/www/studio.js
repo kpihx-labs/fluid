@@ -1,4 +1,6 @@
-/* AI Gateway Studio — flagship 100% agnostic interactive Studio.
+/* AI Gateway Studio v4 — 100% live-discovered dynamic UI, zero hardcoding.
+ * Every option is fetched from GET /studio/schema (Admin session or Bearer token).
+ * Simple by default + collapsible Advanced Parameters accordion on every capability.
  * Zero-build ES module. Token simulation uses a session-scoped browser store ONLY.
  * Works standalone at /studio (Bearer token) or embedded as the Admin Dashboard Studio tab.
  */
@@ -30,18 +32,85 @@ const CAP_META = [
   { id: 'qmd', group: 'knowledge', title: 'Knowledge Base QMD', icon: '☰', path: '/qmd/mcp', backends: ['qmd'] },
 ];
 
-const VOICES = [
-  ['', 'Auto / provider default'],
-  ['en-US-EmmaMultilingualNeural', 'en-US-EmmaMultilingualNeural'],
-  ['en-US-AriaNeural', 'en-US-AriaNeural'],
-  ['en-US-GuyNeural', 'en-US-GuyNeural'],
-  ['fr-FR-VivienneMultilingualNeural', 'fr-FR-VivienneMultilingualNeural'],
-  ['de-DE-KatjaNeural', 'de-DE-KatjaNeural'],
-  ['es-ES-ElviraNeural', 'es-ES-ElviraNeural'],
-  ['ja-JP-NanamiNeural', 'ja-JP-NanamiNeural'],
-];
-
 // --------------------------------------------------------------------- helpers
+
+// Collect live options from introspected backend payloads (strings or {id,value,name,label}).
+function toOptions(items, { empty = '', emptyLabel = 'Auto / default', labelFn = null } = {}) {
+  const out = [];
+  if (empty !== null) out.push([empty, emptyLabel]);
+  const seen = new Set();
+  for (const item of Array.isArray(items) ? items : []) {
+    const value = typeof item === 'string' ? item
+      : String(item?.value ?? item?.id ?? item?.name ?? item?.model_name ?? '').trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    const label = labelFn ? labelFn(item, value) : (typeof item === 'string' ? value : String(item?.label || item?.name || value));
+    out.push([value, label]);
+  }
+  return out;
+}
+
+function ctxLabel(n) {
+  const v = Number(n || 0);
+  if (v >= 1000) return `${Math.round(v / 1000)}K ctx`;
+  return v ? `${v} ctx` : '';
+}
+
+function formatContext(meta) {
+  const parts = [];
+  if (meta?.context_length) parts.push(`${Number(meta.context_length).toLocaleString()} CTX`);
+  if (Array.isArray(meta?.modalities) && meta.modalities.length) parts.push(meta.modalities.join('+').toUpperCase());
+  if (meta?.device) parts.push(String(meta.device).toUpperCase());
+  return parts;
+}
+
+// Simple-by-default accordion: advanced parameters stay collapsed until requested.
+function advanced(title = 'Advanced Parameters', hint = '', ...children) {
+  const summary = el('summary', { class: 'st-advanced-summary' },
+    el('span', { class: 'st-advanced-caret', text: '▸' }),
+    el('span', { text: title }),
+    hint ? el('span', { class: 'st-advanced-hint', text: hint }) : null
+  );
+  return el('details', { class: 'st-advanced' }, summary, el('div', { class: 'st-advanced-body' }, ...children));
+}
+
+// Live-discovered chip group (single selection) with description/latency hints.
+function chipGroup(items, initial, onSelect, hintFn = null) {
+  const bar = el('div', { class: 'st-chips' });
+  let current = initial;
+  const buttons = new Map();
+  for (const item of items) {
+    const value = typeof item === 'string' ? item : String(item?.id ?? item?.value ?? '');
+    if (!value) continue;
+    const label = typeof item === 'string' ? value : String(item?.label || value);
+    const hint = hintFn ? hintFn(item, value) : (typeof item === 'object' ? (item.description || item.notes || '') : '');
+    const b = el('button', {
+      type: 'button', class: `st-chip ${value === current ? 'active' : ''}`.trim(),
+      title: hint || undefined, text: label,
+      onclick: () => {
+        current = value;
+        for (const [k, node] of buttons) node.classList.toggle('active', k === value);
+        onSelect(value, item);
+      },
+    });
+    buttons.set(value, b);
+    bar.append(b);
+  }
+  return { node: bar, value: () => current, select: (v) => {
+    current = v;
+    for (const [k, node] of buttons) node.classList.toggle('active', k === v);
+  } };
+}
+
+function setSelectOptions(sel, options, preferred = '') {
+  const cur = preferred || sel.value || '';
+  clear(sel);
+  for (const [value, label] of options) sel.append(el('option', { value, text: label }));
+  if (cur && options.some(([v]) => v === cur)) sel.value = cur;
+  else if (options.length) sel.value = options[0][0];
+  return sel.value;
+}
+
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -590,54 +659,71 @@ function recorderWidget(app, capId, onFile) {
 // ------------------------------------------------------------ capability builds
 
 function buildChat(app) {
-  const backendSel = select([], { onchange: () => refreshModels() });
-  const modelSel = select([['', 'auto / first available']]);
-  const systemIn = textarea({ rows: '2', placeholder: 'Optional system prompt…' });
-  const promptIn = textarea({ rows: '4', placeholder: 'Ask anything…' });
+  const providerSel = select([], { onchange: () => { refreshModels(); app.refreshInspector(); } });
+  const modelSel = select([['', 'auto / first live model']], { onchange: () => { renderModelBadges(); app.refreshInspector(); } });
+  const modelBadges = el('div', { class: 'st-badge-row' });
+  const promptIn = textarea({ rows: '3', placeholder: 'Ask anything…' });
   promptIn.value = 'Explain in three short bullets why streaming responses feel faster.';
+  const systemIn = textarea({ rows: '2', placeholder: 'Optional system prompt…' });
   const tempIn = input({ type: 'number', step: '0.1', min: '0', max: '2', value: '0.7' });
   const maxTokensIn = input({ type: 'number', min: '1', max: '32768', value: '512' });
   const streamIn = el('input', { type: 'checkbox', checked: true });
 
-  function options() {
-    const enabled = app.backendList(['openvino', 'colibri', 'v1']);
-    return enabled.length ? enabled : [['openvino', 'openvino'], ['colibri', 'colibri'], ['v1', 'v1 · unified']];
+  const PROVIDERS = ['openvino', 'colibri'];
+  function providerOptions() {
+    const list = [['v1', 'Auto (/v1) · route by live model']];
+    for (const name of PROVIDERS) {
+      const b = app.backend(name);
+      const models = app.modelsFor(name);
+      if (b.enabled !== false && models.length) list.push([name, `${name} · ${models.length} live models`]);
+    }
+    return list;
   }
   function refreshModels() {
-    const current = modelSel.value;
-    clear(modelSel);
-    const b = backendSel.value;
-    const items = app.modelsFor(b);
-    modelSel.append(el('option', { value: '', text: items.length ? 'auto (first model)' : 'no model / omit' }));
-    for (const m of items) modelSel.append(el('option', { value: m, text: m }));
-    if (current && items.includes(current)) modelSel.value = current;
+    const cur = modelSel.value;
+    const b = providerSel.value || 'v1';
+    const opts = b === 'v1'
+      ? toOptions(PROVIDERS.flatMap((p) => app.modelsFor(p).map((m) => ({
+          id: m.id, label: `${m.id} · ${p}${m.context_length ? ' · ' + ctxLabel(m.context_length) : ''}`,
+        }))))
+      : toOptions(app.modelsFor(b), { empty: '', emptyLabel: 'auto / first live model',
+          labelFn: (m) => `${m.id}${m.context_length ? ' · ' + ctxLabel(m.context_length) : ''}` });
+    setSelectOptions(modelSel, opts, cur);
+    renderModelBadges();
   }
-  function refreshBackends() {
-    const cur = backendSel.value;
-    clear(backendSel);
-    for (const [val, label] of options()) backendSel.append(el('option', { value: val, text: label }));
-    if (cur && options().some(([v]) => v === cur)) backendSel.value = cur;
+  function refreshAll() {
+    setSelectOptions(providerSel, providerOptions(), providerSel.value);
     refreshModels();
+    app.refreshInspector();
   }
-  refreshBackends();
-  app.onCatalogRefresh = refreshBackends;
+  function renderModelBadges() {
+    clear(modelBadges);
+    const meta = app.modelMeta(providerSel.value, modelSel.value);
+    for (const text of formatContext(meta)) modelBadges.append(badge(text, 'violet'));
+    if (meta?.description) modelBadges.append(el('span', { class: 'st-hint st-truncate', text: meta.description, title: meta.description }));
+  }
+  refreshAll();
+  app.onSchemaRefresh = refreshAll;
 
   const node = el('div', { class: 'st-form-stack' },
     el('div', { class: 'st-form-grid' },
-      field('Backend', backendSel),
+      field('Provider', providerSel),
       field('Model', modelSel)
     ),
-    field('System prompt', systemIn),
-    field('User prompt', promptIn),
-    el('div', { class: 'st-form-grid' },
-      field('Temperature', tempIn),
-      field('Max tokens', maxTokensIn)
-    ),
-    el('label', { class: 'st-check' }, streamIn, 'Stream SSE chunks (zero buffering)')
+    modelBadges,
+    field('Your prompt', promptIn),
+    advanced('Advanced Parameters', 'system prompt · sampling · streaming',
+      field('System prompt', systemIn),
+      el('div', { class: 'st-form-grid' },
+        field('Temperature', tempIn),
+        field('Max tokens', maxTokensIn)
+      ),
+      el('label', { class: 'st-check' }, streamIn, 'Stream SSE chunks (zero buffering)')
+    )
   );
 
   const preview = () => {
-    const b = backendSel.value || 'openvino';
+    const b = providerSel.value || 'v1';
     const path = b === 'v1' ? '/v1/chat/completions' : `/${b}/v1/chat/completions`;
     const body = {
       messages: [
@@ -648,13 +734,11 @@ function buildChat(app) {
       max_tokens: Number(maxTokensIn.value || 512),
       stream: streamIn.checked,
     };
-    const model = modelSel.value || (app.modelsFor(b)[0] || '');
+    const model = modelSel.value || (app.modelsFor(b)[0]?.id || '');
     if (model) body.model = model;
     return { method: 'POST', path, body, stream: streamIn.checked };
   };
 
-  let reasoning = '';
-  let answer = '';
   let thinkBox = null;
   let thinkPre = null;
   let answerBox = null;
@@ -675,7 +759,7 @@ function buildChat(app) {
     }
     const events = parseSSE(acc);
     let content = '';
-    reasoning = '';
+    let reasoning = '';
     for (const ev of events) {
       const d = ev.data;
       if (!d || typeof d !== 'object') continue;
@@ -688,13 +772,12 @@ function buildChat(app) {
       reasoning = (reasoning ? reasoning + '\n' : '') + thinkMatch[1].trim();
       content = content.replace(/<think>[\s\S]*?<\/think>/g, '').trimStart();
     }
-    answer = content;
     if (reasoning.trim()) {
       thinkBox.style.display = '';
       thinkPre.textContent = reasoning.trim();
     }
     clear(answerBox);
-    answerBox.append(markdown(answer), el('span', { class: 'st-cursor' }));
+    answerBox.append(markdown(content), el('span', { class: 'st-cursor' }));
   }
 
   function renderResult(host, res, meta) {
@@ -704,7 +787,6 @@ function buildChat(app) {
     let usage = null;
     let model = '';
     let metrics = null;
-    // Non-streaming JSON chat.completion fallback.
     if (!events.length && res.json && Array.isArray(res.json.choices)) {
       const msg = (res.json.choices[0] || {}).message || {};
       content = msg.content || msg.text || '';
@@ -766,7 +848,11 @@ function buildChat(app) {
       if (sys) systemIn.value = sys.content || '';
       if (usr) promptIn.value = usr.content || '';
     }
-    if (p.model) { const b = backendSel.value; if (app.modelsFor(b).includes(p.model)) modelSel.value = p.model; }
+    if (p.model) {
+      const owner = PROVIDERS.find((name) => app.modelsFor(name).some((m) => m.id === p.model));
+      if (owner && providerSel.value !== owner) { providerSel.value = owner; refreshModels(); }
+      if (owner || providerSel.value === 'v1') modelSel.value = p.model;
+    }
     if (p.temperature !== undefined) tempIn.value = String(p.temperature);
     if (p.max_tokens !== undefined) maxTokensIn.value = String(p.max_tokens);
     if (p.stream !== undefined) streamIn.checked = !!p.stream;
@@ -774,16 +860,42 @@ function buildChat(app) {
 }
 
 function buildSystemOne(app) {
-  const backendSel = select([['ollaya', 'ollaya · typed decisions'], ['colibri', 'colibri · systemone']]);
-  const modelIn = input({ value: 'largha', placeholder: 'model id' });
+  const PROVIDERS = ['ollaya', 'colibri'];
+  const backendSel = select([], { onchange: () => { refreshModels(); app.refreshInspector(); } });
+  const modelSel = select([['', 'auto / first live model']]);
+  const modelHint = el('div', { class: 'st-hint' });
   const stateIn = textarea({ rows: '3', placeholder: 'Describe the state to evaluate…' });
   stateIn.value = 'Customer says: I was charged twice and want a refund.';
   const questionsHost = el('div', { class: 'st-form-stack' });
   let rows = [];
 
+  function providerOptions() {
+    return PROVIDERS
+      .filter((name) => app.backend(name).enabled !== false && app.modelsFor(name).length)
+      .map((name) => [name, `${name} · typed decisions (${app.modelsFor(name).length} live models)`]);
+  }
+  function refreshModels() {
+    const cur = modelSel.value;
+    const b = backendSel.value || 'ollaya';
+    const models = app.modelsFor(b);
+    const preferred = !cur && b === 'ollaya' ? (app.backend('ollaya').default_model || '') : cur;
+    setSelectOptions(modelSel, toOptions(models, { empty: '', emptyLabel: 'auto / first live model',
+      labelFn: (m) => `${m.id}${m.description ? ' · ' + m.description.slice(0, 72) : ''}` }), preferred);
+    const sel = modelSel.selectedOptions[0];
+    modelHint.textContent = models.length
+      ? (models.find((m) => m.id === modelSel.value)?.description || `${models.length} live decision models discovered`)
+      : 'No live decision models discovered for this provider.';
+    if (sel) sel.title = modelHint.textContent;
+  }
+  function refreshAll() {
+    setSelectOptions(backendSel, providerOptions(), backendSel.value || 'ollaya');
+    refreshModels();
+    app.refreshInspector();
+  }
+
   function addRow(data = {}) {
     const name = input({ value: data.name || `q${rows.length + 1}`, placeholder: 'question key' });
-    const type = select([['noul', 'noul (yes/no probability)'], ['bool', 'bool (true/false)'], ['enum', 'enum (choice)']], {});
+    const type = select([['noul', 'noul (yes/no probability)'], ['bool', 'bool (true/false)'], ['enum', 'choice (enum)']], {});
     if (data.type) type.value = data.type;
     const instructions = input({ value: data.instructions || '', placeholder: 'Short literal instruction…' });
     const initialOptions = Array.isArray(data.options)
@@ -791,10 +903,10 @@ function buildSystemOne(app) {
       : String(data.options || 'approve, reject, escalate').split(',').map((s) => s.trim()).filter(Boolean);
     const options = input({ value: initialOptions.join(', '), placeholder: 'comma-separated options' });
     const row = el('div', { class: 'st-card', style: { padding: '10px' } });
-    const optWrap = field('Options (enum only)', options);
+    const optWrap = field('Options (choice only)', options);
     const syncOpts = () => { optWrap.style.display = type.value === 'enum' ? '' : 'none'; };
     type.addEventListener('change', syncOpts);
-    const remove = button('×', () => { rows = rows.filter((r) => r !== row); row.remove(); }, 'sm danger');
+    const remove = button('×', () => { rows = rows.filter((r) => r !== row); row.remove(); app.refreshInspector(); }, 'sm danger');
     row.append(
       el('div', { class: 'st-inline', style: { 'margin-bottom': '8px' } },
         el('span', { class: 'st-label', text: 'QUESTION' }), el('div', { style: { flex: '1' } }), remove),
@@ -811,17 +923,50 @@ function buildSystemOne(app) {
     questionsHost.append(row);
     syncOpts();
   }
+
+  // 1-click intent presets: generic prompt templates, zero backend/credential hardcoding.
+  const presets = [
+    { label: 'Refund Triage', state: 'Customer says: I was charged twice and want a refund.', questions: [
+      { name: 'wants_refund', type: 'noul', instructions: 'Does the customer ask for their money back?' },
+      { name: 'duplicate_charge', type: 'noul', instructions: 'Does the customer report being charged more than once?' },
+      { name: 'route', type: 'enum', instructions: 'Which handling route fits best?', options: ['refund', 'review', 'escalate'] },
+    ] },
+    { label: 'Urgency / Spam', state: 'Inbound message awaiting prioritization.', questions: [
+      { name: 'urgent', type: 'noul', instructions: 'Does this require immediate attention?' },
+      { name: 'spam', type: 'bool', instructions: 'Is this unsolicited promotional content?' },
+    ] },
+    { label: 'Intent', state: 'Classify the primary intent of this message.', questions: [
+      { name: 'intent', type: 'enum', instructions: 'What is the primary intent?', options: ['question', 'complaint', 'purchase', 'other'] },
+    ] },
+  ];
+  const presetBar = el('div', { class: 'st-btn-row' },
+    el('span', { class: 'st-label', text: 'QUICK INTENTS' }),
+    ...presets.map((p) => button(p.label, () => {
+      stateIn.value = p.state;
+      clear(questionsHost);
+      rows = [];
+      for (const q of p.questions) addRow(q);
+      app.refreshInspector();
+    }, 'sm'))
+  );
+
   addRow({ name: 'wants_refund', type: 'noul', instructions: 'Does the customer ask for their money back?' });
+  refreshAll();
+  app.onSchemaRefresh = refreshAll;
 
   const node = el('div', { class: 'st-form-stack' },
-    el('div', { class: 'st-form-grid' }, field('Backend', backendSel), field('Model', modelIn)),
+    el('div', { class: 'st-form-grid' }, field('Provider', backendSel), field('Live model', modelSel)),
+    modelHint,
+    presetBar,
     field('State / context', stateIn),
     el('div', { class: 'st-card-head' },
       el('span', { class: 'st-card-title', text: 'Visual question builder' }),
-      button('+ Add question', () => addRow(), 'sm')
+      button('+ Add question', () => { addRow(); app.refreshInspector(); }, 'sm')
     ),
     questionsHost,
-    el('div', { class: 'st-notice', text: 'Gates: noul ≥ 0.8 / ≤ 0.2 to act, enum/choice ≥ 0.6. Ambiguous scores should escalate.' })
+    advanced('Advanced Parameters', 'decision gates',
+      el('div', { class: 'st-notice', text: 'Gates: noul ≥ 0.8 / ≤ 0.2 to act, enum/choice ≥ 0.6. Ambiguous scores should escalate.' })
+    )
   );
 
   const preview = () => {
@@ -832,7 +977,9 @@ function buildSystemOne(app) {
       if (q.type === 'enum' && q.options.length) entry.options = q.options;
       questions[q.key] = entry;
     }
-    return { method: 'POST', path: `/${backendSel.value}/v1/systemone`, body: { model: modelIn.value.trim(), state: stateIn.value, questions } };
+    const b = backendSel.value || 'ollaya';
+    const model = modelSel.value || (app.modelsFor(b)[0]?.id || '');
+    return { method: 'POST', path: `/${b}/v1/systemone`, body: { model, state: stateIn.value, questions } };
   };
 
   function renderResult(host, res, meta) {
@@ -843,7 +990,6 @@ function buildSystemOne(app) {
       answers = parsed.answers || {};
       model = parsed.model || '';
     } catch (_) {
-      // Ollaya returns YAML-style text/plain: answers.<key>: {type, noul|bool|choice...}
       const text = res.text || '';
       for (const m of text.matchAll(/^\s{2,}([A-Za-z0-9_-]+):\s*\{([^}]*)\}/gm)) {
         const key = m[1];
@@ -862,9 +1008,8 @@ function buildSystemOne(app) {
       const a = answers[key] || {};
       const num = Number(a.noul ?? a.bool ?? a.probability ?? a.score ?? a.confidence ?? a.value ?? 0);
       const p = Number.isFinite(num) ? (num > 1 ? num / 100 : num) : 0;
-      const isEnum = a.choice || a.options || a.type === 'choice' || a.type === 'enum';
       const verdict = p >= 0.8 ? 'ACT (high confidence)' : p <= 0.2 ? 'DECLINE (high confidence)' : 'ESCALATE (ambiguous)';
-      return gauge(key, p, `${a.type || 'noul'} · ${verdict}`, p >= 0.6 && p < 0.8, p < 0.2 || p >= 0.8 ? false : false);
+      return gauge(key, p, `${a.type || 'noul'} · ${verdict}`, p >= 0.6 && p < 0.8);
     });
     const bars = keys.length
       ? el('div', { class: 'st-gauges' }, gauges)
@@ -883,9 +1028,13 @@ function buildSystemOne(app) {
   }
   return { node, preview, renderResult, applyRaw: (p) => {
     if (p.state !== undefined) stateIn.value = p.state;
-    if (p.model) modelIn.value = p.model;
+    if (p.model) {
+      const owner = PROVIDERS.find((name) => app.modelsFor(name).some((m) => m.id === p.model));
+      if (owner && backendSel.value !== owner) { backendSel.value = owner; refreshModels(); }
+      modelSel.value = p.model;
+    }
     if (p.questions && typeof p.questions === 'object') {
-      questionsHost.replaceChildren();
+      clear(questionsHost);
       rows = [];
       for (const [key, q] of Object.entries(p.questions)) {
         addRow({ name: key, type: q.type === 'choice' ? 'enum' : q.type, instructions: q.instructions, options: q.options });
@@ -896,15 +1045,38 @@ function buildSystemOne(app) {
 
 function buildAudioId(app) {
   const rec = recorderWidget(app, 'audio-id', () => app.refreshInspector());
-  const modeSel = select([['recording', 'recording'], ['hum', 'hum']]);
-  const offsetIn = input({ type: 'number', step: '0.1', min: '0', value: '0' });
-  const durationIn = input({ type: 'number', step: '1', min: '1', value: '12' });
+  const modeSel = select([], { onchange: () => { renderModeHint(); app.refreshInspector(); } });
+  const modeHint = el('div', { class: 'st-hint' });
+  const defaults = () => app.optionsFor('web', 'audio').defaults || {};
+  const offsetIn = input({ type: 'number', step: '0.1', min: '0', value: String(defaults().offset ?? 0) });
+  const durationIn = input({ type: 'number', step: '1', min: '1', value: String(defaults().duration ?? 12) });
+
+  function renderModeHint() {
+    const modes = app.optionsFor('web', 'audio').modes || [];
+    const hit = modes.find((m) => (m.value ?? m.id) === modeSel.value);
+    modeHint.textContent = hit?.description || '';
+  }
+  function refreshAll() {
+    const modes = app.optionsFor('web', 'audio').modes || [];
+    setSelectOptions(modeSel, toOptions(modes, { empty: null }), modeSel.value);
+    const d = defaults();
+    if (d.offset !== undefined && offsetIn.value === '0') offsetIn.value = String(d.offset);
+    if (d.duration !== undefined && durationIn.value === '12') durationIn.value = String(d.duration);
+    renderModeHint();
+    app.refreshInspector();
+  }
+  refreshAll();
+  app.onSchemaRefresh = refreshAll;
 
   const node = el('div', { class: 'st-form-stack' },
     rec.node,
-    el('div', { class: 'st-form-grid' },
-      field('Recognition mode', modeSel),
-      el('div', { class: 'st-form-grid' }, field('Offset (s)', offsetIn), field('Duration (s)', durationIn))
+    field('Recognition mode', modeSel),
+    modeHint,
+    advanced('Advanced Parameters', 'clip window',
+      el('div', { class: 'st-form-grid' },
+        field('Offset (s)', offsetIn),
+        field('Duration (s)', durationIn)
+      )
     )
   );
 
@@ -947,31 +1119,139 @@ function buildAudioId(app) {
 
 function buildVoice(app) {
   let subtab = 'tts';
+  const host = el('div');
   const ttsText = textarea({ rows: '4', placeholder: 'Text to synthesize…' });
   ttsText.value = 'Hello from the agnostic AI Gateway Studio.';
-  const voiceSel = select(VOICES);
-  const ttsBackend = select([['auto', 'auto'], ['edge-tts', 'edge-tts'], ['piper', 'piper']]);
+  const langSel = select([['', 'All languages']]);
+  const voiceSearch = input({ placeholder: 'Search live voices…' });
+  const voiceSel = select([]);
+  const voiceCount = el('span', { class: 'st-hint' });
+  const rateIn = input({ placeholder: '+0%' });
+  const pitchIn = input({ placeholder: '+0Hz' });
+  const ttsBackend = select([['auto', 'Auto / live default']]);
   const rec = recorderWidget(app, 'voice', () => app.refreshInspector());
-  const sttBackend = select([['auto', 'auto'], ['hex', 'hex'], ['whisper', 'whisper']]);
-  const sttLang = input({ placeholder: 'language code (optional, e.g. en)' });
-  const host = el('div');
+  const sttBackend = select([]);
+  const sttModel = select([]);
+  const sttLang = select([]);
+
+  const ttsSchema = () => app.schemaFor('k-ais', 'tts');
+  const sttSchema = () => app.schemaFor('k-ais', 'stt');
+
+  function popularLocales() {
+    const pop = ttsSchema().popular_voices || [];
+    const locales = ttsSchema().locales || [];
+    const preferred = pop.filter((v) => typeof v === 'string' && /^(fr|en)-/.test(v))
+      .map((v) => String(v).split('-').slice(0, 2).join('-'));
+    return [...new Set([...preferred, ...locales])];
+  }
+
+  function refreshLanguages() {
+    const cur = langSel.value;
+    setSelectOptions(langSel, toOptions(popularLocales(), { empty: '', emptyLabel: 'All languages' }), cur);
+  }
+
+  function refreshVoices(forceDefault = false) {
+    const schema = ttsSchema();
+    const voices = Array.isArray(schema.voices) ? schema.voices : [];
+    const pop = new Set(Array.isArray(schema.popular_voices) ? schema.popular_voices : []);
+    const q = voiceSearch.value.trim().toLowerCase();
+    const lang = langSel.value;
+    const cur = forceDefault ? '' : voiceSel.value;
+    const filtered = voices.filter((v) => {
+      const id = String(v?.id ?? v?.value ?? '');
+      const loc = String(v?.locale || '');
+      if (lang && loc !== lang && !id.toLowerCase().startsWith(lang.toLowerCase())) return false;
+      if (q && !`${id} ${v?.label || ''} ${loc} ${v?.gender || ''}`.toLowerCase().includes(q)) return false;
+      return !!id;
+    });
+    clear(voiceSel);
+    const groups = new Map();
+    for (const v of filtered) {
+      const id = String(v.id ?? v.value);
+      const loc = String(v.locale || id.split('-').slice(0, 2).join('-'));
+      const popFrEn = pop.has(id) && /^(fr|en)-/.test(id);
+      const groupName = popFrEn ? '★ Popular · FR / EN' : pop.has(id) ? 'Popular · other' : `Locale · ${loc}`;
+      if (!groups.has(groupName)) {
+        const og = el('optgroup', { label: groupName });
+        groups.set(groupName, og);
+        voiceSel.append(og);
+      }
+      groups.get(groupName).append(el('option', { value: id, text: String(v.label || id) }));
+    }
+    if (!filtered.length) voiceSel.append(el('option', { value: '', text: 'no live voices match' }));
+    voiceCount.textContent = `${filtered.length} / ${voices.length} live voices`;
+    const defaultVoice = schema.default_voice || '';
+    const wanted = cur || defaultVoice;
+    if (wanted && filtered.some((v) => String(v.id ?? v.value) === wanted)) voiceSel.value = wanted;
+  }
+
+  function refreshBackends() {
+    const available = (app.backend('k-ais').tools?.tts) || {};
+    const keys = Object.keys(available).filter((k) => available[k]?.available !== false);
+    setSelectOptions(ttsBackend, toOptions(['auto', ...keys], { empty: null }), ttsBackend.value);
+  }
+
+  function refreshStt() {
+    const s = sttSchema();
+    setSelectOptions(sttBackend, toOptions(s.engines || [], { empty: null }), sttBackend.value);
+    setSelectOptions(sttModel, toOptions(s.models || [], { empty: null,
+      labelFn: (m) => `${m.label || m.id}${m.installed ? '' : ' (not installed)'}` }), sttModel.value || s.default_model || '');
+    const langs = s.languages || [];
+    setSelectOptions(sttLang, toOptions(langs, { empty: null,
+      labelFn: (l) => l === 'auto' ? 'auto (detect)' : l }), sttLang.value || (langs.includes('auto') ? 'auto' : langs[0] || ''));
+  }
+
+  function refreshAll() {
+    const s = ttsSchema();
+    refreshLanguages();
+    refreshVoices();
+    refreshBackends();
+    refreshStt();
+    if (s.rate?.format && !rateIn.placeholder.includes('min')) {
+      rateIn.placeholder = `${s.rate.default || '+0%'} · ${s.rate.format} (${s.rate.min}..${s.rate.max})`;
+      pitchIn.placeholder = `${s.pitch?.default || '+0Hz'} · ${s.pitch?.format || ''} (${s.pitch?.min ?? -100}..${s.pitch?.max ?? 100})`;
+    }
+    app.refreshInspector();
+  }
+
+  langSel.addEventListener('change', () => { refreshVoices(); app.refreshInspector(); });
+  voiceSearch.addEventListener('input', () => { refreshVoices(); app.refreshInspector(); });
 
   function renderSub() {
     clear(host);
     if (subtab === 'tts') {
       host.append(el('div', { class: 'st-form-stack' },
         field('Text', ttsText),
-        el('div', { class: 'st-form-grid' }, field('Voice', voiceSel), field('Backend', ttsBackend))
+        field('Language', langSel),
+        el('div', { class: 'st-field' },
+          el('label', { text: 'Voice' }),
+          voiceSearch,
+          voiceSel,
+          voiceCount
+        ),
+        advanced('Advanced Parameters', 'rate · pitch · engine',
+          el('div', { class: 'st-form-grid' },
+            field('Rate', rateIn),
+            field('Pitch', pitchIn)
+          ),
+          field('Engine', ttsBackend)
+        )
       ));
     } else {
       host.append(el('div', { class: 'st-form-stack' },
         rec.node,
-        el('div', { class: 'st-form-grid' }, field('Backend', sttBackend), field('Language (optional)', sttLang))
+        el('div', { class: 'st-form-grid' },
+          field('Engine', sttBackend),
+          field('Model', sttModel)
+        ),
+        field('Language', sttLang)
       ));
     }
     app.refreshInspector();
   }
   const tabs = subtabs([['tts', 'TTS · Text → Speech'], ['stt', 'STT · Speech → Text']], subtab, (id) => { subtab = id; renderSub(); });
+  refreshAll();
+  app.onSchemaRefresh = refreshAll;
   renderSub();
   const node = el('div', { class: 'st-form-stack' }, tabs, host);
 
@@ -979,8 +1259,13 @@ function buildVoice(app) {
     ? { method: 'POST', path: '/k-ais/tts', body: {
         text: ttsText.value, backend: ttsBackend.value,
         ...(voiceSel.value ? { voice: voiceSel.value } : {}),
+        ...(rateIn.value.trim() ? { rate: rateIn.value.trim() } : {}),
+        ...(pitchIn.value.trim() ? { pitch: pitchIn.value.trim() } : {}),
       } }
-    : { method: 'POST', path: '/k-ais/stt', formData: { backend: sttBackend.value, ...(sttLang.value.trim() ? { language: sttLang.value.trim() } : {}) }, file: rec.getFile(), fileField: 'file' };
+    : { method: 'POST', path: '/k-ais/stt', formData: { backend: sttBackend.value,
+        ...(sttModel.value ? { model: sttModel.value } : {}),
+        ...(sttLang.value && sttLang.value !== 'auto' ? { language: sttLang.value } : {}),
+      }, file: rec.getFile(), fileField: 'file' };
 
   function renderResult(resHost, res, meta) {
     clear(resHost);
@@ -1026,17 +1311,44 @@ function buildVision(app) {
   const promptIn = textarea({ rows: '3', placeholder: 'Describe the image…' });
   promptIn.value = 'A minimalist glass sculpture of a prism on a dark studio backdrop, soft cyan rim light';
   const negativeIn = input({ placeholder: 'Things to avoid (optional)' });
-  const widthSel = select([['512', '512'], ['768', '768'], ['1024', '1024']]);
-  const heightSel = select([['512', '512'], ['768', '768'], ['1024', '1024']]);
+  const modelSel = select([]);
+  const sizeSel = select([]);
   const stepsIn = input({ type: 'number', value: '20', min: '1', max: '100' });
   const cfgIn = input({ type: 'number', step: '0.5', value: '7', min: '1', max: '30' });
   const seedIn = input({ type: 'number', placeholder: 'random' });
-  const modelIn = input({ placeholder: 'optional model name' });
 
   const nobgDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector());
+  const nobgDevice = select([]);
   const ocrDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector());
-  const ocrBackend = select([['auto', 'auto'], ['tesseract', 'tesseract'], ['docling', 'docling']]);
-  const ocrLang = select([['eng', 'eng'], ['fra', 'fra'], ['eng+fra', 'eng+fra']]);
+  const ocrBackend = select([]);
+  const ocrLang = select([]);
+
+  const imgSchema = () => app.schemaFor('k-ais', 'image');
+  const nobgSchema = () => app.schemaFor('k-ais', 'nobg');
+  const ocrSchema = () => app.schemaFor('k-ais', 'ocr');
+
+  function refreshLiveOptions() {
+    const is = imgSchema();
+    setSelectOptions(modelSel, toOptions(is.models || [], { empty: '', emptyLabel: 'Auto / live default' }), modelSel.value || is.default_model || '');
+    const sizes = (is.sizes || []).map((s) => ({
+      value: `${s.width}x${s.height}`,
+      label: s.label || `${s.width}x${s.height}`,
+    }));
+    setSelectOptions(sizeSel, toOptions(sizes, { empty: null }), sizeSel.value);
+    if (is.steps) {
+      stepsIn.min = String(is.steps.min ?? 1);
+      stepsIn.max = String(is.steps.max ?? 100);
+      if (!stepsIn.value) stepsIn.value = String(is.steps.default ?? 20);
+    }
+    const ns = nobgSchema();
+    setSelectOptions(nobgDevice, toOptions(ns.devices || [], { empty: null }), nobgDevice.value || ns.default_device || '');
+    const os = ocrSchema();
+    setSelectOptions(ocrLang, toOptions([...(os.languages || []), ...(os.combos || [])], { empty: null }), ocrLang.value || os.default_lang || '');
+    const ocrTools = (app.backend('k-ais').tools?.ocr) || {};
+    const available = Object.keys(ocrTools).filter((k) => ocrTools[k]?.available !== false);
+    setSelectOptions(ocrBackend, toOptions(['auto', ...available], { empty: null }), ocrBackend.value);
+    app.refreshInspector();
+  }
 
   function renderGallery() {
     clear(galleryHost);
@@ -1057,42 +1369,59 @@ function buildVision(app) {
     if (subtab === 'generate') {
       container.append(el('div', { class: 'st-form-stack' },
         field('Prompt', promptIn),
-        el('div', { class: 'st-form-grid' }, field('Negative prompt', negativeIn), field('Model (optional)', modelIn)),
-        el('div', { class: 'st-form-grid' }, field('Width', widthSel), field('Height', heightSel)),
-        el('div', { class: 'st-form-grid' }, field('Steps', stepsIn), field('CFG scale', cfgIn)),
-        field('Seed (optional)', seedIn),
-        galleryHost
+        el('div', { class: 'st-form-grid' },
+          field('Model / Checkpoint', modelSel),
+          field('Size', sizeSel)
+        ),
+        galleryHost,
+        advanced('Advanced Parameters', 'steps · CFG · seed · negative',
+          el('div', { class: 'st-form-grid' },
+            field('Steps', stepsIn),
+            field('CFG scale', cfgIn)
+          ),
+          field('Seed (optional)', seedIn),
+          field('Negative prompt', negativeIn)
+        )
       ));
       renderGallery();
     } else if (subtab === 'nobg') {
       container.append(el('div', { class: 'st-form-stack' },
         field('Source image', nobgDrop.node),
+        field('Device', nobgDevice),
         el('div', { class: 'st-notice', text: 'After removal, drag the divider to compare original vs transparent PNG.' })
       ));
     } else {
       container.append(el('div', { class: 'st-form-stack' },
         field('Image', ocrDrop.node),
-        el('div', { class: 'st-form-grid' }, field('Backend', ocrBackend), field('Language', ocrLang))
+        el('div', { class: 'st-form-grid' },
+          field('Language', ocrLang),
+          field('Backend', ocrBackend)
+        )
       ));
     }
     app.refreshInspector();
   }
   const tabs = subtabs([['generate', 'Generate'], ['nobg', 'Remove Background'], ['ocr', 'OCR']], subtab, (id) => { subtab = id; renderSub(); });
+  refreshLiveOptions();
+  app.onSchemaRefresh = refreshLiveOptions;
   renderSub();
   const node = el('div', { class: 'st-form-stack' }, tabs, container);
 
   const preview = () => {
     if (subtab === 'generate') {
-      const body = {
-        prompt: promptIn.value, width: Number(widthSel.value), height: Number(heightSel.value),
-        steps: Number(stepsIn.value || 20), cfg: Number(cfgIn.value || 7),
-      };
+      const firstSize = (imgSchema().sizes || [])[0];
+      const size = sizeSel.value || (firstSize ? `${firstSize.width}x${firstSize.height}` : '');
+      const [width, height] = size.split('x').map(Number);
+      const body = { prompt: promptIn.value };
+      if (width && height) { body.width = width; body.height = height; }
+      body.steps = Number(stepsIn.value || imgSchema().steps?.default || 20);
+      body.cfg = Number(cfgIn.value || 7);
+      if (modelSel.value) body.model = modelSel.value;
       if (negativeIn.value.trim()) body.negative = negativeIn.value.trim();
       if (seedIn.value.trim()) body.seed = Number(seedIn.value);
-      if (modelIn.value.trim()) body.model = modelIn.value.trim();
       return { method: 'POST', path: '/k-ais/image/generate', body };
     }
-    if (subtab === 'nobg') return { method: 'POST', path: '/k-ais/nobg', file: nobgDrop.file(), fileField: 'file' };
+    if (subtab === 'nobg') return { method: 'POST', path: '/k-ais/nobg', file: nobgDrop.file(), fileField: 'file', formData: { device: nobgDevice.value } };
     return { method: 'POST', path: '/k-ais/ocr', file: ocrDrop.file(), fileField: 'file', formData: { backend: ocrBackend.value, lang: ocrLang.value } };
   };
 
@@ -1143,42 +1472,74 @@ function buildVision(app) {
 function buildDocuments(app) {
   let subtab = 'extract';
   const container = el('div');
-  const pdfExtractDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · fast, OCR or rich Docling mode');
+  const pdfExtractDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · fast, OCR or rich mode');
   const pdfAuditDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · metadata, fonts and scan detection');
   const videoDrop = dropzoneWidget('video/*,.mp4,.mkv,.mov,.webm', 'Video file · async 202 job with live polling');
-  const modeSel = select([['fast', 'fast · pdftotext'], ['ocr', 'ocr · tesseract'], ['rich', 'rich · docling Markdown']]);
+  const modeChips = chipGroup([], '', () => app.refreshInspector(), (m) => typeof m === 'object' ? `${m.id || m} extraction` : `${m} extraction`);
+  const modeHint = el('div', { class: 'st-hint' });
   const pagesIn = input({ placeholder: 'optional, e.g. 1-4' });
-  const samplingSel = select([['scene', 'scene'], ['fixed', 'fixed']]);
+  const samplingSel = select([]);
   const ocrKeyframes = el('input', { type: 'checkbox', checked: true });
-  const asrSel = select([['whisper_turbo', 'whisper_turbo']]);
+  const asrSel = select([]);
   const progressHost = el('div');
+
+  const pdfSchema = () => app.schemaFor('k-ais', 'pdf');
+  const videoSchema = () => app.schemaFor('k-ais', 'video');
+
+  function refreshLiveOptions() {
+    const modes = pdfSchema().extract_modes || [];
+    const rebuilt = chipGroup(modes, modeChips.value() || modes[0] || '', () => app.refreshInspector(),
+      (m) => typeof m === 'object' ? `${m.id || m} extraction` : `${m} extraction`);
+    modeChips.node.replaceWith(rebuilt.node);
+    Object.assign(modeChips, { node: rebuilt.node, value: rebuilt.value, select: rebuilt.select });
+    if (!modes.includes(modeChips.value())) modeChips.select(modes[0] || '');
+    modeHint.textContent = pdfSchema().pages_pattern ? `Pages pattern: ${pdfSchema().pages_pattern}` : '';
+    const vs = videoSchema();
+    setSelectOptions(asrSel, toOptions(vs.asr_models || [], { empty: null }), asrSel.value || vs.default_asr_model || '');
+    setSelectOptions(samplingSel, toOptions(vs.sampling_modes || [], { empty: null }), samplingSel.value);
+    ocrKeyframes.checked = vs.ocr_keyframes !== false;
+    app.refreshInspector();
+  }
 
   function renderSub() {
     clear(container);
     if (subtab === 'extract') {
       container.append(el('div', { class: 'st-form-stack' },
         field('PDF file', pdfExtractDrop.node),
-        el('div', { class: 'st-form-grid' }, field('Extract mode', modeSel), field('Pages (optional)', pagesIn))
+        el('div', { class: 'st-field' },
+          el('label', { text: 'Extract mode' }),
+          modeChips.node
+        ),
+        advanced('Advanced Parameters', 'pages',
+          field('Pages (optional)', pagesIn, modeHint.textContent || undefined)
+        )
       ));
     } else if (subtab === 'audit') {
       container.append(field('PDF file', pdfAuditDrop.node));
     } else {
       container.append(el('div', { class: 'st-form-stack' },
         field('Video file', videoDrop.node),
-        el('div', { class: 'st-form-grid' }, field('Sampling mode', samplingSel), field('ASR model', asrSel)),
-        el('label', { class: 'st-check' }, ocrKeyframes, 'OCR keyframes'),
+        el('div', { class: 'st-form-grid' },
+          field('Sampling mode', samplingSel),
+          field('Whisper ASR model', asrSel)
+        ),
+        advanced('Advanced Parameters', 'keyframe OCR',
+          el('label', { class: 'st-check' }, ocrKeyframes, 'OCR keyframes')
+        ),
         progressHost
       ));
     }
     app.refreshInspector();
   }
   const tabs = subtabs([['extract', 'PDF Extract'], ['audit', 'PDF Audit'], ['video', 'Video Digest']], subtab, (id) => { subtab = id; renderSub(); });
+  refreshLiveOptions();
+  app.onSchemaRefresh = () => { refreshLiveOptions(); renderSub(); };
   renderSub();
   const node = el('div', { class: 'st-form-stack' }, tabs, container);
 
   const preview = () => {
     if (subtab === 'extract') {
-      const fd = { mode: modeSel.value };
+      const fd = { mode: modeChips.value() || (pdfSchema().extract_modes || [])[0] || '' };
       if (pagesIn.value.trim()) fd.pages = pagesIn.value.trim();
       return { method: 'POST', path: '/k-ais/pdf/extract', file: pdfExtractDrop.file(), fileField: 'file', formData: fd };
     }
@@ -1288,13 +1649,42 @@ function buildDocuments(app) {
 function buildDetectors(app) {
   const textIn = textarea({ rows: '5', placeholder: 'Paste text to analyze…' });
   textIn.value = 'The cat sat on the mat. It was a quiet afternoon and the light moved slowly across the floor.';
-  const backendSel = select([['auto', 'auto'], ['uncanny', 'uncanny'], ['lynote-ai', 'lynote-ai'], ['houtini-ai', 'houtini-ai']]);
+  const hint = el('div', { class: 'st-hint' });
+  const chips = chipGroup([], '', () => { renderHint(); app.refreshInspector(); });
+
+  function liveBackends() {
+    return app.schemaFor('k-ais', 'detect').backends || [];
+  }
+  function renderHint() {
+    const hit = liveBackends().find((b) => (b.id ?? b) === chips.value());
+    hint.textContent = hit && typeof hit === 'object'
+      ? [hit.description, hit.latency_ms != null ? `~${hit.latency_ms} ms` : ''].filter(Boolean).join(' · ')
+      : '';
+  }
+  function refreshAll() {
+    const items = liveBackends();
+    const current = chips.value();
+    const preferred = current || app.schemaFor('k-ais', 'detect').default_backend || items[0]?.id || '';
+    const rebuilt = chipGroup(items, preferred, () => { renderHint(); app.refreshInspector(); },
+      (b) => typeof b === 'object' ? [b.description, b.latency_ms != null ? `~${b.latency_ms} ms` : ''].filter(Boolean).join(' · ') : '');
+    chips.node.replaceWith(rebuilt.node);
+    Object.assign(chips, { node: rebuilt.node, value: rebuilt.value, select: rebuilt.select });
+    renderHint();
+    app.refreshInspector();
+  }
+  refreshAll();
+  app.onSchemaRefresh = refreshAll;
 
   const node = el('div', { class: 'st-form-stack' },
     field('Text to analyze', textIn),
-    field('Detector backend', backendSel)
+    el('div', { class: 'st-field' }, el('label', { text: 'Detector backend' }), chips.node),
+    hint,
+    advanced('Advanced Parameters', 'detector diagnostics',
+      el('div', { class: 'st-hint', text: 'Scores are produced by the selected live detector; analyzer breakdowns appear in the response.' })
+    )
   );
-  const preview = () => ({ method: 'POST', path: '/k-ais/detect', body: { text: textIn.value, backend: backendSel.value } });
+  const preview = () => ({ method: 'POST', path: '/k-ais/detect',
+    body: { text: textIn.value, backend: chips.value() || app.schemaFor('k-ais', 'detect').default_backend || '' } });
 
   function renderResult(host, res, meta) {
     let data = {};
@@ -1333,7 +1723,7 @@ function buildDetectors(app) {
   }
   return { node, preview, renderResult, applyRaw: (p) => {
     if (p.text !== undefined) textIn.value = p.text;
-    if (p.backend) backendSel.value = p.backend;
+    if (p.backend) chips.select(p.backend);
   } };
 }
 
@@ -1342,25 +1732,87 @@ function buildResearch(app) {
   const container = el('div');
   const qIn = input({ placeholder: 'Search query…' });
   qIn.value = 'open source local inference server';
+  const catSel = select([]);
+  const langSel = select([]);
+  const timeSel = select([]);
   const limitIn = input({ type: 'number', value: '10', min: '1', max: '50' });
   const pagesIn = input({ type: 'number', value: '1', min: '1', max: '5' });
-  const langIn = input({ placeholder: 'all / en / fr' });
   const enginesIn = input({ placeholder: 'optional engine list' });
-
+  const engineHint = el('div', { class: 'st-hint' });
   const urlIn = input({ placeholder: 'https://example.org/article' });
   const selectorIn = input({ placeholder: 'optional CSS selector, e.g. article h2' });
-  const mapAction = select([['search', 'search'], ['query', 'query'], ['route', 'route']]);
-  const mapParams = textarea({ rows: '3', placeholder: '{"query": "..."} or {"vertices": [[lon,lat], ...]}' });
-  mapParams.value = '{"query": "coffee near central station"}';
+  const mapAction = select([]);
+  const mapHost = el('div', { class: 'st-form-stack' });
+  const mapHint = el('div', { class: 'st-hint' });
+  const mapFields = {};
   const archiveUrl = input({ placeholder: 'https://example.org/report' });
+
+  const searchOpts = () => app.optionsFor('web', 'search');
+  const mapOpts = () => app.optionsFor('web', 'map');
+
+  function refreshSearch() {
+    const o = searchOpts();
+    setSelectOptions(catSel, toOptions(o.categories || [], { empty: '', emptyLabel: 'All categories' }), catSel.value);
+    setSelectOptions(langSel, toOptions(o.languages || [], { empty: '', emptyLabel: 'All languages (auto)' }), langSel.value);
+    setSelectOptions(timeSel, toOptions((o.time_ranges || []).map((t) => [t, t || 'Any time']), { empty: null }), timeSel.value);
+    if (!limitIn.value) limitIn.value = String(app.schemaFor('web', 'search').fields?.limit?.default ?? 10);
+    if (!pagesIn.value) pagesIn.value = String(app.schemaFor('web', 'search').fields?.pages?.default ?? 1);
+    const top = o.top_engines || [];
+    engineHint.textContent = `${o.active_engines_count ?? '?'} active / ${o.total_engines_count ?? '?'} total engines · sample: ${top.slice(0, 6).join(', ')}`;
+  }
+
+  function renderMapFields() {
+    clear(mapHost);
+    for (const key of Object.keys(mapFields)) delete mapFields[key];
+    const action = mapOpts().actions?.[mapAction.value] || {};
+    const fields = Array.isArray(action.fields) ? action.fields : [];
+    for (const name of fields) {
+      if (name === 'query') {
+        const control = mapAction.value === 'query'
+          ? textarea({ rows: '3', placeholder: 'Overpass QL…' })
+          : input({ placeholder: 'Place or text query…' });
+        mapFields.query = control;
+        mapHost.append(field(mapAction.value === 'query' ? 'Overpass QL' : 'Query', control));
+      } else if (name === 'limit') {
+        const control = input({ type: 'number', value: '10', min: '1', max: '50' });
+        mapFields.limit = control;
+        mapHost.append(field('Limit', control));
+      } else if (name === 'vertices') {
+        const origin = input({ placeholder: 'origin: place or [lon, lat]' });
+        const destination = input({ placeholder: 'destination: place or [lon, lat]' });
+        mapFields.vertices = [origin, destination];
+        mapHost.append(el('div', { class: 'st-form-grid' }, field('Origin', origin), field('Destination', destination)));
+      } else if (name === 'profile') {
+        const control = input({ placeholder: 'route profile (optional)' });
+        mapFields.profile = control;
+        mapHost.append(field('Profile', control));
+      } else if (name === 'params') {
+        const control = textarea({ rows: '2', placeholder: 'Extra params JSON (optional)' });
+        mapFields.params = control;
+        mapHost.append(field('Extra params (JSON)', control));
+      }
+    }
+    mapHint.textContent = action.notes || mapOpts().attribution || '';
+    app.refreshInspector();
+  }
+
+  function refreshMap() {
+    const actions = Object.keys(mapOpts().actions || {});
+    setSelectOptions(mapAction, toOptions(actions, { empty: null }), mapAction.value);
+    renderMapFields();
+  }
 
   function renderSub() {
     clear(container);
     if (subtab === 'search') {
       container.append(el('div', { class: 'st-form-stack' },
         field('Query', qIn),
-        el('div', { class: 'st-form-grid' }, field('Limit', limitIn), field('Pages', pagesIn)),
-        el('div', { class: 'st-form-grid' }, field('Language', langIn), field('Engines', enginesIn))
+        el('div', { class: 'st-form-grid' }, field('Category', catSel), field('Language', langSel)),
+        field('Time range', timeSel),
+        advanced('Advanced Parameters', 'pages · limit · engines',
+          el('div', { class: 'st-form-grid' }, field('Limit', limitIn), field('Pages', pagesIn)),
+          field('Engines (optional)', enginesIn, engineHint.textContent || undefined)
+        )
       ));
     } else if (subtab === 'fetch') {
       container.append(el('div', { class: 'st-form-stack' },
@@ -1371,28 +1823,47 @@ function buildResearch(app) {
     } else if (subtab === 'map') {
       container.append(el('div', { class: 'st-form-stack' },
         field('Action', mapAction),
-        field('Params (JSON)', mapParams, 'Attribution: OpenStreetMap contributors / ODbL')
+        mapHint,
+        mapHost,
+        advanced('Advanced Parameters', 'live action schema',
+          el('div', { class: 'st-hint', text: mapOpts().attribution || '' })
+        )
       ));
     } else {
       container.append(field('URL to check in Wayback Machine', archiveUrl));
     }
     app.refreshInspector();
   }
+  mapAction.addEventListener('change', renderMapFields);
   const tabs = subtabs([['search', 'Search'], ['fetch', 'Fetch'], ['map', 'Map'], ['archive', 'Archive']], subtab, (id) => { subtab = id; renderSub(); });
+  refreshSearch();
+  refreshMap();
+  app.onSchemaRefresh = () => { refreshSearch(); refreshMap(); renderSub(); };
   renderSub();
   const node = el('div', { class: 'st-form-stack' }, tabs, container);
 
   const preview = () => {
     if (subtab === 'search') {
       const body = { query: qIn.value, limit: Number(limitIn.value || 10), pages: Number(pagesIn.value || 1) };
-      if (langIn.value.trim()) body.lang = langIn.value.trim();
+      if (catSel.value) body.categories = catSel.value;
+      if (langSel.value) body.lang = langSel.value;
+      if (timeSel.value) body.time_range = timeSel.value;
       if (enginesIn.value.trim()) body.engines = enginesIn.value.trim();
       return { method: 'POST', path: '/web/search', body };
     }
     if (subtab === 'fetch') return { method: 'POST', path: '/web/fetch', body: { url: urlIn.value.trim(), ...(selectorIn.value.trim() ? { selector: selectorIn.value.trim() } : {}) } };
     if (subtab === 'map') {
-      let params = {};
-      try { params = JSON.parse(mapParams.value || '{}'); } catch (_) { /* let upstream validate */ }
+      const params = {};
+      if (mapFields.query && mapFields.query.value.trim()) params.query = mapFields.query.value.trim();
+      if (mapFields.limit && mapFields.limit.value.trim()) params.limit = Number(mapFields.limit.value);
+      if (Array.isArray(mapFields.vertices)) {
+        const vertices = mapFields.vertices.map((v) => v.value.trim()).filter(Boolean);
+        if (vertices.length) params.vertices = vertices;
+      }
+      if (mapFields.profile && mapFields.profile.value.trim()) params.profile = mapFields.profile.value.trim();
+      if (mapFields.params && mapFields.params.value.trim()) {
+        try { Object.assign(params, JSON.parse(mapFields.params.value)); } catch (_) { /* let upstream validate */ }
+      }
       return { method: 'POST', path: '/web/map', body: { action: mapAction.value, params } };
     }
     return { method: 'POST', path: '/web/archive', body: { url: archiveUrl.value.trim() } };
@@ -1453,24 +1924,75 @@ function buildResearch(app) {
   return { node, preview, renderResult, applyRaw: (p) => {
     if (p.query !== undefined) qIn.value = p.query;
     if (p.url !== undefined) { urlIn.value = p.url; archiveUrl.value = p.url; }
+    if (p.categories) catSel.value = p.categories;
+    if (p.lang) langSel.value = p.lang;
+    if (p.time_range !== undefined) timeSel.value = p.time_range;
+    if (p.action && mapOpts().actions?.[p.action]) { mapAction.value = p.action; renderMapFields(); }
+    if (p.params && typeof p.params === 'object') {
+      if (mapFields.query && p.params.query !== undefined) mapFields.query.value = String(p.params.query);
+      if (mapFields.limit && p.params.limit !== undefined) mapFields.limit.value = String(p.params.limit);
+      if (Array.isArray(mapFields.vertices) && Array.isArray(p.params.vertices)) {
+        mapFields.vertices.forEach((v, i) => { v.value = String(p.params.vertices[i] ?? ''); });
+      }
+      if (mapFields.profile && p.params.profile !== undefined) mapFields.profile.value = String(p.params.profile);
+    }
   } };
 }
 
 function buildQmd(app) {
-  const toolSel = select([['search', 'search (hybrid BM25 + vector)'], ['query', 'query (expanded)'], ['get', 'get (document)']]);
-  const queryIn = input({ placeholder: 'Semantic search query…' });
-  queryIn.value = 'gateway authentication scopes';
-  const collectionIn = input({ placeholder: 'optional collection, e.g. agents' });
-  const limitIn = input({ type: 'number', value: '10', min: '1', max: '50' });
+  const toolSel = select([]);
+  const toolHint = el('div', { class: 'st-hint' });
+  const simpleHost = el('div', { class: 'st-form-stack' });
+  const advancedHost = el('div', { class: 'st-form-stack' });
   const handshake = el('input', { type: 'checkbox', checked: true });
+  const dynamicFields = new Map();
 
-  const node = el('div', { class: 'st-form-stack' },
-    el('div', { class: 'st-form-grid' }, field('MCP tool', toolSel), field('Limit', limitIn)),
-    field('Query / document URI', queryIn),
-    field('Collection (optional)', collectionIn),
-    el('label', { class: 'st-check' }, handshake, 'Send MCP initialize handshake first'),
-    el('div', { class: 'st-notice', text: 'Sends JSON-RPC 2.0 to POST /qmd/mcp with Accept: application/json, text/event-stream. Enable the qmd backend in Backends & Settings first.' })
-  );
+  const liveTools = () => {
+    const b = app.backend('qmd');
+    return Array.isArray(b.tools) ? b.tools : [];
+  };
+  function toolSpec() {
+    return liveTools().find((t) => t.name === toolSel.value) || { name: toolSel.value, inputSchema: { properties: {} } };
+  }
+  function renderToolFields() {
+    clear(simpleHost);
+    clear(advancedHost);
+    dynamicFields.clear();
+    const spec = toolSpec();
+    const props = spec.inputSchema?.properties || {};
+    const required = new Set(spec.inputSchema?.required || []);
+    toolHint.textContent = spec.description ? spec.description.split('\n')[0].slice(0, 220) : '';
+    for (const [name, p] of Object.entries(props)) {
+      let control;
+      const type = Array.isArray(p.type) ? p.type[0] : (p.type || 'string');
+      if (Array.isArray(p.enum) && p.enum.length) {
+        control = select(toOptions(p.enum, { empty: '', emptyLabel: 'Select…' }), { 'data-prop': name });
+      } else if (type === 'number' || type === 'integer') {
+        control = input({ type: 'number', value: p.default !== undefined ? String(p.default) : '' });
+      } else if (type === 'boolean') {
+        control = el('input', { type: 'checkbox', checked: !!p.default });
+      } else if (type === 'array' || type === 'object') {
+        control = textarea({ rows: '2', placeholder: type === 'array' ? 'JSON array…' : 'JSON object…' });
+      } else {
+        control = input({ placeholder: name, value: p.default !== undefined ? String(p.default) : '' });
+      }
+      dynamicFields.set(name, { control, type });
+      const hint = p.description ? p.description.split('\n')[0].slice(0, 160) : '';
+      const wrap = field(name, control, hint || undefined);
+      if (required.has(name)) simpleHost.append(wrap);
+      else advancedHost.append(wrap);
+    }
+    if (!simpleHost.childNodes.length) simpleHost.append(el('div', { class: 'st-hint', text: 'No required parameters for this tool.' }));
+    app.refreshInspector();
+  }
+
+  function refreshAll() {
+    const tools = liveTools();
+    setSelectOptions(toolSel, toOptions(tools, { empty: null,
+      labelFn: (t) => `${t.name}${t.description ? ' · ' + String(t.description).split('\n')[0].slice(0, 56) : ''}` }), toolSel.value);
+    renderToolFields();
+  }
+  toolSel.addEventListener('change', renderToolFields);
 
   function rpc(id, method, params = undefined) {
     return { jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) };
@@ -1484,10 +2006,18 @@ function buildQmd(app) {
 
   const preview = () => {
     const args = {};
-    if (toolSel.value === 'get') args.path = queryIn.value.trim();
-    else args.query = queryIn.value.trim();
-    if (collectionIn.value.trim()) args.collection = collectionIn.value.trim();
-    if (toolSel.value !== 'get') args.limit = Number(limitIn.value || 10);
+    for (const [name, { control, type }] of dynamicFields) {
+      let val;
+      if (control instanceof HTMLInputElement && control.type === 'checkbox') val = control.checked;
+      else val = control.value;
+      if (val === '' || val === null || val === undefined) continue;
+      if (type === 'number' || type === 'integer') val = Number(val);
+      else if (type === 'boolean') val = !!val;
+      else if (type === 'array' || type === 'object') {
+        try { val = JSON.parse(String(val)); } catch (_) { /* let upstream validate */ }
+      }
+      args[name] = val;
+    }
     return { method: 'POST', path: '/qmd/mcp', body: rpc(1, 'tools/call', { name: toolSel.value, arguments: args }), headers: { Accept: 'application/json, text/event-stream' } };
   };
 
@@ -1519,7 +2049,7 @@ function buildQmd(app) {
   async function onBeforeExecute(_preview, _app) {
     if (!handshake.checked) return;
     try {
-      await mcpCall(rpc(0, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ai-gateway-studio', version: '1.0' } }));
+      await mcpCall(rpc(0, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ai-gateway-studio', version: '4.0' } }));
     } catch (_) { /* handshake is best-effort */ }
   }
 
@@ -1548,12 +2078,27 @@ function buildQmd(app) {
       host.append(el('pre', { class: 'st-pre st-pre-wrap', text: formatJSON(messages) }));
     }
   }
+
+  refreshAll();
+  app.onSchemaRefresh = refreshAll;
+  const node = el('div', { class: 'st-form-stack' },
+    field('Live MCP tool', toolSel),
+    toolHint,
+    simpleHost,
+    advanced('Advanced Parameters', 'optional arguments · handshake',
+      advancedHost,
+      el('label', { class: 'st-check' }, handshake, 'Send MCP initialize handshake first')
+    ),
+    el('div', { class: 'st-notice', text: 'Tools and argument schemas are live-discovered from QMD MCP initialize / tools/list. Enable the qmd backend in Backends & Settings first.' })
+  );
   return { node, preview, renderResult, onBeforeExecute, applyRaw: (p) => {
     const args = (p.params && p.params.arguments) || {};
-    if (args.query !== undefined) queryIn.value = args.query;
-    if (args.path !== undefined) queryIn.value = args.path;
-    if (args.collection !== undefined) collectionIn.value = args.collection;
-    if (args.limit !== undefined) limitIn.value = String(args.limit);
+    for (const [name, entry] of dynamicFields) {
+      if (args[name] === undefined) continue;
+      if (entry.control instanceof HTMLInputElement && entry.control.type === 'checkbox') entry.control.checked = !!args[name];
+      else if (typeof args[name] === 'object') entry.control.value = formatJSON(args[name]);
+      else entry.control.value = String(args[name]);
+    }
   } };
 }
 
@@ -1583,60 +2128,104 @@ class StudioApp {
       inspectorOpen: window.innerWidth > 1240,
       railOpen: false,
       simulation: options.mode === 'standalone' || false,
+      schema: { backends: {} },
       catalog: { backends: [] },
       services: [],
     };
     this.cleanups = [];
-    this.onCatalogRefresh = null;
+    this.onSchemaRefresh = null;
     this.instances = {};
     this.abort = null;
-    this.raw = { method: 'POST', path: '/openvino/v1/chat/completions', body: '{}' };
+    this.raw = { method: 'POST', path: '/v1/chat/completions', body: '{}' };
     this.rawEditing = false;
     this.lastResponse = null;
     this.resultHost = null;
     this.el = el;
   }
 
-  backendList(allowed) {
-    const backends = (this.state.catalog.backends || []).filter((b) => b.enabled !== false);
-    const names = backends.length ? backends.map((b) => b.name) : Object.keys(Object.fromEntries(CAP_META.flatMap((c) => c.backends.map((n) => [n, true]))));
-    const picked = names.filter((n) => !allowed || allowed.includes(n));
-    return picked.map((n) => {
-      const b = backends.find((x) => x.name === n);
-      return [n, `${n}${b && b.status ? ` · ${b.status}` : ''}`];
-    });
+  backend(name) {
+    return this.state.schema?.backends?.[name] || {};
+  }
+
+  schemaFor(name, section) {
+    const b = this.backend(name);
+    return (b.schema && b.schema[section]) || (b.options && b.options[section]) || {};
+  }
+
+  optionsFor(name, section) {
+    return this.schemaFor(name, section);
   }
 
   modelsFor(backend) {
-    const b = (this.state.catalog.backends || []).find((x) => x.name === backend);
-    return (b && (b.items || b.models || [])) || [];
+    if (backend === 'v1') {
+      const out = [];
+      const seen = new Set();
+      for (const name of ['openvino', 'colibri']) {
+        for (const m of this.modelsFor(name)) {
+          if (seen.has(m.id)) continue;
+          seen.add(m.id);
+          out.push({ ...m, owned_by: name });
+        }
+      }
+      return out;
+    }
+    const b = this.backend(backend);
+    return (Array.isArray(b.models) ? b.models : [])
+      .map((m) => typeof m === 'string' ? { id: m } : m)
+      .filter((m) => m && m.id);
+  }
+
+  modelMeta(backend, id) {
+    if (!id) return {};
+    if (backend === 'v1') {
+      for (const name of ['openvino', 'colibri']) {
+        const hit = this.modelsFor(name).find((m) => m.id === id);
+        if (hit) return hit;
+      }
+    }
+    return this.modelsFor(backend).find((m) => m.id === id) || {};
+  }
+
+  backendList(allowed) {
+    const backends = this.state.schema?.backends || {};
+    const names = Object.keys(backends).filter((n) => backends[n].enabled !== false);
+    const picked = names.filter((n) => !allowed || allowed.includes(n));
+    return picked.map((n) => [n, `${n}${backends[n].status ? ` · ${backends[n].status}` : ''}`]);
   }
 
   backendStatus(name) {
-    const b = (this.state.catalog.backends || []).find((x) => x.name === name);
-    return b ? (b.enabled === false ? 'dis' : b.status === 'up' ? 'on' : 'off') : 'dis';
+    const b = this.backend(name);
+    return !b.enabled ? 'dis' : b.status === 'up' ? 'on' : 'off';
   }
 
-  async loadCatalog() {
-    if (this.mode === 'admin' && !this.state.simulation) {
-      try {
-        const r = await fetch('/api/admin/catalog', { credentials: 'same-origin' });
-        if (r.ok) this.state.catalog = await r.json();
-      } catch (_) { /* keep defaults */ }
-    } else if (this.token) {
-      try {
-        const r = await fetch('/services', { headers: { Authorization: `Bearer ${this.token}` }, credentials: 'same-origin' });
-        if (r.ok) {
-          const d = await r.json();
-          this.state.services = d.services || [];
-          this.state.catalog.backends = this.state.services.map((name) => ({ name, enabled: true, status: 'up' }));
-        } else if (r.status === 401 || r.status === 403) {
-          toast('Bearer token rejected — check scopes / status', 'err');
-        }
-      } catch (_) { /* ignore */ }
+  async loadSchema(refresh = false) {
+    const headers = {};
+    if (this.state.simulation && this.token) headers.Authorization = `Bearer ${this.token}`;
+    try {
+      const r = await fetch(`/studio/schema${refresh ? '?refresh=true' : ''}`, {
+        credentials: 'same-origin', headers,
+      });
+      if (r.ok) {
+        const schema = await r.json();
+        this.state.schema = schema;
+        this.state.services = Object.keys(schema.backends || {});
+        this.state.catalog.backends = this.state.services.map((name) => ({ name, ...(schema.backends[name] || {}) }));
+        if (this.onSchemaRefresh) this.onSchemaRefresh();
+        this.renderRail();
+        this.refreshInspector();
+        return schema;
+      }
+      if (r.status === 401 || r.status === 403) {
+        toast(this.state.simulation ? 'Bearer token rejected — check scopes / status' : 'Admin session expired', 'err');
+      }
+    } catch (err) {
+      if (refresh) toast(`Catalog refresh failed: ${err.message}`, 'err');
     }
-    if (this.onCatalogRefresh) this.onCatalogRefresh();
-    this.renderRail();
+    return null;
+  }
+
+  loadCatalog(refresh = false) {
+    return this.loadSchema(refresh);
   }
 
   mount() {
@@ -1649,7 +2238,7 @@ class StudioApp {
     this.renderHuman();
     this.renderInspector();
     this.syncShellClasses();
-    this.loadCatalog();
+    this.loadSchema();
     this.onResize = () => this.syncShellClasses();
     window.addEventListener('resize', this.onResize);
     this.cleanups.push(() => window.removeEventListener('resize', this.onResize));
@@ -1687,7 +2276,7 @@ class StudioApp {
         this.state.simulation = this.mode === 'standalone' || !!this.token;
         this.updateModePill();
         this.refreshInspector();
-        if (this.token) this.loadCatalog();
+        if (this.token) this.loadSchema();
       },
     });
     this.tokenInput = tokenInput;
@@ -1708,8 +2297,8 @@ class StudioApp {
       el('div', { class: 'st-brand' },
         el('img', { src: '/static/logo.png', alt: '' }),
         el('div', {},
-          el('div', { class: 'st-brand-title', text: 'Studio' }),
-          el('div', { class: 'st-brand-sub', text: 'AGNOSTIC · DOC PAR L’EXPÉRIENCE' })
+          el('div', { class: 'st-brand-title', text: 'Studio v4' }),
+          el('div', { class: 'st-brand-sub', text: 'LIVE DISCOVERY · SIMPLE BY DEFAULT' })
         )
       ),
       el('div', { class: 'st-topbar-spacer' }),
@@ -1719,7 +2308,9 @@ class StudioApp {
           el('span', { class: 'st-hint', text: 'Bearer' }),
           tokenInput
         ),
-        button('↻', () => this.loadCatalog().then(() => toast('Catalog refreshed', 'ok')), 'sm icon'),
+        button('↻ Refresh Catalog', () => this.loadSchema(true).then((s) => {
+          if (s) toast(`Catalog refreshed · ${Object.keys(s.backends || {}).length} live backends`, 'ok');
+        }), 'sm'),
         this.inspToggle
       )
     );
@@ -1777,11 +2368,17 @@ class StudioApp {
         search
       ),
       scroll,
-      el('div', { class: 'st-rail-foot' }, el('span', { text: '6 BACKENDS · 9 CAPABILITIES' }), count)
+      el('div', { class: 'st-rail-foot' },
+        el('span', { text: `${Object.keys(this.state.schema?.backends || {}).length} LIVE BACKENDS · ${CAP_META.length} CAPABILITIES` }),
+        count
+      )
     );
     if (rail) this.shell.replaceChild(node, rail);
     else this.shell.append(node);
     renderList();
+    const liveModels = Object.values(this.state.schema?.backends || {}).reduce(
+      (n, b) => n + (Array.isArray(b.models) ? b.models.length : 0), 0);
+    count.textContent = liveModels ? `${liveModels} MODELS` : '';
   }
 
   currentMeta() {
@@ -1798,7 +2395,7 @@ class StudioApp {
     const old = this.shell.querySelector('.st-human');
     const meta = this.currentMeta();
     this.resultHost = el('div', { class: 'st-result' });
-    this.onCatalogRefresh = null;
+    this.onSchemaRefresh = null;
 
     const runBtn = el('button', { type: 'button', class: 'st-btn primary', text: '▶ Execute' });
     runBtn.onclick = () => this.run();

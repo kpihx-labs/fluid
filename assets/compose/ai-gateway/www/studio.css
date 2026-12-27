@@ -154,6 +154,39 @@ body {
 .st-badge.err { border-color: rgba(232, 105, 105, .45); color: var(--st-err); background: rgba(232, 105, 105, .1); }
 .st-badge.accent { border-color: rgba(79, 179, 200, .45); color: var(--st-accent); background: var(--st-accent-tint); }
 .st-badge.violet { border-color: rgba(167, 139, 250, .45); color: var(--st-violet); background: rgba(167, 139, 250, .1); }
+.st-badge-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-height: 0; }
+
+/* Studio v4 — Simple by default + Advanced Parameters accordion */
+.st-advanced {
+  border: 1px solid var(--st-border);
+  border-radius: var(--st-radius-sm);
+  background: rgba(18, 20, 23, .55);
+}
+.st-advanced-summary {
+  display: flex; align-items: center; gap: 8px; cursor: pointer;
+  padding: 9px 12px; font-size: 12px; font-weight: 600; color: var(--st-muted);
+  list-style: none; user-select: none;
+}
+.st-advanced-summary::-webkit-details-marker { display: none; }
+.st-advanced-summary:hover { color: var(--st-ink); }
+.st-advanced-caret { color: var(--st-accent); transition: transform .15s; display: inline-block; }
+.st-advanced[open] .st-advanced-caret { transform: rotate(90deg); }
+.st-advanced-hint { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--st-faint); }
+.st-advanced-body {
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 4px 12px 12px; border-top: 1px solid var(--st-border);
+}
+.st-chips { display: flex; gap: 7px; flex-wrap: wrap; }
+.st-chip {
+  border: 1px solid var(--st-border-strong); background: var(--st-panel-2); color: var(--st-muted);
+  border-radius: 999px; padding: 6px 13px; font-family: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer; transition: background .15s, border-color .15s, color .15s;
+}
+.st-chip:hover { border-color: var(--st-accent); color: var(--st-ink); }
+.st-chip.active {
+  border-color: var(--st-accent); color: #0b1a1e;
+  background: linear-gradient(180deg, #58bfd4, #3f9fb4);
+}
 
 /* Rail */
 .st-rail {

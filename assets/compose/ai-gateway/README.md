@@ -1,4 +1,4 @@
-# AI Gateway v2.5 (`fluid` stack)
+# AI Gateway v2.5 · Studio v4 (`fluid` stack)
 
 Agnostic, security-hardened AI gateway with a SQLite-backed **Admin Control Plane**, a flagship interactive **Studio** (`/studio` and the Admin Dashboard's *Studio* tab), an authenticated zero-buffering streaming reverse proxy (`/openvino/...`, `/colibri/...`, `/ollaya/...`, `/k-ais/...`, `/hex/...`, `/qmd/...`, `/web/...`, or any backend named in `config.yaml`), and a unified OpenAI-compatible `/v1/*` router.
 
@@ -59,11 +59,28 @@ fluid place ai-gateway
 6. **Backends & Settings** toggles live backend enablement and global limits (IP RPM/burst, default token RPM/burst, `max_body_bytes`, per-backend concurrency, stream timeout).
 7. **Audit Logs** / **Overview** show live requests, status codes, latency, models and errors.
 
-### 4b. Interactive Studio ("Doc par l'expérience")
+### 4b. Interactive Studio v4 ("Doc par l'expérience" — 100% live-discovered)
+- **Live catalog**: `GET /studio/schema` introspects all enabled backends in parallel (`asyncio.gather` with per-backend timeout/graceful fallback), cached 30 s (`?refresh=true` forces a fresh discovery). Admin session sees every backend; an authenticated Bearer token sees only its in-scope backends and `allowed_models`. Credential-like response keys are stripped and payload sizes bounded.
+  - `openvino`: `/v1/models` + `/v1/model/info` → model IDs, `context_length`, `max_output_tokens`, modalities, device
+  - `colibri`: `/v1/models` → models, descriptions, context length, capabilities
+  - `ollaya`: `/v1/models` → decision models + descriptions (auto-selects the live default model)
+  - `k-ais`: `/capabilities` → full `schema`/`options` (STT engines/models/26 languages, 309 edge-tts voices + locales/popular voices, OCR languages/combos, image checkpoints/sizes/steps, detector backends, PDF modes, video ASR models/sampling modes, nobg devices)
+  - `web`: `/capabilities` → 26 search categories, active engine counts, languages, time ranges, audio modes, exact map actions (`search`/`query`/`route`)
+  - `qmd`: MCP `initialize` + `tools/list` → live tools and JSON input schemas
+- **Simple by default + Advanced Parameters accordion** on every capability — bring only your intent, never guess a backend/model/voice/category:
+  - **Chat & Reasoning**: cascading Provider (`Auto /v1`, live OpenVINO, live Colibri) → Model `<select>` strictly filtered to that provider's live models with context-length/modalities badges; Advanced: system prompt, temperature, max_tokens, stream.
+  - **System-1 Decisions (Ollaya)**: live model picker (auto-selects the live default), 1-click intent presets (Refund Triage, Urgency/Spam, Intent), visual `noul`/`bool`/`choice` question builder.
+  - **Shazam Audio ID**: 3 capture modes (live mic + waveform, tab/system audio, upload/drop/paste) + dynamic mode `<select>` from `web.options.audio.modes`; Advanced: offset/duration.
+  - **Voice TTS & STT**: searchable grouped Language → Voice picker over all live edge-tts voices (popular FR/EN first) with Advanced rate/pitch; STT with 3 capture modes + live Engine, Model and 26 Language selects from `k-ais.schema.stt`.
+  - **Images & Vision**: live Model/Checkpoint, Size and Steps (`k-ais.schema.image`), nobg live Device + Before/After slider, OCR live Language select.
+  - **PDF & Video**: live PDF mode chips (`fast`/`ocr`/`rich`) + Advanced pages; Video Digest with live Whisper ASR Model & Sampling Mode selects + live job progress poller.
+  - **AI Detectors**: live detector chips with purpose/latency hints.
+  - **Web Research**: live Category (26), Language, Time Range selects + Advanced pages/limit/engines; Map action switcher matching exact `web.options.map.actions` (`search`: query/limit, `query`: Overpass QL, `route`: vertices + profile).
+  - **Knowledge Base QMD**: live tool/action picker with dynamically generated argument fields from MCP `inputSchema`.
+- **Refresh Catalog** button in the Studio topbar calls `/studio/schema?refresh=true` and live-updates every dropdown without a page reload.
 - **Admin Dashboard → Studio tab**: uses the Admin session cookie + `X-CSRF-Token` via `POST /api/admin/studio/execute`, supporting JSON, multipart uploads and zero-buffering SSE passthrough (`X-Studio-Upstream`, `X-Studio-Latency-Ms`, upstream status & headers).
 - **Standalone `/studio`**: any active Bearer token may enter (or paste an `sk-ai-…` token in the top bar). The token is stored **only in sessionStorage** — never localStorage — for Token Simulation Mode, sending requests directly to `/<backend>/...` with `Authorization: Bearer <token>` to test real scopes, `allowed_models` and rate limits. No Admin Users/Tokens/Audit tabs are exposed.
-- Capability rail: Chat & Reasoning, System-1 Decisions, Shazam Audio ID (live mic / tab audio / upload with Canvas waveform), Voice TTS & STT, Images & Vision, PDF & Video (async job polling), AI Detectors, Web Research and Knowledge Base QMD.
-- Synced Dev Inspector: live request preview, 4 copyable snippets (`with-env curls -p k-ai`, `curl`, Python httpx, JS fetch), bidirectional Raw Editor (Ctrl+Enter) and Live Response Inspector.
+- **Synced Dev Inspector**: live request preview, 4 copyable snippets (`with-env curls -p k-ai`, `curl`, Python httpx, JS fetch), bidirectional Raw Editor (Ctrl+Enter) and Live Response Inspector — updated in real time on every form edit.
 
 ### 5. Backup & replication
 `stacks.jsonc` configures snapshot replication (300 s, keep 3) plus encrypted `sqlite-volume` backup of `fluid-ai-gateway_ai_gateway_data` / `ai_gateway.db` (matching the Vaultwarden pattern). SQLite WAL is checkpointed by `sqlite3` backup APIs in the Fluid backup harness.
@@ -74,6 +91,7 @@ fluid place ai-gateway
 - `GET /services` — authenticated list of backends allowed for the presented token
 - `GET /studio` — standalone Studio UI (any active Bearer token; token-gated in browser via sessionStorage)
 - `GET /studio/capabilities` — agnostic capability map (9 capabilities)
+- `GET /studio/schema` — Studio v4 live-discovered schema (Admin session or Bearer token; `?refresh=true` bypasses 30 s cache; Bearer responses filtered to token scopes/allowed models)
 - `POST /api/admin/studio/execute` — Admin session + CSRF protected Studio execution (JSON, multipart, SSE)
 - `GET /v1/models` — aggregated OpenAI model catalog across enabled, in-scope OpenAI-compatible backends (`openvino`, `colibri`, `ollaya`), filtered by token scopes and `allowed_models`- `GET /v1/model/info` — aggregated LiteLLM `/v1/model/info` from backends exposing it, filtered by token permissions
 - `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` — auto-route by the `model` field to the enabled backend owning that model

@@ -37,7 +37,12 @@ from app.auth import (
 )
 from app.db import Database, utc_now
 from app.runtime import GatewayState
-from app.studio import STUDIO_CAPABILITIES, execute_studio_request
+from app.studio import (
+    STUDIO_CAPABILITIES,
+    build_studio_schema,
+    execute_studio_request,
+    filter_studio_schema_for_token,
+)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(message)s")
 log = logging.getLogger("ai-gateway")
@@ -547,6 +552,35 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     async def studio_capabilities() -> JSONResponse:
         """Agnostic capability map (no admin state or credentials)."""
         return JSONResponse({"capabilities": STUDIO_CAPABILITIES})
+
+    @app.get("/studio/schema", include_in_schema=False)
+    async def studio_schema(request: Request, refresh: bool = False) -> JSONResponse:
+        """Studio v4 live-discovered UI schema (Admin session or authenticated Bearer token).
+
+        Introspects all enabled backends in parallel with a 30s TTL cache. Bearer
+        callers receive only in-scope backends and token-allowed models.
+        """
+        has_bearer = bool(request.headers.get("authorization") or request.headers.get("x-api-key"))
+        tok: dict[str, Any] | None = None
+        if has_bearer:
+            tok, _user, err, code = _authenticate_token(request, gw)
+            if code != 200:
+                return _err(err, code)
+        else:
+            payload = gw.session.verify(request.cookies.get(SESSION_COOKIE)) if (
+                gw.session and gw.admin_password_hash
+            ) else None
+            if payload is None:
+                return _err("Authentication required", 401)
+        full, cached = await build_studio_schema(gw, refresh=refresh)
+        if tok is not None:
+            body = filter_studio_schema_for_token(full, tok, gw)
+            body["cached"] = cached
+        else:
+            body = {**full, "auth_mode": "admin", "cached": cached}
+        resp = JSONResponse(body)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     if www_path.is_dir():
         app.mount("/static", StaticFiles(directory=str(www_path)), name="static")
