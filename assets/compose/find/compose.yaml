@@ -53,8 +53,46 @@ services:
       - "traefik.http.middlewares.find-ratelimit.ratelimit.burst=30"
       - "com.centurylinklabs.watchtower.enable=false"
 
+  fmd:
+    image: registry.gitlab.com/fmd-foss/fmd-server:0.16.0
+    container_name: find-fmd
+    restart: unless-stopped
+    volumes:
+      - fmd_data:/var/lib/fmd-server/db
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+      - "traefik.http.routers.find-fmd.rule=Host(`${FMD_HOST:-fmd.example.com}`)"
+      - "traefik.http.routers.find-fmd.entrypoints=websecure"
+      - "traefik.http.routers.find-fmd.tls=true"
+      - "traefik.http.routers.find-fmd.tls.certresolver=myresolver"
+      - "traefik.http.services.find-fmd.loadbalancer.server.port=8080"
+      - "com.centurylinklabs.watchtower.enable=false"
+
+  fmdn-bridge:
+    image: ghcr.io/p6g9yhk6/googlefindmytools:latest
+    container_name: find-fmdn-bridge
+    restart: unless-stopped
+    ports:
+      - "${FMDN_BIND_ADDR:-127.0.0.1:4321}:4321"
+    volumes:
+      - fmdn_data:/app/data
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: ${TZ:-UTC}
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=false"
+      - "com.centurylinklabs.watchtower.enable=false"
+
 volumes:
   find_data:
+  fmd_data:
+  fmdn_data:
 
 networks:
   proxy:
