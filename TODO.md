@@ -55,7 +55,8 @@ Note: le Split DNS Tailscale pour `kpihx-labs.com` passe à `e.g. <node-tailnet-
 ---
 
 ## Future AI Gateway (`ai.kpihx-labs.com`)
-- Créer un service `ai.kpihx-labs.com` dans Fluid dédié aux services IA locaux (OpenVINO, Ollama, etc.) une fois `node-b` intégré à la stack Fluid (`node-b` comme carrier par défaut pour les workloads IA).
+- [x] Créer le stack `ai-gateway` dans Fluid (`assets/compose/ai-gateway/`, `single-writer`, `carriers: ["node-a", "node-b", "node-c"]`) avec sécurité durcie (tokens Bearer SHA-256 scopés, rate-limit, concurrence, SSE streaming) et premier backend **OpenVINO** via `tailscale serve --bg --https=11437`.
+- [ ] Étendre `ai-gateway` aux autres services IA : Colibri (`node-b`), Ollaya (`node-b`, `node-a`), Piper/Edge-TTS (`node-b`, `node-a`), Hex, QMD, Remove-bg, OCR (`node-b`).
 
 ## Final migration step — Docker teardown then Split DNS cutover (2026-12-15)
 

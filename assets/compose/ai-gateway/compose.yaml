@@ -1,0 +1,55 @@
+# Agnostic AI Gateway — Fluid single-writer stack (default: pve-debian, failover: ubuntu, android)
+services:
+  ai-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+    image: fluid-ai-gateway:local
+    container_name: ai-gateway
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    dns:
+      - 100.100.100.100
+      - 1.1.1.1
+    env_file:
+      - .env
+    environment:
+      - AI_GATEWAY_CONFIG=/app/config.yaml
+      - TZ=Europe/Paris
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    networks:
+      - proxy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.ai-gateway.rule=Host(`${AI_GATEWAY_HOST:-ai.example.com}`)"
+      - "traefik.http.routers.ai-gateway.entrypoints=websecure"
+      - "traefik.http.routers.ai-gateway.tls=true"
+      - "traefik.http.routers.ai-gateway.tls.certresolver=myresolver"
+      - "traefik.http.routers.ai-gateway.middlewares=ai-gateway-headers,ai-gateway-ratelimit"
+      - "traefik.http.services.ai-gateway.loadbalancer.server.port=8080"
+      - "traefik.http.middlewares.ai-gateway-headers.headers.stsSeconds=31536000"
+      - "traefik.http.middlewares.ai-gateway-headers.headers.forceSTSHeader=true"
+      - "traefik.http.middlewares.ai-gateway-headers.headers.stsPreload=true"
+      - "traefik.http.middlewares.ai-gateway-headers.headers.contentTypeNosniff=true"
+      - "traefik.http.middlewares.ai-gateway-headers.headers.customFrameOptionsValue=DENY"
+      - "traefik.http.middlewares.ai-gateway-ratelimit.ratelimit.average=60"
+      - "traefik.http.middlewares.ai-gateway-ratelimit.ratelimit.burst=30"
+      - "com.centurylinklabs.watchtower.enable=false"
+
+networks:
+  proxy:
+    external: true
