@@ -663,6 +663,20 @@ def register_routes(app, DB, Admin):
     async def proxy_fmd(request: Request, path: str = ""):
         return await _proxy_to(request, request.app.state.settings.fmd_upstream, path)
 
+    # FMD Server 0.16 web UI hardcodes root-relative /api/v1/command (missing ./ prefix)
+    # when mounted under /fmd/. Proxy non-conflicting FMD v1 endpoints transparently.
+    for _fmd_path in ("command", "commandLogs", "picture", "pictures", "locations", "location", "push"):
+        def _make_fmd_compat(ep: str):
+            async def _handler(request: Request):
+                return await _proxy_to(request, request.app.state.settings.fmd_upstream, f"api/v1/{ep}")
+            return _handler
+
+        app.add_api_route(
+            f"/api/v1/{_fmd_path}",
+            _make_fmd_compat(_fmd_path),
+            methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        )
+
     @app.api_route("/api/admin/bridges/fmdn", methods=["GET", "POST", "PUT", "DELETE"])
     @app.api_route("/api/admin/bridges/fmdn/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
     async def proxy_fmdn(request: Request, admin: Admin, path: str = ""):
