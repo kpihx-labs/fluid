@@ -70,7 +70,7 @@ services:
     container_name: find-fmdn-bridge
     restart: unless-stopped
     volumes:
-      - fmdn_data:/app/data
+      - fmdn_data:/data
     environment:
       PUID: "1000"
       PGID: "1000"
