@@ -13,6 +13,11 @@ const GROUPS = [
   { id: 'knowledge', label: 'F · Knowledge Base' },
 ];
 
+// Reserved keys stripped from Admin Execute multipart payloads before injecting
+// the control envelope expected by /api/admin/studio/execute (app/studio.py).
+const ADMIN_CONTROL_FIELDS = new Set(['method', 'path', 'backend', 'body', 'form_data', 'query', 'headers']);
+const ADMIN_ENVELOPE_FIELDS = new Set(['method', 'path', 'headers']);
+
 const CAP_META = [
   { id: 'chat', group: 'reasoning', title: 'Chat & Reasoning', icon: '◈', path: '/openvino/v1/chat/completions', backends: ['openvino', 'colibri', 'v1'] },
   { id: 'systemone', group: 'reasoning', title: 'System-1 Decisions', icon: '◉', path: '/ollaya/v1/systemone', backends: ['ollaya', 'colibri'] },
@@ -1877,11 +1882,32 @@ class StudioApp {
     const headers = { ...(preview.headers || {}) };
     if (preview.file) {
       const fd = new FormData();
-      for (const [k, v] of Object.entries(preview.formData || {})) if (v !== undefined && v !== null) fd.append(k, String(v));
+      const nested = {};
+      for (const [k, v] of Object.entries(preview.formData || {})) {
+        if (v === undefined || v === null) continue;
+        if (!sim && ADMIN_CONTROL_FIELDS.has(k)) {
+          // 'backend' is a real k-ais form field but reserved by the Admin
+          // envelope; nested form_data JSON is the backend's supported channel.
+          if (!ADMIN_ENVELOPE_FIELDS.has(k)) nested[k] = String(v);
+          continue;
+        }
+        fd.append(k, String(v));
+      }
       fd.append(preview.fileField || 'file', preview.file, preview.file.name || 'upload');
-      if (sim) headers.Authorization = `Bearer ${this.token}`;
-      else headers['X-CSRF-Token'] = this.csrf;
-      return { url: sim ? path : '/api/admin/studio/execute', init: { method, headers, body: fd, credentials: 'same-origin' }, sim, envelope: !sim };
+      // FormData sets the multipart boundary; an explicit Content-Type would break it.
+      for (const k of Object.keys(headers)) if (k.toLowerCase() === 'content-type') delete headers[k];
+      if (sim) {
+        headers.Authorization = `Bearer ${this.token}`;
+        return { url: path, init: { method, headers, body: fd, credentials: 'same-origin' }, sim, envelope: false };
+      }
+      // Admin Execute expects method/path/(optional headers JSON) as control fields
+      // inside the multipart body, and always takes POST on /api/admin/studio/execute.
+      fd.append('path', path);
+      fd.append('method', method);
+      if (Object.keys(preview.headers || {}).length) fd.append('headers', JSON.stringify(preview.headers));
+      if (Object.keys(nested).length) fd.append('form_data', JSON.stringify(nested));
+      headers['X-CSRF-Token'] = this.csrf;
+      return { url: '/api/admin/studio/execute', init: { method: 'POST', headers, body: fd, credentials: 'same-origin' }, sim, envelope: true };
     }
     if (preview.body !== undefined) {
       const isString = typeof preview.body === 'string';

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -241,6 +242,239 @@ def test_studio_execute_multipart_form_and_file(gw, monkeypatch):
             assert r.headers["x-studio-backend"] == "web"
             assert r.headers["x-studio-upstream"]
             assert float(r.headers["x-studio-latency-ms"]) >= 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ------------------------------------------- Studio JS -> multipart envelope regression
+
+# Executes the real buildFetch() method from www/studio.js in Node (which has
+# native FormData/File) so JS-side control-field wiring is tested, not guessed.
+_BUILD_FETCH_HARNESS = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const header = '  buildFetch(preview) {';
+const start = src.indexOf(header);
+const end = src.indexOf('\n  async rawFetch(', start);
+if (start < 0 || end < 0) throw new Error('buildFetch not found in studio.js');
+const control = src.match(/^const ADMIN_CONTROL_FIELDS = (.*);$/m);
+const envelope = src.match(/^const ADMIN_ENVELOPE_FIELDS = (.*);$/m);
+if (!control || !envelope) throw new Error('Admin control field sets not found in studio.js');
+const adminControlFields = new Function('return ' + control[1])();
+const adminEnvelopeFields = new Function('return ' + envelope[1])();
+const body = src.slice(start + header.length, end).replace(/\n  \}\s*$/, '');
+const buildFetch = new Function('ADMIN_CONTROL_FIELDS', 'ADMIN_ENVELOPE_FIELDS', 'preview', body);
+const file = new File([new Uint8Array([82, 73, 70, 70, 45, 102, 97, 107, 101])],
+                      process.argv[2], { type: process.argv[3] });
+const preview = {
+  method: 'POST',
+  path: process.argv[4],
+  formData: JSON.parse(process.argv[5] || '{}'),
+  file,
+  fileField: 'file',
+  headers: JSON.parse(process.argv[6] || '{}'),
+};
+const sim = process.argv[7] === 'sim';
+const ctx = {
+  mode: sim ? 'standalone' : 'admin',
+  state: { simulation: sim },
+  token: sim ? 'sk-ai-test-token' : null,
+  csrf: 'csrf-test-value',
+};
+const out = buildFetch.call(ctx, adminControlFields, adminEnvelopeFields, preview);
+const entries = [];
+for (const [key, val] of out.init.body.entries()) {
+  entries.push(typeof val === 'string'
+    ? [key, val]
+    : [key, { filename: val.name, type: val.type, size: val.size }]);
+}
+console.log(JSON.stringify({
+  url: out.url, method: out.init.method, sim: out.sim, envelope: out.envelope,
+  headers: out.init.headers, credentials: out.init.credentials, entries,
+}));
+"""
+
+
+def _node_build_fetch(preview_path, filename, mime, form_data=None, headers=None, mode="admin"):
+    cmd = [
+        "node", "-e", _BUILD_FETCH_HARNESS, "--",
+        str(ROOT / "www" / "studio.js"), filename, mime, preview_path,
+        json.dumps(form_data or {}), json.dumps(headers or {}), mode,
+    ]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    result = json.loads(out.stdout)
+    entries = result["entries"]
+    return result, dict((k, v) for k, v in entries if isinstance(v, str)), [
+        (k, v) for k, v in entries if isinstance(v, dict)
+    ]
+
+
+def test_studio_js_multipart_envelope_admin_and_token_modes():
+    """buildFetch() must send control fields only in Admin Execute mode."""
+    cases = [
+        ("/web/audio", "capture.webm", "audio/webm;codecs=opus",
+         {"mode": "recording", "offset": "0", "duration": "12"}),
+        ("/k-ais/stt", "capture.webm", "audio/webm;codecs=opus", {"backend": "auto"}),
+        ("/k-ais/ocr", "ocr.png", "image/png", {"backend": "auto", "lang": "eng"}),
+        ("/k-ais/nobg", "photo.png", "image/png", {}),
+        ("/k-ais/pdf/extract", "doc.pdf", "application/pdf", {"mode": "fast"}),
+        ("/k-ais/pdf/audit", "doc.pdf", "application/pdf", {}),
+        ("/k-ais/video/digest", "clip.mp4", "video/mp4",
+         {"sampling_mode": "fixed", "ocr_keyframes": "true", "asr_model": "whisper_turbo"}),
+    ]
+    extra_headers = {"Accept": "application/json"}
+    for path, filename, mime, form_data in cases:
+        admin, fields, files = _node_build_fetch(
+            path, filename, mime, form_data, extra_headers, mode="admin"
+        )
+        assert admin["url"] == "/api/admin/studio/execute"
+        assert admin["method"] == "POST"
+        assert admin["envelope"] is True and admin["sim"] is False
+        assert admin["headers"]["X-CSRF-Token"] == "csrf-test-value"
+        assert not any(k.lower() == "content-type" for k in admin["headers"])
+        assert fields["path"] == path and fields["method"] == "POST"
+        assert json.loads(fields["headers"]) == extra_headers
+        assert len(files) == 1 and files[0][0] == "file"
+        assert files[0][1]["filename"] == filename and files[0][1]["type"] == mime
+        nested = {k: v for k, v in form_data.items() if k in ("backend", "body", "form_data", "query")}
+        if nested:
+            assert json.loads(fields["form_data"]) == nested
+        assert all(fields[k] == v for k, v in form_data.items() if k not in nested)
+
+        sim, sim_fields, sim_files = _node_build_fetch(
+            path, filename, mime, form_data, extra_headers, mode="sim"
+        )
+        assert sim["url"] == path
+        assert sim["method"] == "POST"
+        assert sim["envelope"] is False and sim["sim"] is True
+        assert sim["headers"]["Authorization"] == "Bearer sk-ai-test-token"
+        assert "X-CSRF-Token" not in sim["headers"]
+        assert not any(k.lower() == "content-type" for k in sim["headers"])
+        assert not any(k in sim_fields for k in ("path", "method", "headers", "body", "form_data", "query"))
+        assert len(sim_files) == 1 and sim_files[0][1]["filename"] == filename
+        assert all(sim_fields[k] == v for k, v in form_data.items())
+
+    # Reserved payload keys cannot shadow the Admin Execute control fields.
+    admin, fields, _ = _node_build_fetch(
+        "/web/audio", "clip.wav", "audio/wav", {"mode": "recording", "path": "/evil", "method": "GET"}
+    )
+    assert fields["path"] == "/web/audio" and fields["method"] == "POST"
+    assert fields["mode"] == "recording"
+
+    # k-ais 'backend' form field is reserved in the Admin envelope but must still
+    # reach the upstream via nested form_data JSON; Token mode sends it directly.
+    admin, fields, _ = _node_build_fetch(
+        "/k-ais/ocr", "ocr.png", "image/png", {"backend": "tesseract", "lang": "eng"}
+    )
+    assert "backend" not in fields and fields["lang"] == "eng"
+    assert json.loads(fields["form_data"]) == {"backend": "tesseract"}
+    sim, sim_fields, _ = _node_build_fetch(
+        "/k-ais/ocr", "ocr.png", "image/png", {"backend": "tesseract", "lang": "eng"}, mode="sim"
+    )
+    assert sim_fields["backend"] == "tesseract" and "form_data" not in sim_fields
+
+    # Upstream builders must keep the exact multipart field names expected by web /audio and k-ais.
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    for needle in (
+        "formData: { mode: modeSel.value, offset: offsetIn.value, duration: durationIn.value },",
+        "formData: { backend: sttBackend.value,",
+        "formData: { backend: ocrBackend.value, lang: ocrLang.value }",
+        "formData: {\n      sampling_mode: samplingSel.value, ocr_keyframes: String(ocrKeyframes.checked), asr_model: asrSel.value,",
+        "path: '/k-ais/nobg', file: nobgDrop.file(), fileField: 'file'",
+        "path: '/k-ais/pdf/audit', file: pdfAuditDrop.file(), fileField: 'file'",
+    ):
+        assert needle in js
+
+
+def test_studio_execute_multipart_js_envelope_roundtrip(monkeypatch):
+    """Feed the exact FormData envelope from studio.js into /api/admin/studio/execute."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    class EchoMultipart(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            out = json.dumps({
+                "path": self.path,
+                "content_type": self.headers.get("Content-Type", ""),
+                "raw": body.decode("latin-1"),
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EchoMultipart)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    echo = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        app = _isolated_app(
+            Path(tempfile.mkdtemp()), monkeypatch, echo,
+            db_name="studio-js-envelope.db",
+            WEB_ENABLED="true", WEB_UPSTREAM_URL=echo,
+            K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=echo,
+        )
+        with TestClient(app, base_url="https://testserver") as c:
+            h = login(c)
+            for filename, mime, payload in (
+                ("clip.wav", "audio/wav", b"RIFF-fake-audio-bytes"),
+                ("capture.webm", "audio/webm;codecs=opus", b"\x1aE\xdf\xa3FAKE-WEBM-AUDIO"),
+            ):
+                admin, fields, files = _node_build_fetch(
+                    "/web/audio", filename, mime,
+                    {"mode": "recording", "offset": "0", "duration": "12"},
+                )
+                data = {k: v for k, v in fields.items() if k != "headers"}
+                if "headers" in fields:
+                    data["headers"] = fields["headers"]
+                upload = [(files[0][0], (files[0][1]["filename"], payload, files[0][1]["type"]))]
+
+                r = c.post(STUDIO_EXECUTE, data=data, files=upload, headers=h)
+                assert r.status_code == 200, r.text
+                echoed = r.json()
+                assert echoed["path"] == "/audio"
+                assert "multipart/form-data" in echoed["content_type"]
+                raw = echoed["raw"]
+                assert payload.decode("latin-1") in raw
+                assert f'filename="{filename}"' in raw
+                assert f"Content-Type: {mime}" in raw
+                assert 'name="mode"' in raw and "recording" in raw
+                assert 'name="duration"' in raw and "12" in raw
+                # Control fields are consumed by the gateway, never forwarded upstream.
+                assert 'name="path"' not in raw
+                assert 'name="method"' not in raw
+                assert 'name="headers"' not in raw
+                assert r.headers["x-studio-backend"] == "web"
+
+                # The old buggy envelope (no control fields) produces the exact 400 seen in Studio.
+                bad = c.post(
+                    STUDIO_EXECUTE,
+                    data={"mode": "recording", "offset": "0", "duration": "12"},
+                    files=upload, headers=h,
+                )
+                assert bad.status_code == 400
+                assert "Invalid path" in bad.json()["detail"]
+
+            # Reserved 'backend' form field reaches k-ais via nested form_data JSON.
+            admin, fields, files = _node_build_fetch(
+                "/k-ais/ocr", "ocr.png", "image/png", {"backend": "tesseract", "lang": "eng"}
+            )
+            upload = [(files[0][0], (files[0][1]["filename"], b"FAKE-PNG-BYTES", files[0][1]["type"]))]
+            r = c.post(STUDIO_EXECUTE, data=fields, files=upload, headers=h)
+            assert r.status_code == 200, r.text
+            assert r.headers["x-studio-backend"] == "k-ais"
+            raw = r.json()["raw"]
+            assert 'name="backend"' in raw and "tesseract" in raw
+            assert 'name="lang"' in raw and "eng" in raw
+            assert 'name="form_data"' not in raw
+            assert 'name="path"' not in raw and 'name="method"' not in raw
     finally:
         srv.shutdown()
         srv.server_close()
