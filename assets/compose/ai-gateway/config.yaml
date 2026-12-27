@@ -46,7 +46,7 @@ backends:
     upstreams: ${COLIBRI_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 2
-    timeout_sec: 600
+    timeout_sec: ${COLIBRI_TIMEOUT_SEC:-600}
     host_header: localhost
     openai_compatible: true
 
@@ -56,7 +56,7 @@ backends:
     upstreams: ${OLLAYA_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 8
-    timeout_sec: 60
+    timeout_sec: ${OLLAYA_TIMEOUT_SEC:-120}
     host_header: localhost
     # Ollaya returns 404 on /health and 200 on /v1/models.
     health_path: /v1/models
@@ -71,7 +71,7 @@ backends:
     test_path: ${K_AIS_TEST_PATH:-/v1/chat/completions}
     verify_tls: true
     max_concurrency: 8
-    timeout_sec: 60
+    timeout_sec: ${K_AIS_TIMEOUT_SEC:-600}
     openai_compatible: false
 
   hex:
@@ -80,7 +80,7 @@ backends:
     upstreams: ${HEX_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 4
-    timeout_sec: 300
+    timeout_sec: ${HEX_TIMEOUT_SEC:-300}
     openai_compatible: false
 
   qmd:
@@ -89,7 +89,7 @@ backends:
     upstreams: ${QMD_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 8
-    timeout_sec: 60
+    timeout_sec: ${QMD_TIMEOUT_SEC:-120}
     openai_compatible: false
 
   # Web backend: first-class scoped origin with its own rate limit and /health probe.
@@ -99,7 +99,7 @@ backends:
     upstreams: ${WEB_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 8
-    timeout_sec: 60
+    timeout_sec: ${WEB_TIMEOUT_SEC:-120}
     health_path: /health
     discovery_path: /health
     scope: web

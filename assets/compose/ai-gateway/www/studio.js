@@ -236,6 +236,14 @@ function textarea(attrs = {}) {
 }
 
 function button(label, onclick, cls = '') {
+  // Support both button(label, fn, 'cls') and button(label, { class, onClick }).
+  if (onclick && typeof onclick === 'object') {
+    const opts = onclick;
+    return el('button', {
+      type: 'button', class: `st-btn ${opts.class || ''}`.trim(),
+      onclick: opts.onClick || opts.onclick,
+    }, label);
+  }
   return el('button', { type: 'button', class: `st-btn ${cls}`.trim(), onclick }, label);
 }
 
@@ -841,7 +849,7 @@ function buildChat(app) {
     host.append(bar, log);
   }
 
-  return { node, preview, renderResult, onStreamChunk, applyRaw: (p) => {
+  return { node, preview, renderResult, requiresFile: () => false, ensureFile: () => true, onStreamChunk, applyRaw: (p) => {
     if (Array.isArray(p.messages)) {
       const sys = p.messages.find((m) => m.role === 'system');
       const usr = [...p.messages].reverse().find((m) => m.role === 'user');
@@ -1026,7 +1034,7 @@ function buildSystemOne(app) {
       el('details', { class: 'st-think' }, el('summary', { text: 'Raw upstream response' }), el('pre', { text: res.text }))
     );
   }
-  return { node, preview, renderResult, applyRaw: (p) => {
+  return { node, preview, renderResult, requiresFile: () => false, ensureFile: () => true, applyRaw: (p) => {
     if (p.state !== undefined) stateIn.value = p.state;
     if (p.model) {
       const owner = PROVIDERS.find((name) => app.modelsFor(name).some((m) => m.id === p.model));
@@ -1114,7 +1122,8 @@ function buildAudioId(app) {
       el('details', { class: 'st-think' }, el('summary', { text: 'Full identification payload' }), el('pre', { text: formatJSON(data) }))
     );
   }
-  return { node, preview, renderResult, ensureFile: () => rec.getFile(), fileError: 'Record or upload an audio clip first.' };
+  return { node, preview, renderResult, requiresFile: () => true,
+    ensureFile: () => rec.getFile(), fileError: 'Record or upload an audio clip first.' };
 }
 
 function buildVoice(app) {
@@ -1310,7 +1319,9 @@ function buildVoice(app) {
       ));
     }
   }
-  return { node, preview, renderResult, ensureFile: () => subtab === 'tts' ? null : rec.getFile(), fileError: 'Record or upload an audio clip first.' };
+  return { node, preview, renderResult, requiresFile: () => subtab === 'stt',
+    ensureFile: () => subtab === 'tts' ? true : rec.getFile(),
+    fileError: 'Record or upload an audio clip first.' };
 }
 
 function buildVision(app) {
@@ -1475,8 +1486,8 @@ function buildVision(app) {
       ));
     }
   }
-  return { node, preview, renderResult,
-    ensureFile: () => subtab === 'generate' ? null : (subtab === 'nobg' ? nobgDrop.file() : ocrDrop.file()),
+  return { node, preview, renderResult, requiresFile: () => subtab !== 'generate',
+    ensureFile: () => subtab === 'generate' ? true : (subtab === 'nobg' ? nobgDrop.file() : ocrDrop.file()),
     fileError: 'Upload an image first.' };
 }
 
@@ -1652,7 +1663,7 @@ function buildDocuments(app) {
       details
     );
   }
-  return { node, preview, renderResult,
+  return { node, preview, renderResult, requiresFile: () => true,
     ensureFile: () => subtab === 'extract' ? pdfExtractDrop.file() : subtab === 'audit' ? pdfAuditDrop.file() : videoDrop.file(),
     fileError: 'Upload a file first.' };
 }
@@ -1732,7 +1743,7 @@ function buildDetectors(app) {
       el('details', { class: 'st-think' }, el('summary', { text: 'Raw detector payload' }), el('pre', { text: formatJSON(data) }))
     );
   }
-  return { node, preview, renderResult, applyRaw: (p) => {
+  return { node, preview, renderResult, requiresFile: () => false, ensureFile: () => true, applyRaw: (p) => {
     if (p.text !== undefined) textIn.value = p.text;
     if (p.backend) chips.select(p.backend);
   } };
@@ -1932,7 +1943,7 @@ function buildResearch(app) {
       host.append(el('pre', { class: 'st-pre st-pre-wrap', text: res.text }));
     }
   }
-  return { node, preview, renderResult, applyRaw: (p) => {
+  return { node, preview, renderResult, requiresFile: () => false, ensureFile: () => true, applyRaw: (p) => {
     if (p.query !== undefined) qIn.value = p.query;
     if (p.url !== undefined) { urlIn.value = p.url; archiveUrl.value = p.url; }
     if (p.categories) catSel.value = p.categories;
@@ -1951,59 +1962,122 @@ function buildResearch(app) {
 }
 
 function buildQmd(app) {
-  const toolSel = select([]);
-  const toolHint = el('div', { class: 'st-hint' });
-  const simpleHost = el('div', { class: 'st-form-stack' });
-  const advancedHost = el('div', { class: 'st-form-stack' });
-  const handshake = el('input', { type: 'checkbox', checked: true });
-  const dynamicFields = new Map();
+  let subtab = 'query';
+  const selectedCols = new Set();
+  const qmdBackend = () => app.backend('qmd') || {};
 
-  const liveTools = () => {
-    const b = app.backend('qmd');
-    return Array.isArray(b.tools) ? b.tools : [];
-  };
-  function toolSpec() {
-    return liveTools().find((t) => t.name === toolSel.value) || { name: toolSel.value, inputSchema: { properties: {} } };
-  }
-  function renderToolFields() {
-    clear(simpleHost);
-    clear(advancedHost);
-    dynamicFields.clear();
-    const spec = toolSpec();
-    const props = spec.inputSchema?.properties || {};
-    const required = new Set(spec.inputSchema?.required || []);
-    toolHint.textContent = spec.description ? spec.description.split('\n')[0].slice(0, 220) : '';
-    for (const [name, p] of Object.entries(props)) {
-      let control;
-      const type = Array.isArray(p.type) ? p.type[0] : (p.type || 'string');
-      if (Array.isArray(p.enum) && p.enum.length) {
-        control = select(toOptions(p.enum, { empty: '', emptyLabel: 'Select…' }), { 'data-prop': name });
-      } else if (type === 'number' || type === 'integer') {
-        control = input({ type: 'number', value: p.default !== undefined ? String(p.default) : '' });
-      } else if (type === 'boolean') {
-        control = el('input', { type: 'checkbox', checked: !!p.default });
-      } else if (type === 'array' || type === 'object') {
-        control = textarea({ rows: '2', placeholder: type === 'array' ? 'JSON array…' : 'JSON object…' });
-      } else {
-        control = input({ placeholder: name, value: p.default !== undefined ? String(p.default) : '' });
-      }
-      dynamicFields.set(name, { control, type });
-      const hint = p.description ? p.description.split('\n')[0].slice(0, 160) : '';
-      const wrap = field(name, control, hint || undefined);
-      if (required.has(name)) simpleHost.append(wrap);
-      else advancedHost.append(wrap);
+  // Search / Query controls (covers query hybrid, search lex/BM25, vsearch vec, hyde)
+  const searchMode = select([
+    ['hybrid', 'Hybrid (query · BM25 + Vector + Rerank)'],
+    ['lex', 'Lexical BM25 (search · exact keywords)'],
+    ['vec', 'Vector Semantic (vsearch · embeddings)'],
+    ['hyde', 'HyDE Expansion (hypothetical answer)'],
+  ]);
+  const queryInput = input({ placeholder: 'Search your knowledge base…', value: 'tailscale serve ports' });
+  const limitInput = input({ type: 'number', value: '5', min: '1', max: '50' });
+  const minScoreInput = input({ type: 'number', value: '0', min: '0', max: '1', step: '0.05' });
+  const intentInput = input({ placeholder: 'Optional disambiguation intent…' });
+  const rerankCheck = el('input', { type: 'checkbox', checked: true });
+
+  // Get / Multi-get / Metadata controls
+  const fileInput = input({ placeholder: 'qmd://collection/path/to/file.md' });
+  const fromLineInput = input({ type: 'number', placeholder: '1', min: '1' });
+  const maxLinesInput = input({ type: 'number', value: '120', min: '1', max: '2000' });
+  const lineNumsCheck = el('input', { type: 'checkbox', checked: true });
+  const patternInput = input({ placeholder: '**/*.md', value: '*.md' });
+  const metaMatchInput = input({ placeholder: 'Optional metadata key pattern…' });
+  const handshake = el('input', { type: 'checkbox', checked: true });
+
+  const colChipHost = el('div', { class: 'st-inline', style: { 'flex-wrap': 'wrap', gap: '6px' } });
+  const bodyHost = el('div', { class: 'st-form-stack' });
+
+  function renderCollectionChips() {
+    clear(colChipHost);
+    const cols = Array.isArray(qmdBackend().collections) ? qmdBackend().collections : [];
+    const total = Number(qmdBackend().totalDocuments || 0);
+    const allBtn = button(`All collections${total ? ` (${total})` : ''}`, {
+      class: `st-btn sm ${selectedCols.size === 0 ? 'primary' : ''}`,
+      onClick: () => { selectedCols.clear(); renderCollectionChips(); app.refreshInspector(); },
+    });
+    colChipHost.append(allBtn);
+    for (const c of cols) {
+      const name = typeof c === 'string' ? c : c.name;
+      const docs = typeof c === 'object' && c.documents ? ` (${c.documents})` : '';
+      const active = selectedCols.has(name);
+      colChipHost.append(button(`${name}${docs}`, {
+        class: `st-btn sm ${active ? 'primary' : ''}`,
+        onClick: () => {
+          if (selectedCols.has(name)) selectedCols.delete(name);
+          else selectedCols.add(name);
+          renderCollectionChips();
+          app.refreshInspector();
+        },
+      }));
     }
-    if (!simpleHost.childNodes.length) simpleHost.append(el('div', { class: 'st-hint', text: 'No required parameters for this tool.' }));
+    if (!cols.length) {
+      colChipHost.append(el('span', { class: 'st-hint', text: 'Click Refresh Catalog to discover live QMD collections.' }));
+    }
+  }
+
+  function renderSub() {
+    clear(bodyHost);
+    renderCollectionChips();
+    if (subtab === 'query') {
+      bodyHost.append(
+        field('Search query', queryInput),
+        field('Search mode (QMD CLI parity)', searchMode),
+        field('Collections (live-discovered · multi-select)', colChipHost),
+        advanced('Advanced Parameters', 'limit · minScore · rerank · intent',
+          el('div', { class: 'st-grid-2' }, field('Limit', limitInput), field('Min score (0–1)', minScoreInput)),
+          field('Intent (optional)', intentInput),
+          el('label', { class: 'st-check' }, rerankCheck, 'Enable LLM reranking (hybrid mode)'),
+          el('label', { class: 'st-check' }, handshake, 'Send MCP initialize handshake first')
+        )
+      );
+    } else if (subtab === 'get') {
+      bodyHost.append(
+        field('Document URI / path', fileInput, 'Example: qmd://agents/AGENTS.md (or click "Read" on any search hit)'),
+        advanced('Advanced Parameters', 'line range · line numbers',
+          el('div', { class: 'st-grid-2' }, field('From line', fromLineInput), field('Max lines', maxLinesInput)),
+          el('label', { class: 'st-check' }, lineNumsCheck, 'Include line numbers')
+        )
+      );
+    } else if (subtab === 'multi_get') {
+      bodyHost.append(
+        field('Glob / pattern', patternInput, 'Fetch multiple documents matching a pattern'),
+        advanced('Advanced Parameters', 'maxLines · line numbers',
+          field('Max lines per file', maxLinesInput),
+          el('label', { class: 'st-check' }, lineNumsCheck, 'Include line numbers')
+        )
+      );
+    } else if (subtab === 'metadata') {
+      bodyHost.append(
+        field('Collections (live-discovered)', colChipHost),
+        field('Key filter (optional)', metaMatchInput)
+      );
+    } else {
+      bodyHost.append(
+        el('div', { class: 'st-notice', text: 'Queries live QMD index health, document count, vector index state, and all indexed collections.' })
+      );
+    }
     app.refreshInspector();
   }
 
+  const tabs = subtabs([
+    ['query', 'Search / Query'],
+    ['get', 'Get Doc'],
+    ['multi_get', 'Multi-Get'],
+    ['status', 'Index Status'],
+    ['metadata', 'Metadata'],
+  ], subtab, (id) => { subtab = id; renderSub(); });
+
   function refreshAll() {
-    const tools = liveTools();
-    setSelectOptions(toolSel, toOptions(tools, { empty: null,
-      labelFn: (t) => `${t.name}${t.description ? ' · ' + String(t.description).split('\n')[0].slice(0, 56) : ''}` }), toolSel.value);
-    renderToolFields();
+    const modes = qmdBackend().searchModes;
+    if (Array.isArray(modes) && modes.length) {
+      setSelectOptions(searchMode, modes.map((m) => [m.value, m.label]), searchMode.value || 'hybrid');
+    }
+    renderCollectionChips();
   }
-  toolSel.addEventListener('change', renderToolFields);
 
   function rpc(id, method, params = undefined) {
     return { jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) };
@@ -2016,20 +2090,35 @@ function buildQmd(app) {
   }
 
   const preview = () => {
-    const args = {};
-    for (const [name, { control, type }] of dynamicFields) {
-      let val;
-      if (control instanceof HTMLInputElement && control.type === 'checkbox') val = control.checked;
-      else val = control.value;
-      if (val === '' || val === null || val === undefined) continue;
-      if (type === 'number' || type === 'integer') val = Number(val);
-      else if (type === 'boolean') val = !!val;
-      else if (type === 'array' || type === 'object') {
-        try { val = JSON.parse(String(val)); } catch (_) { /* let upstream validate */ }
+    const cols = Array.from(selectedCols);
+    let args = {};
+    if (subtab === 'query') {
+      const q = queryInput.value.trim();
+      const mode = searchMode.value || 'hybrid';
+      if (mode === 'hybrid') {
+        args.query = q;
+        args.rerank = !!rerankCheck.checked;
+      } else {
+        args.searches = [{ type: mode, query: q }];
       }
-      args[name] = val;
+      if (cols.length) args.collections = cols;
+      if (limitInput.value) args.limit = Number(limitInput.value);
+      if (minScoreInput.value && Number(minScoreInput.value) > 0) args.minScore = Number(minScoreInput.value);
+      if (intentInput.value.trim()) args.intent = intentInput.value.trim();
+    } else if (subtab === 'get') {
+      args.file = fileInput.value.trim();
+      if (fromLineInput.value) args.fromLine = Number(fromLineInput.value);
+      if (maxLinesInput.value) args.maxLines = Number(maxLinesInput.value);
+      args.lineNumbers = !!lineNumsCheck.checked;
+    } else if (subtab === 'multi_get') {
+      args.pattern = patternInput.value.trim();
+      if (maxLinesInput.value) args.maxLines = Number(maxLinesInput.value);
+      args.lineNumbers = !!lineNumsCheck.checked;
+    } else if (subtab === 'metadata') {
+      if (cols.length) args.collections = cols;
+      if (metaMatchInput.value.trim()) args.match = metaMatchInput.value.trim();
     }
-    return { method: 'POST', path: '/qmd/mcp', body: rpc(1, 'tools/call', { name: toolSel.value, arguments: args }), headers: { Accept: 'application/json, text/event-stream' } };
+    return { method: 'POST', path: '/qmd/mcp', body: rpc(1, 'tools/call', { name: subtab, arguments: args }), headers: { Accept: 'application/json, text/event-stream' } };
   };
 
   function extractHits(messages) {
@@ -2038,11 +2127,16 @@ function buildQmd(app) {
       if (!msg || typeof msg !== 'object') continue;
       const result = msg.result;
       if (!result) continue;
+      if (result.structuredContent) {
+        const sc = result.structuredContent;
+        if (Array.isArray(sc.results)) return sc.results;
+        if (Array.isArray(sc.hits)) return sc.hits;
+        if (Array.isArray(sc.collections)) return sc.collections.map((c) => ({ title: c.name, file: c.pattern || '', snippet: `${c.documents || 0} documents · updated ${c.lastUpdated || '—'}` }));
+      }
       const texts = [];
       if (Array.isArray(result.content)) {
         for (const c of result.content) if (c && typeof c.text === 'string') texts.push(c.text);
       }
-      if (typeof result.hits === 'object') return result.hits;
       for (const t of texts) {
         try {
           const p = JSON.parse(t);
@@ -2052,7 +2146,6 @@ function buildQmd(app) {
         } catch (_) { /* plain text */ }
         hits.push({ snippet: t });
       }
-      if (Array.isArray(result)) return result;
     }
     return hits;
   }
@@ -2060,7 +2153,7 @@ function buildQmd(app) {
   async function onBeforeExecute(_preview, _app) {
     if (!handshake.checked) return;
     try {
-      await mcpCall(rpc(0, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ai-gateway-studio', version: '4.0' } }));
+      await mcpCall(rpc(0, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ai-gateway-studio', version: '4.1' } }));
     } catch (_) { /* handshake is best-effort */ }
   }
 
@@ -2071,18 +2164,29 @@ function buildQmd(app) {
     clear(host);
     host.append(el('div', { class: 'st-result-bar' },
       badge(`HTTP ${res.status}`, res.ok ? 'ok' : 'err'), badge(`${meta.latencyMs} ms`, 'accent'),
-      badge(`${Array.isArray(hits) ? hits.length : 0} HITS`, 'violet'), copyButton(() => res.text)));
+      badge(`${Array.isArray(hits) ? hits.length : 0} ${subtab === 'status' ? 'COLLECTIONS' : 'HITS'}`, 'violet'),
+      copyButton(() => res.text)));
     if (!res.ok) { host.append(el('pre', { class: 'st-pre st-pre-wrap st-err', text: res.text || `HTTP ${res.status}` })); return; }
     if (Array.isArray(hits) && hits.length) {
       host.append(el('div', { class: 'st-links' }, hits.map((h, idx) => {
         const score = Number(h.score ?? 0);
-        const pct = score > 1 ? Math.min(100, score) : Math.round(score * 100);
+        const pct = score > 1 ? Math.min(100, Math.round(score)) : Math.round(score * 100);
+        const uri = h.file || h.uri || '';
         return el('div', { class: 'st-link-card' },
           el('div', { class: 'st-inline', style: { 'justify-content': 'space-between', 'margin-bottom': '5px' } },
-            el('span', { class: 'st-link-title', text: `#${idx + 1} ${h.title || h.docid || h.file || 'Hit'}` }),
-            pct ? badge(`${pct}% MATCH`, 'ok') : null),
-          h.file ? el('div', { class: 'st-link-url', text: `${h.file}${h.line ? `:${h.line}` : ''}` }) : null,
-          (h.context || h.snippet) ? el('div', { class: 'st-link-snippet', text: String(h.context || h.snippet).slice(0, 500) }) : null
+            el('span', { class: 'st-link-title', text: `#${idx + 1} ${h.title || h.docid || uri || 'Result'}` }),
+            el('div', { class: 'st-inline', style: { gap: '6px' } },
+              pct ? badge(`${pct}% MATCH`, 'ok') : null,
+              (uri && subtab === 'query') ? button('Read', { class: 'st-btn sm', onClick: () => {
+                fileInput.value = uri;
+                subtab = 'get';
+                tabs.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.textContent === 'Get Doc'));
+                renderSub();
+              } }) : null
+            )
+          ),
+          uri ? el('div', { class: 'st-link-url', text: `${uri}${h.line ? `:${h.line}` : ''}` }) : null,
+          (h.context || h.snippet) ? el('div', { class: 'st-link-snippet', text: String(h.context || h.snippet).slice(0, 600) }) : null
         );
       })));
     } else {
@@ -2091,25 +2195,14 @@ function buildQmd(app) {
   }
 
   refreshAll();
-  app.onSchemaRefresh = refreshAll;
-  const node = el('div', { class: 'st-form-stack' },
-    field('Live MCP tool', toolSel),
-    toolHint,
-    simpleHost,
-    advanced('Advanced Parameters', 'optional arguments · handshake',
-      advancedHost,
-      el('label', { class: 'st-check' }, handshake, 'Send MCP initialize handshake first')
-    ),
-    el('div', { class: 'st-notice', text: 'Tools and argument schemas are live-discovered from QMD MCP initialize / tools/list. Enable the qmd backend in Backends & Settings first.' })
-  );
-  return { node, preview, renderResult, onBeforeExecute, applyRaw: (p) => {
+  renderSub();
+  app.onSchemaRefresh = () => { refreshAll(); renderCollectionChips(); };
+  const node = el('div', { class: 'st-form-stack' }, tabs, bodyHost);
+  return { node, preview, renderResult, requiresFile: () => false, ensureFile: () => true, onBeforeExecute, applyRaw: (p) => {
     const args = (p.params && p.params.arguments) || {};
-    for (const [name, entry] of dynamicFields) {
-      if (args[name] === undefined) continue;
-      if (entry.control instanceof HTMLInputElement && entry.control.type === 'checkbox') entry.control.checked = !!args[name];
-      else if (typeof args[name] === 'object') entry.control.value = formatJSON(args[name]);
-      else entry.control.value = String(args[name]);
-    }
+    if (args.query) queryInput.value = String(args.query);
+    if (Array.isArray(args.collections)) { selectedCols.clear(); args.collections.forEach((c) => selectedCols.add(String(c))); renderCollectionChips(); }
+    if (args.file) fileInput.value = String(args.file);
   } };
 }
 
@@ -2594,9 +2687,14 @@ class StudioApp {
   async run(previewOverride = null) {
     const inst = this.instances[this.state.capability];
     const preview = previewOverride || this.currentPreview();
-    if (inst && inst.ensureFile && !inst.ensureFile()) {
-      toast(inst.fileError || 'Attach a file first', 'err');
-      return;
+    // Raw Editor executions carry their own preview and must never be blocked by
+    // an unrelated Human-pane dropzone. Only Human-pane runs enforce file gates.
+    if (!previewOverride && inst && inst.requiresFile && inst.requiresFile()) {
+      const attached = inst.ensureFile ? inst.ensureFile() : preview.file;
+      if (!attached || attached === true) {
+        toast(inst.fileError || 'Attach a file first', 'err');
+        return;
+      }
     }
     if (this.abort) this.abort.abort();
     this.abort = new AbortController();

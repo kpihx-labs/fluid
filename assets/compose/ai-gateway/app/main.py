@@ -456,7 +456,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     async def lifespan(application: FastAPI):
         for name, cfg in gw.backends.items():
             for url in cfg["upstreams"]:
-                read = max(cfg["timeout_sec"], float(gw.settings["stream_timeout_sec"]))
+                read = float(cfg.get("timeout_sec") or gw.settings["stream_timeout_sec"])
                 gw.http_clients[(name, url)] = httpx.AsyncClient(
                     base_url=url,
                     verify=cfg["verify_tls"],

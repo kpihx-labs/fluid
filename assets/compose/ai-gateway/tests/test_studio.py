@@ -835,3 +835,318 @@ def test_studio_v4_js_sanity():
     # Real-time Human -> Dev Inspector sync preserved.
     assert "instance.node.addEventListener('input', syncInspector)" in js
     assert "instance.node.addEventListener('change', syncInspector)" in js
+
+
+# ------------------------- Studio Execute file-gate / abort regression (Node)
+
+# Executes the REAL builders and run() method extracted from www/studio.js against
+# a minimal DOM shim, so the TTS / Image Generate abort bug cannot silently return.
+_NODE_EXECUTE_HARNESS = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag = 'div') {
+    this.tagName = String(tag).toUpperCase();
+    this.nodeType = 1;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.attributes = {};
+    this.listeners = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.placeholder = '';
+    this.checked = false;
+    this.files = null;
+    this.disabled = false;
+    this.style = { setProperty(k, v) { this[k] = v; } };
+    const classes = new Set();
+    this.classList = {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => {
+        const on = force === undefined ? !classes.has(c) : !!force;
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    };
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get selectedOptions() { return [{ title: '' }]; }
+  setAttribute(k, v) {
+    const s = String(v);
+    this.attributes[k] = s;
+    if (['value', 'placeholder', 'min', 'max', 'title', 'type', 'accept', 'src', 'rows'].includes(k)) this[k] = s;
+  }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  append(...items) {
+    for (const it of items.flat(Infinity)) {
+      if (it === null || it === undefined || it === false) continue;
+      const n = (it && typeof it === 'object' && it.nodeType)
+        ? it : { nodeType: 3, textContent: String(it), parentNode: this };
+      n.parentNode = this;
+      this.childNodes.push(n);
+    }
+  }
+  removeChild(n) {
+    const i = this.childNodes.indexOf(n);
+    if (i >= 0) this.childNodes.splice(i, 1);
+    n.parentNode = null;
+    return n;
+  }
+  replaceChild(n, old) {
+    const i = this.childNodes.indexOf(old);
+    if (i < 0) return this.append(n);
+    this.childNodes[i] = n;
+    n.parentNode = this;
+    old.parentNode = null;
+    return old;
+  }
+  replaceWith(n) { if (this.parentNode) this.parentNode.replaceChild(n, this); }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
+  dispatch(t, ev = {}) {
+    for (const f of (this.listeners[t] || [])) f({ preventDefault() {}, target: this, ...ev });
+  }
+  getContext() {
+    return {
+      clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+      getByteTimeDomainData(a) { a.fill(128); },
+    };
+  }
+  click() { this.dispatch('click'); }
+}
+class FakeInput extends FakeNode {}
+class FakeSelect extends FakeNode {}
+class FakeTextArea extends FakeNode {}
+
+const document = {
+  createElement(tag) {
+    const t = String(tag).toLowerCase();
+    if (t === 'input') return new FakeInput(t);
+    if (t === 'select') return new FakeSelect(t);
+    if (t === 'textarea') return new FakeTextArea(t);
+    return new FakeNode(t);
+  },
+  createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+  getElementById() { return null; },
+  addEventListener() {},
+};
+const window = { innerWidth: 1400, addEventListener() {} };
+const location = { origin: 'https://studio.test' };
+const navigator = {};
+const sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+const URLStub = { createObjectURL: () => 'blob:test', revokeObjectURL() {} };
+
+const clean = src.replace(/\nconst standaloneRoot = document\.getElementById\('studio-root'\);[\s\S]*$/, '\n')
+                .replace(/^export /gm, '');
+const mod = new Function(
+  'document', 'window', 'location', 'navigator', 'sessionStorage', 'URL',
+  'Node', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
+  'MediaRecorder', 'requestAnimationFrame', 'cancelAnimationFrame',
+  clean + '\nreturn { BUILDERS, CAP_META };',
+)(document, window, location, navigator, sessionStorage, URLStub,
+  FakeNode, FakeInput, FakeSelect, FakeTextArea, undefined,
+  () => 1, () => {});
+
+function walk(node, fn) {
+  if (!node || typeof node !== 'object') return;
+  fn(node);
+  for (const child of node.childNodes || []) walk(child, fn);
+}
+function hasClass(node, name) {
+  return typeof node.className === 'string' && node.className.split(/\s+/).includes(name);
+}
+
+const schema = {
+  backends: {
+    openvino: { enabled: true, status: 'up', models: [{ id: 'ov-chat-1' }] },
+    colibri: { enabled: true, status: 'up', models: [{ id: 'bonsai-4b' }] },
+    ollaya: { enabled: true, status: 'up', default_model: 'largha:latest', models: [{ id: 'largha:latest' }] },
+    'k-ais': {
+      enabled: true, status: 'up',
+      tools: {
+        tts: { edge: { available: true } }, stt: { hex: { available: true } },
+        ocr: { tesseract: { available: true } }, nobg: {}, detect: {}, image: {},
+      },
+      schema: {
+        tts: { voices: [{ id: 'en-US-AriaNeural', label: 'Aria', locale: 'en-US' }],
+               popular_voices: ['en-US-AriaNeural'], locales: ['en-US'],
+               default_voice: 'en-US-AriaNeural', rate: { default: '+0%', format: '[+-]N%' },
+               pitch: { default: '+0Hz', format: '[+-]NHz' } },
+        stt: { engines: ['hex'], models: [{ id: 'orukeet', label: 'Orukeet' }],
+               default_model: 'orukeet', languages: ['auto', 'en'] },
+        image: { models: ['m.safetensors'], default_model: 'm.safetensors',
+                 sizes: [{ width: 512, height: 512 }], steps: { min: 1, max: 100, default: 20 } },
+        nobg: { devices: ['auto', 'cpu'], default_device: 'auto' },
+        ocr: { languages: ['eng', 'fra'], combos: ['eng+fra'], default_lang: 'eng+fra' },
+        detect: { backends: [{ id: 'auto' }, { id: 'uncanny' }], default_backend: 'auto' },
+        pdf: { extract_modes: ['fast', 'ocr', 'rich'] },
+        video: { asr_models: ['whisper_turbo'], default_asr_model: 'whisper_turbo',
+                 sampling_modes: ['scene', 'fixed'], ocr_keyframes: true },
+      },
+      options: {},
+    },
+    web: {
+      enabled: true, status: 'up',
+      schema: { search: { fields: { limit: { default: 10 }, pages: { default: 1 } } } },
+      options: {
+        search: { categories: ['general'], languages: ['en'], time_ranges: ['', 'day'], top_engines: ['ddg'] },
+        audio: { modes: [{ value: 'recording' }, { value: 'hum' }], defaults: { offset: 0, duration: 12 } },
+        map: { actions: { search: { fields: ['query', 'limit'] }, query: { fields: ['query'] },
+                          route: { fields: ['vertices', 'profile', 'params'] } }, attribution: 'OSM' },
+      },
+    },
+    qmd: { enabled: true, status: 'up',
+      tools: [{ name: 'query', description: 'Search docs', inputSchema: { properties: { query: { type: 'string' } } } }] },
+  },
+};
+const app = {
+  state: { capability: 'chat', simulation: false },
+  cleanups: [], onSchemaRefresh: null,
+  backend: (n) => schema.backends[n] || {},
+  schemaFor: (n, s) => ({ ...(schema.backends[n]?.schema?.[s] || {}), ...(schema.backends[n]?.options?.[s] || {}) }),
+  optionsFor: (n, s) => app.schemaFor(n, s),
+  modelsFor: (n) => n === 'v1'
+    ? [...schema.backends.openvino.models, ...schema.backends.colibri.models]
+    : (schema.backends[n]?.models || []),
+  modelMeta: () => ({}),
+  refreshInspector() {},
+  rawFetch: async () => ({ text: '{}', json: {}, headers: {} }),
+};
+
+// 1) All 9 builders: requiresFile / ensureFile across every subtab, with and without a file.
+const builders = {};
+const file = new File([new Uint8Array([1, 2, 3])], 'sample.bin', { type: 'application/octet-stream' });
+for (const [id, build] of Object.entries(mod.BUILDERS)) {
+  const inst = build(app);
+  const subButtons = [];
+  walk(inst.node, (n) => { if (hasClass(n, 'st-subtab')) subButtons.push(n); });
+  const states = [];
+  const collect = (label) => {
+    const req = typeof inst.requiresFile === 'function' ? inst.requiresFile() : null;
+    const ens = typeof inst.ensureFile === 'function' ? inst.ensureFile() : null;
+    states.push({ label, requiresFile: req, ensureFile: ens === true ? 'TRUE_SENTINEL' : (ens ? 'FILE' : 'NULL') });
+  };
+  const attachFile = () => {
+    // Recorder widgets only mount their upload dropzone in "Upload" mode.
+    walk(inst.node, (n) => {
+      if (typeof n.textContent === 'string' && n.textContent.includes('Upload / Drop / Paste')) n.dispatch('click');
+    });
+    walk(inst.node, (n) => {
+      if (n.tagName === 'INPUT' && n.attributes.type === 'file') n.dispatch('change', { target: { files: [file] } });
+      if (hasClass(n, 'st-dropzone')) n.dispatch('drop', { dataTransfer: { files: [file] } });
+    });
+  };
+  collect('initial');
+  if (!subButtons.length) { attachFile(); collect('initial +file'); }
+  for (const b of subButtons) {
+    b.dispatch('click');
+    collect(b.textContent);
+    attachFile();
+    collect(b.textContent + ' +file');
+  }
+  builders[id] = { previewPath: inst.preview().path, states };
+}
+
+// 2) Real run() gating with previewOverride (Raw Editor) and legacy instances.
+const runStart = src.indexOf('  async run(previewOverride = null) {');
+const runHeader = '  async run(previewOverride = null) {';
+const runEnd = src.indexOf('\n  // --------------------------------------------------------------- snippets', runStart);
+const runBody = src.slice(runStart + runHeader.length, runEnd).replace(/\n  \}\s*$/, '');
+const fakeEl = () => ({ append() {}, replaceChildren() {} });
+const calls = [], toasts = [];
+const runFn = new Function('el', 'clear', 'formatJSON', 'toast',
+  'return async function(ctx, previewOverride) {' + runBody.replace(/\bthis\./g, 'ctx.') + '\n};')(
+  fakeEl, (n) => n, JSON.stringify, (m) => toasts.push(m),
+);
+const ctx = {
+  instances: {}, state: { capability: 'x' },
+  currentPreview: () => ({ method: 'POST', path: '/x', body: {} }),
+  rawFetch: async (p) => {
+    calls.push(p);
+    return { status: 200, ok: true, text: 'ok', headers: {}, meta: { status: 200, ok: true, latencyMs: 1 } };
+  },
+  renderResponseInspector() {}, refreshInspector() {}, abort: null, runBtn: null, resultHost: null,
+};
+const invoke = async (inst, override = null) => {
+  calls.length = 0; toasts.length = 0;
+  ctx.instances.x = inst;
+  await runFn(ctx, override);
+  return { calls: calls.length, toasts: [...toasts] };
+};
+(async () => {
+  const runner = {
+    tts: await invoke({ requiresFile: () => false, ensureFile: () => true }),
+    generate: await invoke({ requiresFile: () => false, ensureFile: () => true }),
+    sttNoFile: await invoke({ requiresFile: () => true, ensureFile: () => null, fileError: 'Attach audio' }),
+    sttWithFile: await invoke({ requiresFile: () => true, ensureFile: () => file }),
+    rawEditorOnFileCap: await invoke(
+      { requiresFile: () => true, ensureFile: () => null, fileError: 'Attach audio' },
+      { method: 'POST', path: '/k-ais/stt', body: {} },
+    ),
+    legacyTrueSentinel: await invoke({ ensureFile: () => true }),
+    legacyNoRequiresFile: await invoke({ ensureFile: () => null, fileError: 'Attach file' }),
+  };
+  console.log(JSON.stringify({ builders, runner }));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def test_studio_execute_file_gates_and_ensure_file_regression():
+    """TTS / Image Generate must never abort; all 9 capabilities gate files correctly."""
+    out = subprocess.run(
+        ["node", "-e", _NODE_EXECUTE_HARNESS, "--", str(ROOT / "www" / "studio.js")],
+        capture_output=True, text=True, check=True,
+    )
+    data = json.loads(out.stdout)
+    builders, runner = data["builders"], data["runner"]
+
+    assert set(builders) == {
+        "chat", "systemone", "audio-id", "voice", "vision",
+        "documents", "detectors", "research", "qmd",
+    }
+    # No builder may return a falsy sentinel for a subtab that has no file input.
+    for cap, info in builders.items():
+        assert cap in info["previewPath"] or info["previewPath"].startswith("/"), info
+        for state in info["states"]:
+            assert isinstance(state["requiresFile"], bool), (cap, state)
+            if not state["requiresFile"]:
+                assert state["ensureFile"] == "TRUE_SENTINEL", (cap, state)
+            elif not state["label"].endswith("+file"):
+                assert state["ensureFile"] == "NULL", (cap, state)
+            elif state["ensureFile"] != "TRUE_SENTINEL":
+                assert state["ensureFile"] == "FILE", (cap, state)
+
+    # Explicit expectations for every capability and subtab.
+    no_file_caps = {"chat", "systemone", "detectors", "research", "qmd"}
+    for cap in no_file_caps:
+        assert all(s["requiresFile"] is False and s["ensureFile"] == "TRUE_SENTINEL"
+                   for s in builders[cap]["states"]), cap
+    assert all(s["requiresFile"] is True for s in builders["audio-id"]["states"])
+    assert all(s["requiresFile"] is True for s in builders["documents"]["states"])
+    voice = {s["label"]: s for s in builders["voice"]["states"]}
+    assert voice["TTS · Text → Speech"]["requiresFile"] is False
+    assert voice["TTS · Text → Speech"]["ensureFile"] == "TRUE_SENTINEL"
+    assert voice["STT · Speech → Text"]["requiresFile"] is True
+    assert voice["STT · Speech → Text"]["ensureFile"] == "NULL"
+    assert voice["STT · Speech → Text +file"]["ensureFile"] == "FILE"
+    vision = {s["label"]: s for s in builders["vision"]["states"]}
+    assert vision["Generate"]["requiresFile"] is False
+    assert vision["Generate"]["ensureFile"] == "TRUE_SENTINEL"
+    for label in ("Remove Background", "OCR"):
+        assert vision[label]["requiresFile"] is True
+        assert vision[label]["ensureFile"] == "NULL"
+        assert vision[label + " +file"]["ensureFile"] == "FILE"
+
+    # Runner executes non-file subtabs, blocks missing files and never blocks Raw Editor.
+    assert runner["tts"] == {"calls": 1, "toasts": []}
+    assert runner["generate"] == {"calls": 1, "toasts": []}
+    assert runner["sttNoFile"] == {"calls": 0, "toasts": ["Attach audio"]}
+    assert runner["sttWithFile"] == {"calls": 1, "toasts": []}
+    assert runner["rawEditorOnFileCap"] == {"calls": 1, "toasts": []}
+    assert runner["legacyTrueSentinel"] == {"calls": 1, "toasts": []}
+    assert runner["legacyNoRequiresFile"] == {"calls": 1, "toasts": []}
+

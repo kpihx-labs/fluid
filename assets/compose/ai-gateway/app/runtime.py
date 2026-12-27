@@ -124,7 +124,7 @@ class GatewayState:
         for (name, _url), client in self.http_clients.items():
             cfg = self.backends.get(name)
             if cfg is not None:
-                read = max(cfg["timeout_sec"], float(self.settings["stream_timeout_sec"]))
+                read = float(cfg.get("timeout_sec") or self.settings["stream_timeout_sec"])
                 client.timeout = httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0)
         return self.settings
 
@@ -159,10 +159,7 @@ class GatewayState:
         client = self.http_clients.get(key)
         if client is None:
             cfg = self.backends.get(name)
-            read = max(
-                cfg["timeout_sec"] if cfg else 60.0,
-                float(self.settings["stream_timeout_sec"]),
-            )
+            read = float((cfg or {}).get("timeout_sec") or self.settings["stream_timeout_sec"])
             client = httpx.AsyncClient(
                 base_url=url,
                 verify=cfg["verify_tls"] if cfg else True,

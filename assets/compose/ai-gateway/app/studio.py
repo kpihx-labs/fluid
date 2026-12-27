@@ -727,11 +727,37 @@ async def introspect_qmd(cfg: dict[str, Any]) -> dict[str, Any]:
                     "inputSchema": tool.get("inputSchema") or {},
                 })
     init_result = (init_msg or {}).get("result") if isinstance(init_msg, dict) else None
-    if isinstance(init_result, dict) and not tools:
-        # Some MCP servers embed tools in initialize capabilities/instructions; keep serverInfo.
-        pass
+    collections: list[dict[str, Any]] = []
+    total_documents = 0
+    has_vector_index = False
+    if any(t.get("name") == "status" for t in tools):
+        status_body = {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "status", "arguments": {}}}
+        status_raw, _ = await _upstream_introspect(cfg, "/mcp", method="POST", body=status_body)
+        status_msg = status_raw if isinstance(status_raw, dict) else _parse_mcp_message(str(status_raw or ""))
+        status_res = (status_msg or {}).get("result") if isinstance(status_msg, dict) else None
+        sc = status_res.get("structuredContent") if isinstance(status_res, dict) else None
+        if isinstance(sc, dict):
+            total_documents = int(sc.get("totalDocuments") or 0)
+            has_vector_index = bool(sc.get("hasVectorIndex"))
+            for col in sc.get("collections") or []:
+                if isinstance(col, dict) and isinstance(col.get("name"), str):
+                    collections.append({
+                        "name": col["name"],
+                        "documents": int(col.get("documents") or 0),
+                        "pattern": str(col.get("pattern") or ""),
+                        "lastUpdated": str(col.get("lastUpdated") or ""),
+                    })
     return {
         "tools": tools,
+        "collections": collections,
+        "totalDocuments": total_documents,
+        "hasVectorIndex": has_vector_index,
+        "searchModes": [
+            {"value": "hybrid", "label": "Hybrid (query · BM25 + Vector + Rerank)"},
+            {"value": "lex", "label": "Lexical BM25 (search · exact keywords)"},
+            {"value": "vec", "label": "Vector Semantic (vsearch · embeddings)"},
+            {"value": "hyde", "label": "HyDE Expansion (hypothetical answer)"},
+        ],
         "serverInfo": init_result.get("serverInfo") if isinstance(init_result, dict) else None,
         "instructions": init_result.get("instructions") if isinstance(init_result, dict) else None,
         "transport": "mcp",
