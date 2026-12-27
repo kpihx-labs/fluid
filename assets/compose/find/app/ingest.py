@@ -41,7 +41,7 @@ def adapt(protocol, data):
     if protocol == "owntracks":
         kind = data.get("_type")
         external = data.get("tid")
-        if kind in ("beacon", "transition"):
+        if kind in ("beacon", "transition", "status", "waypoints", "waypoint", "lwt", "card", "cmd"):
             return external, None, {"kind": kind}
         if kind != "location":
             raise HTTPException(422, "Unsupported OwnTracks message type")
