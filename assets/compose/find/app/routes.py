@@ -16,7 +16,7 @@ from fastapi.responses import StreamingResponse
 import httpx
 from starlette.concurrency import run_in_threadpool
 
-from app.auth import digest
+from app.auth import COOKIE, digest
 from app.db import event, row_json
 from app.geo import ble_fix, witness_fix
 from app.ingest import normalize, wire_data
@@ -717,7 +717,7 @@ def register_routes(app, DB, Admin):
         return await _proxy_to(request, request.app.state.settings.fmdn_upstream, f"vnc/{path}")
 
     async def _proxy_fmdn_ws(ws: WebSocket, upstream_path: str):
-        cookie = ws.cookies.get("find_session", "")
+        cookie = ws.cookies.get(COOKIE, "")
         if not cookie or len(cookie) > 100:
             await ws.close(code=1008)
             return
