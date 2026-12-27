@@ -383,6 +383,7 @@ body {
 /* Drawers / mobile */
 .st-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.58); z-index: 35; }
 .st-drawer-toggle { display: none; }
+.st-drawer-toggle.insp { display: inline-flex; }
 
 @media (max-width: 1240px) {
   .st-shell { grid-template-columns: var(--st-rail) minmax(0, 1fr) 0px; }

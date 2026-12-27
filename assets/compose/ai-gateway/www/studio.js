@@ -1746,7 +1746,7 @@ class StudioApp {
             onclick: () => {
               this.state.capability = cap.id;
               this.state.railOpen = false;
-              this.closeDrawers();
+              this.syncShellClasses();
               this.renderRail();
               this.renderHuman();
             },

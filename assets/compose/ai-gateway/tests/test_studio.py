@@ -97,13 +97,15 @@ def test_studio_js_shell_sanity():
     assert "el('span', { class: 'label', text: 'Inspector' })" in js
     # Responsive drawer toggle class must match studio.css media queries.
     assert "st-btn sm st-drawer-toggle insp" in js
-    assert ".st-drawer-toggle.insp" in css
+    assert ".st-drawer-toggle.insp { display: inline-flex; }" in css
     # Delegated Human → Dev Inspector real-time sync on every builder input.
     assert "instance.node.addEventListener('input', syncInspector)" in js
     assert "instance.node.addEventListener('change', syncInspector)" in js
     # System-1 default enum options must be normalized before .join().
     assert "const initialOptions = Array.isArray(data.options)" in js
     assert "(data.options || 'approve, reject, escalate').join" not in js
+    # Switching capability must not collapse the desktop Dev Inspector pane.
+    assert "this.state.railOpen = false;\n              this.syncShellClasses();\n              this.renderRail();" in js
 
 
 # --------------------------------------------------- /api/admin/studio/execute
