@@ -158,10 +158,25 @@ def create_app(settings=None, *, transport=None, ip_lookup=None):
             ).fetchone()
         if current is None:
             raise HTTPException(401, "Sign in required")
-        if request.method not in {"GET", "HEAD"} and not hmac.compare_digest(
-            request.headers.get("X-CSRF-Token", "").encode(), current["csrf"].encode()
-        ):
-            raise HTTPException(403, "CSRF token required")
+        if request.method not in {"GET", "HEAD"}:
+            if request.url.path.startswith("/api/admin/bridges/fmdn"):
+                sec_site = request.headers.get("Sec-Fetch-Site", "").lower()
+                origin = request.headers.get("Origin", "")
+                referer = request.headers.get("Referer", "")
+                host = request.headers.get("Host", "")
+                expected_https = f"https://{host}" if host else ""
+                expected_http = f"http://{host}" if host else ""
+                same_origin = (
+                    sec_site == "same-origin"
+                    or (origin and origin in {expected_https, expected_http})
+                    or (referer and (referer.startswith(expected_https + "/") or referer.startswith(expected_http + "/")))
+                )
+                if not same_origin:
+                    raise HTTPException(403, "Same-origin request required")
+            elif not hmac.compare_digest(
+                request.headers.get("X-CSRF-Token", "").encode(), current["csrf"].encode()
+            ):
+                raise HTTPException(403, "CSRF token required")
         return current
 
     Admin = Annotated[sqlite3.Row, Depends(session)]
