@@ -5,6 +5,7 @@ import base64
 import binascii
 from contextlib import aclosing
 import json
+import re
 import secrets
 import time
 from typing import Annotated, Literal
@@ -638,7 +639,7 @@ def register_routes(app, DB, Admin):
             out[key] = {"configured": bool(upstream), "up": up, "url": mount}
         return out
 
-    async def _proxy_to(request: Request, upstream: str, subpath: str):
+    async def _proxy_to(request: Request, upstream: str, subpath: str, rewrite_prefix: str = ""):
         if not upstream:
             raise HTTPException(503, "Bridge not configured")
         target_url = upstream.rstrip("/") + "/" + subpath.lstrip("/")
@@ -647,6 +648,8 @@ def register_routes(app, DB, Admin):
         body = await request.body()
         hop = {"host", "connection", "content-length", "transfer-encoding", "keep-alive", "cookie"}
         fwd_headers = {k: v for k, v in request.headers.items() if k.lower() not in hop}
+        if rewrite_prefix:
+            fwd_headers["X-Forwarded-Prefix"] = rewrite_prefix
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
             try:
                 resp = await client.request(request.method, target_url, content=body, headers=fwd_headers)
@@ -656,7 +659,29 @@ def register_routes(app, DB, Admin):
             k: v for k, v in resp.headers.items()
             if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
         }
-        return Response(content=resp.content, status_code=resp.status_code, headers=resp_headers)
+        content = resp.content
+        if rewrite_prefix:
+            loc_key = next((k for k in resp_headers if k.lower() == "location"), None)
+            if loc_key and resp_headers[loc_key].startswith("/") and not resp_headers[loc_key].startswith(rewrite_prefix):
+                resp_headers[loc_key] = rewrite_prefix + resp_headers[loc_key]
+            ctype = resp.headers.get("content-type", "").lower()
+            if "text/html" in ctype:
+                text = content.decode("utf-8", errors="replace")
+                text = re.sub(
+                    r"""(\b(?:href|src|action|hx-get|hx-post|hx-put|hx-delete|hx-patch|hx-boost|data-url)\s*=\s*["'])(/(?!/)[^"']*)""",
+                    lambda m: m.group(1) + (m.group(2) if m.group(2).startswith(rewrite_prefix) else rewrite_prefix + m.group(2)),
+                    text,
+                )
+                content = text.encode("utf-8")
+            elif "javascript" in ctype or "text/css" in ctype:
+                text = content.decode("utf-8", errors="replace")
+                text = re.sub(
+                    r"""(["'`])(/(?:api|static|devices|settings|forwarding|firmware|tools|logs|config|auth|ws)\b)""",
+                    lambda m: m.group(1) + rewrite_prefix + m.group(2),
+                    text,
+                )
+                content = text.encode("utf-8")
+        return Response(content=content, status_code=resp.status_code, headers=resp_headers)
 
     @app.api_route("/fmd", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
     @app.api_route("/fmd/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
@@ -677,7 +702,12 @@ def register_routes(app, DB, Admin):
             methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         )
 
-    @app.api_route("/api/admin/bridges/fmdn", methods=["GET", "POST", "PUT", "DELETE"])
-    @app.api_route("/api/admin/bridges/fmdn/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+    @app.api_route("/api/admin/bridges/fmdn", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @app.api_route("/api/admin/bridges/fmdn/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
     async def proxy_fmdn(request: Request, admin: Admin, path: str = ""):
-        return await _proxy_to(request, request.app.state.settings.fmdn_upstream, path)
+        return await _proxy_to(
+            request,
+            request.app.state.settings.fmdn_upstream,
+            path,
+            rewrite_prefix="/api/admin/bridges/fmdn",
+        )
