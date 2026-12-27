@@ -1765,7 +1765,7 @@ function buildResearch(app) {
     const o = searchOpts();
     setSelectOptions(catSel, toOptions(o.categories || [], { empty: '', emptyLabel: 'All categories' }), catSel.value);
     setSelectOptions(langSel, toOptions(o.languages || [], { empty: '', emptyLabel: 'All languages (auto)' }), langSel.value);
-    setSelectOptions(timeSel, toOptions((o.time_ranges || []).map((t) => [t, t || 'Any time']), { empty: null }), timeSel.value);
+    setSelectOptions(timeSel, (o.time_ranges || []).map((t) => [t, t || 'Any time']), timeSel.value);
     if (!limitIn.value) limitIn.value = String(app.schemaFor('web', 'search').fields?.limit?.default ?? 10);
     if (!pagesIn.value) pagesIn.value = String(app.schemaFor('web', 'search').fields?.pages?.default ?? 1);
     const top = o.top_engines || [];
