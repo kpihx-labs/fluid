@@ -49,7 +49,14 @@ class Boundaries:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers["Cache-Control"] = "no-store"
-                headers["Content-Security-Policy"] = CSP
+                if scope.get("path", "").startswith("/vnc/"):
+                    headers["Content-Security-Policy"] = (
+                        "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+                        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                        "connect-src 'self' wss:; frame-ancestors 'self'"
+                    )
+                else:
+                    headers["Content-Security-Policy"] = CSP
                 headers["X-Content-Type-Options"] = "nosniff"
                 headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
                 headers["X-Frame-Options"] = "SAMEORIGIN"
