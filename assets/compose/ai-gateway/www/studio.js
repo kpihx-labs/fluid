@@ -776,7 +776,10 @@ function buildSystemOne(app) {
     const type = select([['noul', 'noul (yes/no probability)'], ['bool', 'bool (true/false)'], ['enum', 'enum (choice)']], {});
     if (data.type) type.value = data.type;
     const instructions = input({ value: data.instructions || '', placeholder: 'Short literal instruction…' });
-    const options = input({ value: (data.options || 'approve, reject, escalate').join(', '), placeholder: 'comma-separated options' });
+    const initialOptions = Array.isArray(data.options)
+      ? data.options
+      : String(data.options || 'approve, reject, escalate').split(',').map((s) => s.trim()).filter(Boolean);
+    const options = input({ value: initialOptions.join(', '), placeholder: 'comma-separated options' });
     const row = el('div', { class: 'st-card', style: { padding: '10px' } });
     const optWrap = field('Options (enum only)', options);
     const syncOpts = () => { optWrap.style.display = type.value === 'enum' ? '' : 'none'; };

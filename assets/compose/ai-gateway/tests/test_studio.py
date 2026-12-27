@@ -101,6 +101,9 @@ def test_studio_js_shell_sanity():
     # Delegated Human → Dev Inspector real-time sync on every builder input.
     assert "instance.node.addEventListener('input', syncInspector)" in js
     assert "instance.node.addEventListener('change', syncInspector)" in js
+    # System-1 default enum options must be normalized before .join().
+    assert "const initialOptions = Array.isArray(data.options)" in js
+    assert "(data.options || 'approve, reject, escalate').join" not in js
 
 
 # --------------------------------------------------- /api/admin/studio/execute
