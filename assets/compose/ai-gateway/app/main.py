@@ -1,4 +1,4 @@
-"""AI Gateway v2.3 — FastAPI admin dashboard + unified /v1/* & failover streaming reverse proxy."""
+"""AI Gateway v2.4 — FastAPI admin dashboard + unified /v1/* & failover streaming reverse proxy."""
 
 from __future__ import annotations
 
@@ -359,6 +359,10 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         discovery_path = str(bcfg.get("discovery_path") or "/v1/models").strip()
         if not discovery_path.startswith("/"):
             discovery_path = "/" + discovery_path
+        health_path = str(bcfg.get("health_path") or "/health").strip()
+        if not health_path.startswith("/"):
+            health_path = "/" + health_path
+        scope = str(bcfg.get("scope") or name).strip().lower() or name
         kind = "capabilities" if "capabilities" in discovery_path.lower() else "models"
         enabled = _bool(bcfg.get("enabled"), False) and bool(unique_urls)
         openai_compatible = bcfg.get("openai_compatible")
@@ -385,6 +389,10 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "models": list(dict.fromkeys(static_models))[:200],
             "discovery_path": discovery_path,
             "discovery_kind": kind,
+            "health_path": health_path,
+            "scope": scope,
+            "rate_limit_rpm": max(int(bcfg.get("rate_limit_rpm") or 0), 0),
+            "rate_limit_burst": max(int(bcfg.get("rate_limit_burst") or 0), 0),
             "test_path": str(bcfg.get("test_path") or "/v1/chat/completions").strip(),
         }
 
@@ -465,7 +473,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
     app = FastAPI(
         title="AI Gateway",
-        version="2.3",
+        version="2.4",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -621,6 +629,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 "error": probe["error"],
                 "upstreams": probe["upstreams"],
                 "discovery_path": path,
+                "health_path": cfg["health_path"],
+                "scope": cfg["scope"],
+                "rate_limit_rpm": cfg["rate_limit_rpm"],
                 "kind": kind,
                 "test_path": cfg["test_path"],
                 "models": items if kind == "models" else [],
@@ -833,7 +844,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         allowed = [
             name for name in sorted(gw.backends)
             if gw.backend_enabled(name)
-            and ("*" in tok["scopes"] or name in tok["scopes"])
+            and ("*" in tok["scopes"] or gw.backend_scope(name) in tok["scopes"])
         ]
         return JSONResponse({"services": allowed, "user": user["name"], "token_prefix": tok["prefix"]})
 
@@ -871,7 +882,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             if gw.backend_enabled(name)
             and gw.backends[name]["openai_compatible"]
             and gw.backend_urls(name)
-            and ("*" in scopes or name in scopes)
+            and ("*" in scopes or gw.backends[name]["scope"] in scopes)
         ]
 
     def _model_allowed(tok: dict[str, Any], model: str) -> bool:
@@ -1104,7 +1115,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 return _err(error, status_code)
 
             scopes = tok["scopes"]
-            if "*" not in scopes and backend not in scopes:
+            scope = bcfg["scope"]
+            if "*" not in scopes and scope not in scopes:
                 status_code, error = 403, "Token lacks scope for this backend"
                 return _err(error, status_code)
 
@@ -1142,6 +1154,13 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     if not ok_u:
                         status_code, error = 429, "User rate limit exceeded"
                         return _err(error, status_code, retry_u)
+
+            blim = await gw.get_backend_ratelimiter(backend)
+            if blim is not None:
+                ok_b, retry_b = blim.allow(f"backend:{backend}")
+                if not ok_b:
+                    status_code, error = 429, "Backend rate limit exceeded"
+                    return _err(error, status_code, retry_b)
 
             sem = await gw.get_backend_semaphore(backend)
             try:

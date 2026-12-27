@@ -1294,3 +1294,145 @@ def test_qmd_env_wiring_ready_count(tmp_path, monkeypatch, upstream):
         assert ready["status"] == "ready"
         assert ready["backends_enabled"] == 5
 
+
+# --------------------------------- health_path + web backend (v2.4)
+
+class OllayaLikeHandler(BaseHTTPRequestHandler):
+    """404 on /health, 200 on /v1/models (like Ollaya), 200 on POST chat."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code: int, body: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(404, b'{"detail":"Not Found"}')
+        elif self.path == "/v1/models":
+            self._send(200, b'{"object":"list","data":[{"id":"oll-embed"}]}')
+        else:
+            self._send(200, b'{"status":"ok"}')
+
+    def do_POST(self):
+        self._send(200, b'{"ok":true,"path":"/v1/chat/completions"}')
+
+
+@pytest.fixture
+def ollaya_like_upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), OllayaLikeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_shipped_health_path_and_web_backend_config():
+    from app.main import _load_config
+    shipped = _load_config(ROOT / "config.yaml")["backends"]
+    assert shipped["ollaya"]["health_path"] == "/v1/models"
+    assert shipped["web"]["health_path"] == "/health"
+    assert shipped["web"]["scope"] == "web"
+    assert shipped["web"]["rate_limit_rpm"] == 60
+    assert shipped["web"]["rate_limit_burst"] == 30
+
+    example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "WEB_ENABLED=false" in example and "WEB_UPSTREAMS=" in example
+    compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    assert "WEB_ENABLED=${WEB_ENABLED:-false}" in compose
+    assert "WEB_UPSTREAMS=${WEB_UPSTREAMS:-}" in compose
+
+
+def test_custom_health_path_probe_uses_configured_route(tmp_path, monkeypatch, ollaya_like_upstream):
+    cfg = tmp_path / "health-path.yaml"
+    cfg.write_text(
+        "limits:\n  ip_rpm: 1000\n  ip_burst: 1000\n"
+        "backends:\n"
+        "  ollaya:\n"
+        "    enabled: true\n"
+        f"    upstream_url: {ollaya_like_upstream}\n"
+        "    health_path: /v1/models\n"
+        "  web:\n"
+        "    enabled: true\n"
+        f"    upstream_url: {ollaya_like_upstream}\n"
+        "    health_path: /health\n",
+        encoding="utf-8",
+    )
+    app = _isolated_app(tmp_path, monkeypatch, ollaya_like_upstream, config_path=cfg, db_name="health-path.db")
+    assert app.state.gw.backends["ollaya"]["health_path"] == "/v1/models"
+    assert app.state.gw.backends["web"]["health_path"] == "/health"
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        probes = {b["name"]: b for b in client.get("/api/admin/overview", headers=headers).json()["backends"]}
+        assert probes["ollaya"]["status"] == "up", probes["ollaya"]
+        assert probes["ollaya"]["health_path"] == "/v1/models"
+        assert probes["ollaya"]["error"] == ""
+        assert probes["web"]["status"] == "down", probes["web"]
+        assert "HTTP 404" in probes["web"]["error"]
+        assert probes["web"]["health_path"] == "/health"
+
+
+def test_web_sixth_backend_scope_rate_limit_and_ui(tmp_path, monkeypatch, upstream, dead_upstream):
+    app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="web-sixth.db",
+        COLIBRI_ENABLED="true", COLIBRI_UPSTREAM_URL=upstream,
+        OLLAYA_ENABLED="true", OLLAYA_UPSTREAM_URL=upstream,
+        K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=upstream,
+        QMD_ENABLED="true", QMD_UPSTREAM_URL=upstream,
+        WEB_ENABLED="true", WEB_UPSTREAMS=f"{dead_upstream},{upstream}",
+    )
+    assert app.state.gw.backend_scope("web") == "web"
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        ready = client.get("/ready").json()
+        assert ready["status"] == "ready"
+        assert ready["backends_enabled"] == 6
+
+        catalog = client.get("/api/admin/catalog", headers=headers).json()
+        assert "web" in catalog["scopes"]
+        web = next(b for b in catalog["backends"] if b["name"] == "web")
+        assert web["scope"] == "web"
+        assert web["health_path"] == "/health"
+        assert web["test_path"] == "/v1/chat/completions"
+        assert web["rate_limit_rpm"] == 60
+        assert len(web["upstreams"]) == 2
+        assert web["status"] == "up"
+
+        user = create_user(client, headers, "web-agent")
+        scoped = create_token(client, headers, user["id"], scopes=["web"])
+        services = client.get("/services", headers=auth_header(scoped["token"]))
+        assert services.status_code == 200
+        assert services.json()["services"] == ["web"]
+
+        ok = client.post("/web/v1/chat/completions", json={"stream": False}, headers=auth_header(scoped["token"]))
+        assert ok.status_code == 200
+        assert ok.headers["x-gateway-upstream"] == "1"
+        denied = client.get("/web/health", headers=auth_header(create_token(client, headers, user["id"], scopes=["openvino"])["token"]))
+        assert denied.status_code == 403 and "scope" in denied.json()["detail"].lower()
+
+        # Rate limit: web ships 60 rpm / burst 30 (1 token/sec refill).
+        codes = [
+            client.post("/web/v1/chat/completions", json={}, headers=auth_header(scoped["token"])).status_code
+            for _ in range(32)
+        ]
+        assert 429 in codes
+        limited = client.get("/api/admin/logs?backend=web&status=429", headers=headers).json()
+        assert limited["total"] >= 1
+
+    js = (ROOT / "www" / "app.js").read_text(encoding="utf-8")
+    assert "b.health_path" in js and "b.scope" in js and "b.rate_limit_rpm" in js
+    assert "quickTestModal" in js and "b.test_path" in js
+

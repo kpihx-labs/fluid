@@ -1,4 +1,4 @@
-# AI Gateway v2.3 configuration — 100% agnostic, all origins/secrets injected via .env
+# AI Gateway v2.4 configuration — 100% agnostic, all origins/secrets injected via .env
 # Auth / brute-force protection (disabled by default; toggle via env/config)
 auth:
   lockout_enabled: ${AI_GATEWAY_LOCKOUT_ENABLED:-false}
@@ -24,6 +24,10 @@ limits:
 #                requests (e.g. localhost for local origins that reject FQDN Hosts)
 #   openai_compatible: include in the unified /v1/* router (default: discovery_kind == models)
 #   models: optional static model ID list for unified /v1/* routing before discovery
+#   health_path: HTTP path used by health probes (default: /health; only 2xx is UP)
+#   scope: token scope required for this backend (default: backend name)
+#   rate_limit_rpm / rate_limit_burst: optional per-backend rate limit (default: unlimited)
+#   discovery_path / test_path: catalog discovery and Dashboard Quick Test paths
 backends:
   # Exposed via an internal encrypted origin (e.g. Tailscale Serve HTTPS)
   openvino:
@@ -54,6 +58,8 @@ backends:
     max_concurrency: 8
     timeout_sec: 60
     host_header: localhost
+    # Ollaya returns 404 on /health and 200 on /v1/models.
+    health_path: /v1/models
     openai_compatible: true
 
   # k-ais exposes capabilities at /capabilities instead of /v1/models
@@ -84,4 +90,19 @@ backends:
     verify_tls: true
     max_concurrency: 8
     timeout_sec: 60
+    openai_compatible: false
+
+  # Web backend: first-class scoped origin with its own rate limit and /health probe.
+  web:
+    enabled: ${WEB_ENABLED:-false}
+    upstream_url: ${WEB_UPSTREAM_URL:-}
+    upstreams: ${WEB_UPSTREAMS:-}
+    verify_tls: true
+    max_concurrency: 8
+    timeout_sec: 60
+    health_path: /health
+    discovery_path: /health
+    scope: web
+    rate_limit_rpm: 60
+    rate_limit_burst: 30
     openai_compatible: false

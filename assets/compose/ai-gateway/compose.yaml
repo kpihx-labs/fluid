@@ -29,6 +29,10 @@ services:
       - QMD_ENABLED=${QMD_ENABLED:-false}
       - QMD_UPSTREAM_URL=${QMD_UPSTREAM_URL:-}
       - QMD_UPSTREAMS=${QMD_UPSTREAMS:-}
+      # Explicit WEB wiring in addition to env_file (ensures fresh env on recreate).
+      - WEB_ENABLED=${WEB_ENABLED:-false}
+      - WEB_UPSTREAM_URL=${WEB_UPSTREAM_URL:-}
+      - WEB_UPSTREAMS=${WEB_UPSTREAMS:-}
     # Agnostic Docker-to-host alias (e.g. host-published services); no personal hosts.
     extra_hosts:
       - "host.docker.internal:host-gateway"

@@ -415,8 +415,10 @@ function renderHealth() {
     const ups = Array.isArray(b.upstreams) ? b.upstreams : [];
     const total = b.upstreams_count || ups.length;
     const healthy = b.healthy_upstreams || 0;
+    const scope = b.scope || b.name;
     const head = el('div', { class: 'health-head' },
       el('div', { class: 'health-name', text: b.name }),
+      scope !== b.name ? badge(`SCOPE: ${scope}`, 'accent') : null,
       total > 1
         ? badge(`${healthy}/${total} UP`, b.degraded ? 'warn' : b.status === 'up' ? 'ok' : 'err')
         : statusBadge(b.status)
@@ -434,7 +436,9 @@ function renderHealth() {
       head,
       el('div', { class: 'health-row' },
         b.status === 'up' ? st('UP', 'ok') : b.status === 'down' ? st('DOWN', 'err') : st('DISABLED', 'muted'),
-        b.latency_ms != null ? el('span', { class: 'mono faint', text: `${b.latency_ms} ms · /health` }) : null
+        b.latency_ms != null
+          ? el('span', { class: 'mono faint', text: `${b.latency_ms} ms · ${b.health_path || '/health'}` })
+          : el('span', { class: 'mono faint', text: `probe: ${b.health_path || '/health'}` })
       ),
       rows
     );
@@ -871,12 +875,17 @@ async function quickTestModal() {
     return backends.find((b) => b.name === backendSel.value) || null;
   }
 
+  const targetHint = el('div', { class: 'field-hint' });
+
   function renderModels() {
     const b = selectedBackend();
     const items = (b && b.items) || [];
     clear(modelSel);
     modelSel.append(el('option', { value: '', text: items.length ? 'auto (first available)' : 'no model / omit' }));
     for (const it of items) modelSel.append(el('option', { value: it, text: it }));
+    targetHint.textContent = b
+      ? `POST /${b.name}${b.test_path || '/v1/chat/completions'} · health: ${b.health_path || '/health'} · scope: ${b.scope || b.name}${b.rate_limit_rpm ? ` · limit: ${b.rate_limit_rpm} rpm` : ''}`
+      : '';
   }
   backendSel.addEventListener('change', renderModels);
   renderModels();
@@ -919,6 +928,7 @@ async function quickTestModal() {
     }),
   },
     el('div', { class: 'form-grid' }, field('Backend', backendSel), field('Model / capability', modelSel)),
+    targetHint,
     field('API token', tokenIn, 'Paste a token created in Users & Tokens; it is used only for this request.'),
     field('Test prompt', promptIn),
     el('div', { class: 'btn-row' }, runBtn),

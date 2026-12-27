@@ -101,6 +101,7 @@ class GatewayState:
     user_limiters: dict[int, TokenBucket] = field(default_factory=dict)
     user_sems: dict[int, asyncio.Semaphore] = field(default_factory=dict)
     backend_sems: dict[str, asyncio.Semaphore] = field(default_factory=dict)
+    backend_ratelimiters: dict[str, TokenBucket] = field(default_factory=dict)
     backend_limiter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     login_guard: LoginGuard = field(default_factory=LoginGuard)
     hub: EventHub = field(default_factory=EventHub)
@@ -118,6 +119,7 @@ class GatewayState:
         self.user_limiters.clear()
         self.user_sems.clear()
         self.backend_sems.clear()
+        self.backend_ratelimiters.clear()
         for (name, _url), client in self.http_clients.items():
             cfg = self.backends.get(name)
             if cfg is not None:
@@ -139,6 +141,10 @@ class GatewayState:
             **self.backends[name],
             "enabled": self.backend_enabled(name),
         }
+
+    def backend_scope(self, name: str) -> str:
+        cfg = self.backends.get(name)
+        return str((cfg or {}).get("scope") or name).strip().lower() or name
 
     def backend_urls(self, name: str) -> list[str]:
         cfg = self.backend_config(name)
@@ -178,6 +184,22 @@ class GatewayState:
                 self.backend_sems[name] = sem
             return sem
 
+    async def get_backend_ratelimiter(self, name: str) -> TokenBucket | None:
+        """Optional per-backend token bucket (rpm/burst) configured in config.yaml."""
+        cfg = self.backends.get(name) or {}
+        rpm = int(cfg.get("rate_limit_rpm") or 0)
+        burst = int(cfg.get("rate_limit_burst") or 0)
+        if rpm <= 0:
+            return None
+        async with self.backend_limiter_lock:
+            bucket = self.backend_ratelimiters.get(name)
+            if bucket is None or (
+                int(bucket.rate_per_sec * 60), int(bucket.capacity)
+            ) != (rpm, max(burst, 1)):
+                bucket = TokenBucket(rpm, burst)
+                self.backend_ratelimiters[name] = bucket
+            return bucket
+
     async def get_user_semaphore(self, user_id: int, limit: int | None) -> asyncio.Semaphore | None:
         if not limit or limit <= 0:
             return None
@@ -216,11 +238,12 @@ class GatewayState:
     # ------------------------------------------------------- upstream health
 
     @staticmethod
-    def _disabled_entry(name: str, urls: list[str]) -> dict[str, Any]:
+    def _disabled_entry(name: str, urls: list[str], health_path: str = "/health") -> dict[str, Any]:
         return {
             "name": name,
             "status": "disabled",
             "enabled": False,
+            "health_path": health_path,
             "latency_ms": None,
             "error": "",
             "upstreams": [
@@ -247,6 +270,7 @@ class GatewayState:
             "name": name,
             "status": "up" if healthy else "down",
             "enabled": True,
+            "health_path": cfg.get("health_path", "/health"),
             "latency_ms": min(latencies) if latencies else None,
             "error": "" if healthy else "; ".join(errors[:3]),
             "upstreams": ups,
@@ -289,7 +313,7 @@ class GatewayState:
                 timeout=httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0),
                 follow_redirects=False,
             ) as client:
-                resp = await client.get("/health", headers=headers)
+                resp = await client.get(cfg.get("health_path") or "/health", headers=headers)
             # Strict: ONLY 2xx is healthy. 3xx/403/404/5xx are all DOWN.
             status = "up" if 200 <= resp.status_code < 300 else "down"
             err = "" if status == "up" else f"HTTP {resp.status_code}"
@@ -311,7 +335,7 @@ class GatewayState:
             assert cfg is not None
             urls = self.backend_urls(name)
             if not cfg["enabled"] or not urls:
-                entry = self._disabled_entry(name, urls)
+                entry = self._disabled_entry(name, urls, cfg.get("health_path", "/health"))
                 self.probe_cache[name] = (now, entry)
                 results.append(entry)
                 continue
