@@ -35,13 +35,18 @@ from app.auth import (
     verify_password,
     verify_username,
 )
-from app.db import Database, utc_now
-from app.runtime import GatewayState
+from app.db import Database, meta_config_merged, utc_now
+from app.runtime import GatewayState, ResizableSemaphore, request_timeout_kwargs
 from app.studio import (
     STUDIO_CAPABILITIES,
+    build_meta_config_registry,
     build_studio_schema,
+    effective_max_body_bytes,
     execute_studio_request,
     filter_studio_schema_for_token,
+    invalidate_studio_schema,
+    meta_scope_for_path,
+    request_timeout_override,
 )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(message)s")
@@ -452,6 +457,34 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     )
     gw.reload_settings()
 
+    # Declarative Studio v5 registry: capability scopes plus configured backend
+    # scopes, with original config.yaml backend limits kept as immutable defaults
+    # and legacy global settings as fallback for backends without explicit limits.
+    base_backend_defaults = {
+        name: (
+            float(cfg.get("timeout_sec") or gw.settings["stream_timeout_sec"]),
+            int(cfg.get("max_concurrency") or gw.settings["max_concurrency_per_backend"]),
+        )
+        for name, cfg in gw.backends.items()
+    }
+    meta_registry = build_meta_config_registry(gw, base_backend_defaults)
+
+    def sync_meta_runtime() -> None:
+        """Apply live meta-config timeout/concurrency overrides without resetting limiters."""
+        overrides = gw.db.get_meta_config_overrides()
+        merged = meta_config_merged(meta_registry, overrides)
+        for name, cfg in gw.backends.items():
+            limits = (merged.get(name) or {}).get("limits") or {}
+            if "timeout_sec" in limits:
+                cfg["timeout_sec"] = float(limits["timeout_sec"])
+            if "max_concurrency" in limits:
+                cfg["max_concurrency"] = int(limits["max_concurrency"])
+        gw.refresh_settings()
+        gw.sync_backend_concurrency()
+        invalidate_studio_schema(gw)
+
+    sync_meta_runtime()
+
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         for name, cfg in gw.backends.items():
@@ -572,7 +605,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             ) else None
             if payload is None:
                 return _err("Authentication required", 401)
-        full, cached = await build_studio_schema(gw, refresh=refresh)
+        full, cached = await build_studio_schema(gw, refresh=refresh, meta_registry=meta_registry)
         if tok is not None:
             body = filter_studio_schema_for_token(full, tok, gw)
             body["cached"] = cached
@@ -655,6 +688,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             hop_by_hop=HOP_BY_HOP_HEADERS,
             fetch_catalog=_fetch_catalog,
             err=_err,
+            meta_registry=meta_registry,
         )
 
     @app.get("/api/admin/overview")
@@ -905,6 +939,46 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "backends": [gw.backend_config(name) for name in sorted(gw.backends)],
         })
 
+    # --------------------------------------------------------- admin meta-config
+
+    @app.get("/api/admin/meta-config")
+    async def admin_meta_config(_: dict = Depends(admin_read)) -> JSONResponse:
+        """Live merged meta-config, stored overrides, defaults and field schema."""
+        return JSONResponse(gw.db.get_meta_config_bundle(meta_registry))
+
+    @app.patch("/api/admin/meta-config/{scope}")
+    async def patch_admin_meta_config(scope: str, request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        """Atomically apply partial scope limits/parameters overrides."""
+        if scope not in meta_registry:
+            raise HTTPException(status_code=404, detail=f"Unknown meta-config scope: {scope}")
+        body = await _json_body(request)
+        try:
+            bundle = gw.db.patch_meta_config(scope, body, meta_registry)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        sync_meta_runtime()
+        return JSONResponse({
+            "scope": bundle["meta_config"][scope],
+            "scope_name": scope,
+            **bundle,
+        })
+
+    @app.post("/api/admin/meta-config/{scope}/reset")
+    async def reset_admin_meta_config(scope: str, _: dict = Depends(admin_write)) -> JSONResponse:
+        """Atomically clear all stored overrides for one scope."""
+        if scope not in meta_registry:
+            raise HTTPException(status_code=404, detail=f"Unknown meta-config scope: {scope}")
+        try:
+            bundle = gw.db.reset_meta_config(scope, meta_registry)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        sync_meta_runtime()
+        return JSONResponse({
+            "scope": bundle["meta_config"][scope],
+            "scope_name": scope,
+            **bundle,
+        })
+
     # -------------------------------------------------------------- discovery
 
     @app.get("/services")
@@ -1138,7 +1212,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         status_code = 500
         error = ""
         streaming = False
-        sem: asyncio.Semaphore | None = None
+        sem: ResizableSemaphore | None = None
         user_sem: asyncio.Semaphore | None = None
         inflight_id: str | None = None
 
@@ -1192,7 +1266,14 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 status_code, error = 403, "Token lacks scope for this backend"
                 return _err(error, status_code)
 
-            max_body = int(settings["max_body_bytes"])
+            req_path = f"/{backend}/{path}"
+            config_overrides = gw.db.get_meta_config_overrides()
+            meta = meta_config_merged(meta_registry, config_overrides)
+            cap_scope = meta_scope_for_path(req_path)
+            max_body = effective_max_body_bytes(
+                gw, req_path, request.headers.get("content-type", ""), meta, config_overrides,
+                backend=backend,
+            )
             cl = request.headers.get("content-length")
             if cl and cl.isdigit() and int(cl) > max_body:
                 status_code, error = 413, "Payload too large"
@@ -1288,6 +1369,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             upstream_resp: httpx.Response | None = None
             chosen_index = -1
             failovers = 0
+            timeout_override = request_timeout_override(config_overrides, cap_scope, backend)
             for idx, url in enumerate(urls):
                 client = await gw.get_upstream_client(backend, url)
                 req = client.build_request(
@@ -1295,6 +1377,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     url=target_path,
                     headers=fwd_headers,
                     content=body if body else None,
+                    **request_timeout_kwargs(client, timeout_override),
                 )
                 t_up = time.monotonic()
                 try:

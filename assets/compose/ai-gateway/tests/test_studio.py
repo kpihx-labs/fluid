@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from contextlib import contextmanager
 import subprocess
 import sys
@@ -53,7 +54,9 @@ def test_studio_route_bearer_gate_and_no_admin_tabs(gw):
     for forbidden in ("Users & Tokens", "Audit Logs", "/api/admin/users", "/api/admin/tokens", "/api/admin/logs"):
         assert forbidden not in html
         assert forbidden not in js
-    assert "sessionStorage" in js and "localStorage" not in js
+    assert "sessionStorage" in js
+    # UI collapse preferences may use localStorage, but bearer tokens never do.
+    assert "localStorage" not in js or "localStorage.setItem(TOKEN_KEY" not in js
 
     # Any active Bearer token can enter; invalid / blocked tokens are refused.
     assert client.get("/studio", headers={"Authorization": "Bearer invalid-token"}).status_code == 401
@@ -97,9 +100,9 @@ def test_studio_js_shell_sanity():
     # Inspector toggle renders real markup, not escaped HTML text.
     assert "'⌘ <span class=\"label\">Inspector</span>'" not in js
     assert "el('span', { class: 'label', text: 'Inspector' })" in js
-    # Responsive drawer toggle class must match studio.css media queries.
-    assert "st-btn sm st-drawer-toggle insp" in js
-    assert ".st-drawer-toggle.insp { display: inline-flex; }" in css
+    # Responsive drawer toggles must match studio.css toggle styles.
+    assert "st-toggle st-drawer-toggle insp" in js
+    assert ".st-toggle" in css and ".st-drawer-toggle { display: inline-flex; }" in css
     # Delegated Human → Dev Inspector real-time sync on every builder input.
     assert "instance.node.addEventListener('input', syncInspector)" in js
     assert "instance.node.addEventListener('change', syncInspector)" in js
@@ -110,9 +113,30 @@ def test_studio_js_shell_sanity():
     assert "this.state.railOpen = false;\n              this.syncShellClasses();\n              this.renderRail();" in js
     # el() must set the live value property after children so Raw Editor seeds correctly.
     assert "node.value = String(attrs.value);" in js
-    # Mobile rail toggle must match .st-drawer-toggle.rail and topbar stays above backdrop.
-    assert "'sm icon st-drawer-toggle rail'" in js
-    assert "z-index: 45;" in css
+    # Mobile rail toggle must match .st-drawer-toggle; top bars stack above
+    # drawers/backdrops and syncDrawerTop() offsets both from the live top bar height.
+    assert "st-toggle st-drawer-toggle rail" in js
+    style_css = (ROOT / "www" / "style.css").read_text(encoding="utf-8")
+
+    def z_values(text, selector):
+        out = []
+        for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text):
+            if any(part.strip() == selector for part in sel.split(",")):
+                m = re.search(r"z-index:\s*(\d+)", body)
+                if m:
+                    out.append(int(m.group(1)))
+        return out
+
+    top_z = z_values(css, ".st-topbar") + z_values(style_css, ".topbar")
+    drawer_z = (
+        z_values(css, ".st-backdrop") + z_values(css, ".st-shell .st-inspector")
+        + z_values(css, ".st-shell .st-rail") + z_values(style_css, ".sidebar-backdrop")
+        + z_values(style_css, ".sidebar")
+    )
+    assert top_z and drawer_z and min(top_z) > max(drawer_z)
+    assert "--drawer-top" in css and "--drawer-top" in style_css
+    assert "function syncDrawerTop()" in js
+    assert "document.querySelectorAll('.topbar, .st-topbar')" in js
 
 
 # --------------------------------------------------- /api/admin/studio/execute
@@ -378,10 +402,10 @@ def test_studio_js_multipart_envelope_admin_and_token_modes():
     # Upstream builders must keep the exact multipart field names expected by web /audio and k-ais.
     js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
     for needle in (
-        "formData: { mode: modeSel.value, offset: offsetIn.value, duration: durationIn.value },",
+        "formData: { mode: modeSel.value, offset: String(offsetIn.value()), duration: String(durationIn.value()) },",
         "formData: { backend: sttBackend.value,",
         "formData: { backend: ocrBackend.value, lang: ocrLang.value }",
-        "formData: {\n      sampling_mode: samplingSel.value, ocr_keyframes: String(ocrKeyframes.checked), asr_model: asrSel.value,",
+        "formData: {\n      sampling_mode: samplingSel.value, ocr_keyframes: String(ocrKeyframes.checked),\n      asr_model: asrSel.value, asr_engine: asrEngineSel.value || 'auto',",
         "path: '/k-ais/nobg', file: nobgDrop.file(), fileField: 'file'",
         "path: '/k-ais/pdf/audit', file: pdfAuditDrop.file(), fileField: 'file'",
     ):
@@ -550,6 +574,10 @@ global.URL = { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} };
 
 const app = JSON.parse(process.argv[2]);
 app.refreshInspector = () => {};
+app.liveUpdaters = [];
+app.uploadBadgeUpdaters = [];
+app.metaParam = () => ({});
+app.uploadLimit = () => null;
 app.backend = (name) => app.schema?.backends?.[name] || {};
 app.schemaFor = (name, section) => app.backend(name).schema?.[section] || {};
 const factory = new Function('app', helpers + '\n' + widgets + '\n' + vision + '\nreturn buildVision(app);');
@@ -1393,6 +1421,8 @@ const app = {
   modelMeta: () => ({}),
   refreshInspector() {},
   rawFetch: async () => ({ text: '{}', json: {}, headers: {} }),
+  liveUpdaters: [], uploadBadgeUpdaters: [],
+  metaParam: () => ({}), uploadLimit: () => null,
 };
 
 // 1) All 9 builders: requiresFile / ensureFile across every subtab, with and without a file.
@@ -1753,6 +1783,8 @@ const app = {
   modelMeta: () => ({}),
   refreshInspector() {},
   rawFetch: async () => ({ text: '{}', json: {}, headers: {} }),
+  liveUpdaters: [], uploadBadgeUpdaters: [],
+  metaParam: () => ({}), uploadLimit: () => null,
 };
 
 const report = { initial: {}, subtabs: {}, dynamic: {}, noguidance: null };
@@ -1770,6 +1802,9 @@ for (const [id, build] of Object.entries(mod.BUILDERS)) {
   const selects = (root) => { const out = []; walk(root, (n) => { if (n.tagName === 'SELECT') out.push(n); }); return out; };
   const buttons = (root) => { const out = []; walk(root, (n) => { if (n.tagName === 'BUTTON') out.push(n); }); return out; };
   const setSelect = (sel, v) => { sel.value = v; sel.dispatch('change'); };
+  const options = (sel) => (sel?.childNodes || [])
+    .filter((o) => o.attributes && Object.prototype.hasOwnProperty.call(o.attributes, 'value'))
+    .map((o) => [o.attributes.value, textOf(o)]);
   if (id === 'chat' && withGuidance) {
     const prov = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'colibri'));
     report.dynamic.chatV1 = guides(inst.node);
@@ -1787,6 +1822,9 @@ for (const [id, build] of Object.entries(mod.BUILDERS)) {
     walk(inst.node, (n) => { if (hasClass(n, 'st-subtab') && textOf(n) === 'Video Digest') n.click(); });
     const sampling = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'fixed'));
     setSelect(sampling, 'fixed'); report.dynamic.videoFixed = guides(inst.node);
+    const engineSel = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'docling_whisper'));
+    setSelect(engineSel, 'hex');
+    report.dynamic.videoAsr = { options: options(engineSel), preview: inst.preview(), guides: guides(inst.node) };
   }
   if (id === 'detectors' && withGuidance) {
     const b = buttons(inst.node).find((x) => textOf(x) === 'Uncanny');
@@ -1894,6 +1932,7 @@ class FakeNode {
     this.childNodes = [];
     this.parentNode = null;
     this.attributes = {};
+    this.dataset = {};
     this.listeners = {};
     this.className = '';
     this.textContent = '';
@@ -1955,13 +1994,16 @@ class FakeNode {
              getByteTimeDomainData(a) { a.fill(128); } };
   }
   click() { this.dispatch('click'); }
+  getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
   walk(out = []) { out.push(this); for (const c of this.childNodes) if (c && c.nodeType === 1) c.walk(out); return out; }
-  querySelector(sel) {
-    const cls = sel.startsWith('.') ? sel.slice(1) : null;
-    return this.walk().find((n) => n !== this && (
-      (cls && (n.className || '').split(/\s+/).includes(cls)) || n.tagName === sel.toUpperCase()
-    )) || null;
+  querySelectorAll(sel) {
+    const parts = sel.split(',').map((s) => s.trim());
+    return this.walk().filter((n) => n !== this && parts.some((p) => {
+      const cls = p.startsWith('.') ? p.slice(1) : null;
+      return (cls && (n.className || '').split(/\s+/).includes(cls)) || n.tagName === p.toUpperCase();
+    }));
   }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   get text() {
     return this.textContent || (this.childNodes || []).map(
       (c) => c && c.nodeType === 1 ? c.text : String((c && c.textContent) || '')
@@ -1973,6 +2015,7 @@ class FakeSelect extends FakeNode {}
 class FakeTextArea extends FakeNode {}
 
 const document = {
+  _roots: [],
   createElement(tag) {
     const t = String(tag).toLowerCase();
     if (t === 'input') return new FakeInput(t);
@@ -1982,6 +2025,8 @@ const document = {
   },
   createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
   getElementById() { return null; },
+  querySelectorAll(sel) { return this._roots.flatMap((r) => r.querySelectorAll(sel)); },
+  documentElement: { style: { setProperty(k, v) { this[k] = v; } } },
   addEventListener() {},
 };
 const window = { innerWidth: 1400, addEventListener() {} };
@@ -2081,6 +2126,7 @@ global.fetch = async (url, init = {}) => {
 };
 
 const root = new FakeNode('div');
+document._roots.push(root);
 const app = new mod.StudioApp(root, { mode: 'admin', csrf: 'csrf-xyz' });
 app.state.schema = schema;
 app.mount();
@@ -2426,4 +2472,385 @@ def test_studio_js_disconnect_and_stop_wiring_present():
     assert "await request.is_disconnected()" in py
     assert "except asyncio.CancelledError:" in py
     assert "asyncio.create_task(_watch_disconnect(request, upstream_resp.aclose))" in py
+
+
+# ----------------------------------------------------- Admin meta-config (SQLite)
+
+META_CONFIG_URL = "/api/admin/meta-config"
+META_CONFIG_SCOPES = (
+    "global", "chat", "vision", "voice", "audio-id",
+    "research", "qmd", "documents",
+)
+
+
+def test_admin_meta_config_auth_and_csrf(gw):
+    """Meta-config read needs an admin session; writes additionally require valid CSRF."""
+    client = gw.client
+    patch_body = {"max_concurrency": 3}
+    reset_url = f"{META_CONFIG_URL}/global/reset"
+
+    assert client.get(META_CONFIG_URL).status_code == 401
+    assert client.patch(f"{META_CONFIG_URL}/global", json=patch_body).status_code == 401
+    assert client.post(reset_url).status_code == 401
+
+    headers = login(client)
+    # Read needs only the HttpOnly admin session cookie (no CSRF header).
+    assert client.get(META_CONFIG_URL, headers={"X-Forwarded-For": "10.0.0.1"}).status_code == 200
+    assert client.patch(
+        f"{META_CONFIG_URL}/global", json=patch_body,
+        headers={"X-Forwarded-For": "10.0.0.1"},
+    ).status_code == 403
+    assert client.patch(
+        f"{META_CONFIG_URL}/global", json=patch_body,
+        headers={"X-Forwarded-For": "10.0.0.1", "X-CSRF-Token": "wrong"},
+    ).status_code == 403
+    assert client.post(
+        reset_url, headers={"X-Forwarded-For": "10.0.0.1"},
+    ).status_code == 403
+    assert client.post(
+        reset_url, headers={"X-Forwarded-For": "10.0.0.1", "X-CSRF-Token": "wrong"},
+    ).status_code == 403
+
+    assert client.get(META_CONFIG_URL, headers=headers).status_code == 200
+    assert client.patch(f"{META_CONFIG_URL}/global", json=patch_body, headers=headers).status_code == 200
+    assert client.post(reset_url, headers=headers).status_code == 200
+
+    assert client.post("/api/admin/logout", headers=headers).status_code == 200
+    assert client.get(META_CONFIG_URL, headers=headers).status_code == 401
+    assert client.patch(f"{META_CONFIG_URL}/global", json=patch_body, headers=headers).status_code == 401
+    assert client.post(reset_url, headers=headers).status_code == 401
+
+    # Bearer tokens are not admin sessions (no session cookie present).
+    headers = login(client)
+    user = create_user(client, headers, "meta-config-user")
+    tok = create_token(client, headers, user["id"], scopes=["*"])
+    assert client.post("/api/admin/logout", headers=headers).status_code == 200
+    assert client.get(META_CONFIG_URL, headers=auth_header(tok["token"])).status_code == 401
+    assert client.patch(
+        f"{META_CONFIG_URL}/global", json=patch_body, headers=auth_header(tok["token"])
+    ).status_code == 401
+    assert client.post(reset_url, headers=auth_header(tok["token"])).status_code == 401
+
+
+def _meta_maps(body):
+    """Unwrap the merged meta-config scope map + overrides/defaults/schema."""
+    assert isinstance(body, dict), body
+    merged = body.get("meta_config")
+    assert isinstance(merged, dict), body
+    for key in ("overrides", "defaults", "schema", "scopes"):
+        assert key in body, f"missing {key} in meta-config response"
+    assert set(META_CONFIG_SCOPES) <= set(body["scopes"])
+    return merged, body["overrides"], body["defaults"], body["schema"]
+
+
+def _scope_value(scope, key):
+    """Read a direct limit / parameter value from a merged scope map."""
+    for section in ("limits", "parameters"):
+        sub = scope.get(section)
+        if isinstance(sub, dict) and key in sub:
+            return sub[key]
+    raise AssertionError(f"{key} absent from scope: {scope}")
+
+
+@contextmanager
+def _upload_echo_upstream():
+    """Multipart echo upstream returning parsed form fields + uploaded file size."""
+    import email
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class UploadEcho(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            ct = self.headers.get("Content-Type", "")
+            msg = email.message_from_bytes(
+                f"Content-Type: {ct}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + raw
+            )
+            fields = {}
+            file_size = 0
+            for part in msg.walk():
+                if part.is_multipart():
+                    continue
+                name = part.get_param("name", header="content-disposition")
+                payload = part.get_payload(decode=True) or b""
+                if name == "file":
+                    file_size = len(payload)
+                elif name:
+                    fields[name] = payload.decode("utf-8", "replace")
+            self._send(200, {"path": self.path, "fields": fields, "file_size": file_size})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), UploadEcho)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_port}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_admin_meta_config_crud_reset_sqlite_and_live_schema(tmp_path, monkeypatch, upstream):
+    """Merged scope map, partial + nested PATCH, SQLite persistence and reset."""
+    with _upload_echo_upstream() as echo:
+        db_name = "meta-config.db"
+        app = _isolated_app(
+            tmp_path, monkeypatch, echo, db_name=db_name,
+            K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=echo,
+            AI_GATEWAY_MAX_BODY_BYTES=str(64 * 1024 * 1024),
+        )
+        with TestClient(app, base_url="https://testserver") as client:
+            h = login(client)
+            body = client.get(META_CONFIG_URL, headers=h)
+            merged, overrides, defaults, schema = _meta_maps(body.json())
+            assert set(META_CONFIG_SCOPES) <= set(merged)
+            assert set(merged) == set(defaults) == set(schema)
+            assert overrides == {}
+
+            # Direct limits on every scope + PDF/video-specific limits on documents.
+            for scope in META_CONFIG_SCOPES:
+                for key in ("max_upload_mb", "timeout_sec", "max_concurrency"):
+                    assert _scope_value(merged[scope], key) > 0, (scope, key)
+                assert set(schema[scope]["limits"]) >= {"max_upload_mb", "timeout_sec", "max_concurrency"}
+            docs = merged["documents"]
+            assert _scope_value(docs, "pdf_max_upload_mb") > 0
+            video_limit = _scope_value(docs, "video_max_upload_mb")
+            assert video_limit > 10, "video upload limit must allow >10 MB by default"
+            assert "pdf_max_upload_mb" in schema["documents"]["parameters"]
+            assert "video_max_upload_mb" in schema["documents"]["parameters"]
+
+            # Studio schema carries the same merged meta_config map.
+            schema_resp = client.get("/studio/schema", headers=h)
+            assert schema_resp.status_code == 200, schema_resp.text
+            assert schema_resp.json()["meta_config"] == merged
+
+            # Partial PATCH (direct keys + nested section) and nested parameter update.
+            patch = {"max_concurrency": 3, "parameters": {"temperature": 0.45}}
+            r = client.patch(f"{META_CONFIG_URL}/chat", json=patch, headers=h)
+            assert r.status_code == 200, r.text
+            assert set(_meta_maps(r.json())[0]) >= set(META_CONFIG_SCOPES)
+            after = client.get(META_CONFIG_URL, headers=h).json()
+            assert _scope_value(_meta_maps(after)[0]["chat"], "max_concurrency") == 3
+            assert _scope_value(_meta_maps(after)[0]["chat"], "temperature") == 0.45
+            assert after["overrides"]["chat"]["limits"]["max_concurrency"] == 3
+            assert after["overrides"]["chat"]["parameters"]["temperature"] == 0.45
+            # Sibling scopes and sibling limits are preserved (deep merge).
+            assert _scope_value(_meta_maps(after)[0]["chat"], "timeout_sec") == _scope_value(merged["chat"], "timeout_sec")
+            assert _meta_maps(after)[0]["vision"] == merged["vision"]
+
+            # Live /studio/schema reflects the override.
+            live = client.get("/studio/schema?refresh=true", headers=h).json()["meta_config"]
+            assert _scope_value(live["chat"], "max_concurrency") == 3
+
+            # Reset restores defaults for that scope only.
+            assert client.post(f"{META_CONFIG_URL}/chat/reset", headers=h).status_code == 200
+            reset = _meta_maps(client.get(META_CONFIG_URL, headers=h).json())
+            assert reset[0]["chat"] == defaults["chat"]
+            assert "chat" not in reset[1]
+
+            # Persistence in SQLite across a fresh app instance on the same DB.
+            assert client.patch(
+                f"{META_CONFIG_URL}/documents",
+                json={"video_max_upload_mb": 24},
+                headers=h,
+            ).status_code == 200
+            assert client.patch(
+                f"{META_CONFIG_URL}/documents",
+                json={"parameters": {"pdf_max_upload_mb": 12}},
+                headers=h,
+            ).status_code == 200
+
+        app2 = _isolated_app(
+            tmp_path, monkeypatch, echo, db_name=db_name,
+            K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=echo,
+            AI_GATEWAY_MAX_BODY_BYTES=str(64 * 1024 * 1024),
+        )
+        with TestClient(app2, base_url="https://testserver") as c2:
+            h2 = login(c2)
+            persisted = _meta_maps(c2.get(META_CONFIG_URL, headers=h2).json())
+            assert _scope_value(persisted[0]["documents"], "video_max_upload_mb") == 24
+            assert _scope_value(persisted[0]["documents"], "pdf_max_upload_mb") == 12
+
+            # >10 MB video upload passes through both Studio Execute and direct proxy.
+            payload = b"\x00VIDEO" + (b"x" * (11 * 1024 * 1024))
+            user = create_user(c2, h2, "video-upload-user")
+            tok = create_token(c2, h2, user["id"], scopes=["k-ais"])
+            assert c2.get("/studio/schema", headers=auth_header(tok["token"])).json()["meta_config"] == persisted[0]
+            for url, hdrs, data in (
+                (STUDIO_EXECUTE, h2, {"method": "POST", "path": "/k-ais/video/digest"}),
+                ("/k-ais/video/digest", auth_header(tok["token"]), {}),
+            ):
+                r = c2.post(
+                    url, data=data,
+                    files={"file": ("big.mp4", payload, "video/mp4")},
+                    headers=hdrs,
+                )
+                assert r.status_code == 200, (url, r.text)
+                assert r.json()["file_size"] == len(payload)
+                assert r.json()["path"] == "/video/digest"
+
+
+def test_admin_meta_config_invalid_scope_and_payload(gw):
+    headers = login(gw.client)
+    assert gw.client.patch(
+        f"{META_CONFIG_URL}/no-such-scope", json={"max_concurrency": 1}, headers=headers
+    ).status_code in (400, 404)
+    assert gw.client.post(
+        f"{META_CONFIG_URL}/no-such-scope/reset", headers=headers
+    ).status_code in (400, 404)
+    for bad in ([], "scalar", 42):
+        assert gw.client.patch(
+            f"{META_CONFIG_URL}/global", json=bad, headers=headers
+        ).status_code == 400
+    # Out-of-range / non-numeric values must be rejected against schema bounds.
+    for bad in ({"max_concurrency": 0}, {"max_upload_mb": 1e6}, {"temperature": "hot"}):
+        assert gw.client.patch(
+            f"{META_CONFIG_URL}/chat", json=bad, headers=headers
+        ).status_code == 400
+
+
+def test_video_digest_asr_engine_and_scoped_upload_limits(tmp_path, monkeypatch):
+    """Video Digest forwards asr_engine; >10 MB video works while PDF/video caps are enforced."""
+    with _upload_echo_upstream() as echo:
+        app = _isolated_app(
+            tmp_path, monkeypatch, echo, db_name="video-digest-limits.db",
+            K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=echo,
+        )
+        with TestClient(app, base_url="https://testserver") as c:
+            h = login(c)
+            merged = _meta_maps(c.get(META_CONFIG_URL, headers=h).json())[0]
+            assert _scope_value(merged["documents"], "video_max_upload_mb") > 10
+            assert _scope_value(merged["documents"], "pdf_max_upload_mb") > 0
+
+            user = create_user(c, h, "video-digest-user")
+            tok = create_token(c, h, user["id"], scopes=["k-ais"])
+            bearer = auth_header(tok["token"])
+
+            # Video Digest explicitly forwards asr_engine (and defaults to auto).
+            routes = (
+                (STUDIO_EXECUTE, h, {"method": "POST", "path": "/k-ais/video/digest"}),
+                ("/k-ais/video/digest", bearer, {}),
+            )
+            for engine in ("hex", "docling_whisper"):
+                for url, hdrs, data in routes:
+                    r = c.post(
+                        url, data={**data, "asr_engine": engine},
+                        files={"file": ("clip.mp4", b"FAKE-MP4-BYTES", "video/mp4")},
+                        headers=hdrs,
+                    )
+                    assert r.status_code == 200, (url, engine, r.text)
+                    assert r.json()["fields"]["asr_engine"] == engine
+
+            # >10 MB video accepted in Studio Execute and direct proxy.
+            big_video = b"\x00VIDEO" + (b"v" * (11 * 1024 * 1024))
+            for url, hdrs, data in routes:
+                r = c.post(
+                    url, data=data,
+                    files={"file": ("big.mp4", big_video, "video/mp4")},
+                    headers=hdrs,
+                )
+                assert r.status_code == 200, (url, r.text)
+                assert r.json()["file_size"] == len(big_video)
+                if url == STUDIO_EXECUTE:
+                    assert r.json()["fields"]["asr_engine"] == "auto"
+
+            # Scoped PDF upload cap is enforced in Studio (exact file size) and
+            # direct proxy (body cap incl. multipart framing overhead).
+            assert c.patch(
+                f"{META_CONFIG_URL}/documents", json={"pdf_max_upload_mb": 2}, headers=h
+            ).status_code == 200
+            for url, hdrs, data, size_mb in (
+                (STUDIO_EXECUTE, h, {"method": "POST", "path": "/k-ais/pdf/extract"}, 3),
+                ("/k-ais/pdf/extract", bearer, {}, 5),
+            ):
+                r = c.post(
+                    url, data=data,
+                    files={"file": ("big.pdf", b"%PDF-1.7" + (b"p" * (size_mb * 1024 * 1024)), "application/pdf")},
+                    headers=hdrs,
+                )
+                assert r.status_code == 413, (url, r.text)
+
+            # Scoped video upload cap is enforced too (live override, no restart).
+            assert c.patch(
+                f"{META_CONFIG_URL}/documents", json={"video_max_upload_mb": 12}, headers=h
+            ).status_code == 200
+            for url, hdrs, data, size_mb in (
+                (STUDIO_EXECUTE, h, {"method": "POST", "path": "/k-ais/video/digest"}, 13),
+                ("/k-ais/video/digest", bearer, {}, 15),
+            ):
+                r = c.post(
+                    url, data=data,
+                    files={"file": ("too-big.mp4", b"\x00VIDEO" + (b"w" * (size_mb * 1024 * 1024)), "video/mp4")},
+                    headers=hdrs,
+                )
+                assert r.status_code == 413, (url, r.text)
+
+
+def test_studio_v5_js_css_sliders_toggles_and_no_hardcoded_cpu():
+    """Live meta_config sliders, 3 collapsible toggles, and zero hardcoded CPU deployment params."""
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    css = (ROOT / "www" / "studio.css").read_text(encoding="utf-8")
+    app_js = (ROOT / "www" / "app.js").read_text(encoding="utf-8")
+    style_css = (ROOT / "www" / "style.css").read_text(encoding="utf-8")
+
+    # Live metadata sliders: bounds/step/default come from /studio/schema meta_config.
+    assert "function sliderControl(app, scope, paramKeys" in js
+    assert "app.metaParam(scope, ...keys)" in js
+    assert "type: 'range', class: 'st-input st-slider'" in js
+    assert "app.liveUpdaters.push(" in js
+    assert ".st-slider-row" in css and ".st-slider-badge" in css and ".st-slider-scale" in css
+    assert '.st-input[type="range"]' in css
+
+    # Upload badges and dropzone warnings reflect live scopes/limits.
+    assert "function uploadLimitBadge(app, scope, kind" in js
+    assert "app.uploadLimit(scope, kind)" in js
+    assert "EXCEEDS MAX" in js and ".st-dropzone-limit" in css
+
+    # Admin-only Meta-Config accordions edit live limits/bounds with CSRF.
+    assert "function metaConfigSection(app)" in js
+    assert "class: 'st-metacfg'" in js
+    assert "/api/admin/meta-config/${encodeURIComponent(scope)}" in js
+    assert "'X-CSRF-Token'" in js
+    assert ".st-metacfg-summary" in css and ".st-metacfg-grid" in css
+
+    # 3 collapsible toggles: admin sidebar, Studio capability rail, Dev Inspector.
+    assert "class: 'topbar-toggle'" in app_js and "function toggleSidebar()" in app_js
+    assert "loadBool(SIDEBAR_KEY" in app_js
+    assert ".topbar-toggle" in style_css and ".shell.sidebar-collapsed" in style_css
+    assert "toggleRail()" in js and "toggleInspector()" in js
+    assert "class: 'st-toggle st-drawer-toggle rail'" in js
+    assert "class: 'st-toggle st-drawer-toggle insp'" in js
+    assert "loadBool(RAIL_KEY" in js and "loadBool(INSP_KEY" in js
+    assert ".st-toggle" in css and ".st-shell.rail-collapsed" in css
+    assert ".st-shell.inspector-closed" in css
+
+    # Zero hardcoded CPU deployment parameters / forced CPU defaults.
+    assert "nsDevices.includes('cpu')" not in js
+    assert "nsDevices.includes('auto') ? 'auto'" in js
+    for forbidden in (
+        "device: 'cpu'", 'device: "cpu"', "default_device: 'cpu'",
+        "CPU_ONLY", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+    ):
+        assert forbidden not in js, f"hardcoded CPU deployment parameter: {forbidden}"
+
+
+def test_studio_js_video_digest_asr_engine_wiring():
+    """Video Digest exposes live ASR engines and forwards asr_engine in preview."""
+    report = _node_guidance("live")
+    video = report["dynamic"]["videoAsr"]
+    assert [v for v, _ in video["options"]] == ["auto", "hex", "docling_whisper"]
+    assert video["preview"]["path"] == "/k-ais/video/digest"
+    assert video["preview"]["formData"]["asr_engine"] == "hex"
+    assert video["preview"]["formData"]["sampling_mode"] == "fixed"
 

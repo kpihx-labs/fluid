@@ -1,5 +1,23 @@
 /* AI Gateway v2.2 Control Plane — zero-build ES module, DOM-only rendering (XSS-safe). */
 
+const SIDEBAR_KEY = 'ai_gw_sidebar_collapsed';
+function loadBool(key, fallback = false) {
+  try { const v = localStorage.getItem(key); return v === null ? fallback : v === '1'; }
+  catch (_) { return fallback; }
+}
+function saveBool(key, value) {
+  try { localStorage.setItem(key, value ? '1' : '0'); } catch (_) { /* storage blocked */ }
+}
+// Keep fixed drawers and backdrops below the visible top bar(s) so toggles stay usable.
+function syncDrawerTop() {
+  let bottom = 0;
+  for (const bar of document.querySelectorAll('.topbar, .st-topbar')) {
+    const r = bar.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) bottom = Math.max(bottom, r.bottom);
+  }
+  document.documentElement.style.setProperty('--drawer-top', `${Math.round(bottom)}px`);
+}
+
 const TABS = [
   { id: 'overview', label: 'Overview' },
   { id: 'studio', label: 'Studio' },
@@ -24,6 +42,11 @@ const state = {
   feed: [],
   stream: null,
   streamConnected: false,
+  sidebarCollapsed: loadBool(SIDEBAR_KEY, false),
+  sidebarOpen: false,
+  sidebarToggle: null,
+  sidebarBackdrop: null,
+  metaConfig: null,
 };
 
 const root = () => document.getElementById('root');
@@ -240,6 +263,41 @@ function renderLogin(message = '') {
 
 // ------------------------------------------------------------------- shell
 
+function syncSidebar() {
+  syncDrawerTop();
+  const shell = document.querySelector('.shell');
+  if (!shell) return;
+  const drawer = window.innerWidth <= 1024;
+  shell.classList.toggle('sidebar-collapsed', !drawer && state.sidebarCollapsed);
+  shell.classList.toggle('sidebar-open', drawer && state.sidebarOpen);
+  if (state.sidebarBackdrop) state.sidebarBackdrop.classList.toggle('show', drawer && state.sidebarOpen);
+  if (state.sidebarToggle) {
+    const expanded = drawer ? state.sidebarOpen : !state.sidebarCollapsed;
+    state.sidebarToggle.setAttribute('aria-expanded', String(expanded));
+    state.sidebarToggle.setAttribute('aria-label', expanded ? 'Collapse navigation sidebar' : 'Expand navigation sidebar');
+    state.sidebarToggle.title = expanded ? 'Hide sidebar' : 'Show sidebar';
+  }
+  const nav = document.getElementById('admin-sidebar');
+  if (nav) nav.setAttribute('aria-hidden', String(drawer && !state.sidebarOpen));
+}
+
+function toggleSidebar() {
+  if (window.innerWidth <= 1024) state.sidebarOpen = !state.sidebarOpen;
+  else {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    saveBool(SIDEBAR_KEY, state.sidebarCollapsed);
+  }
+  syncSidebar();
+  if (state.sidebarToggle) state.sidebarToggle.focus();
+}
+
+function closeSidebarDrawer() {
+  if (!state.sidebarOpen) return;
+  state.sidebarOpen = false;
+  syncSidebar();
+  if (state.sidebarToggle) state.sidebarToggle.focus();
+}
+
 function renderShell() {
   clear(root());
   const nav = el('div', {}, el('div', { class: 'nav-section', text: 'Navigation' }));
@@ -248,9 +306,28 @@ function renderShell() {
       class: `nav-item ${state.tab === tab.id ? 'active' : ''}`.trim(),
       type: 'button',
       dataset: { tab: tab.id },
-      onclick: () => { state.tab = tab.id; renderShell(); renderTab(); },
+      onclick: () => {
+        state.tab = tab.id;
+        state.sidebarOpen = false;
+        renderShell();
+        renderTab();
+      },
     }, tab.label, el('span', { class: 'nav-count', text: tab.id === 'overview' ? 'LIVE' : '' })));
   }
+
+  const sidebarToggle = el('button', {
+    class: 'topbar-toggle', type: 'button',
+    'aria-controls': 'admin-sidebar', 'aria-expanded': 'true',
+    'aria-label': 'Collapse navigation sidebar',
+    onclick: toggleSidebar,
+  }, '☰', el('span', { text: 'Nav' }));
+  state.sidebarToggle = sidebarToggle;
+
+  const sidebarBackdrop = el('div', {
+    class: 'sidebar-backdrop', 'aria-hidden': 'true',
+    onclick: closeSidebarDrawer,
+  });
+  state.sidebarBackdrop = sidebarBackdrop;
 
   const liveGlyph = el('span', { class: 'st st-muted', text: '○ CONNECTING' });
   const clock = el('span', { class: 'muted', text: '' });
@@ -263,10 +340,13 @@ function renderShell() {
   root().append(
     el('div', { class: 'shell' },
       el('div', { class: 'topbar' },
-        el('div', { class: 'brand' },
-          el('img', { class: 'brand-mark', src: '/static/logo.png', alt: 'AI Gateway' }),
-          el('div', { class: 'brand-name', text: 'AI Gateway' }),
-          el('div', { class: 'brand-tag', text: 'V2' })
+        el('div', { class: 'topbar-left' },
+          sidebarToggle,
+          el('div', { class: 'brand' },
+            el('img', { class: 'brand-mark', src: '/static/logo.png', alt: 'AI Gateway' }),
+            el('div', { class: 'brand-name', text: 'AI Gateway' }),
+            el('div', { class: 'brand-tag', text: 'V2' })
+          )
         ),
         el('div', { class: 'topbar-right' },
           liveGlyph,
@@ -286,14 +366,16 @@ function renderShell() {
           })
         )
       ),
-      el('nav', { class: 'sidebar' },
+      el('nav', { class: 'sidebar', id: 'admin-sidebar' },
         nav,
         el('div', { class: 'sidebar-foot', text: 'SQLITE WAL · SINGLE WRITER' })
       ),
-      el('main', { class: 'main', id: 'main-content' })
+      el('main', { class: 'main', id: 'main-content' }),
+      sidebarBackdrop
     )
   );
   state.liveGlyph = liveGlyph;
+  syncSidebar();
   renderTab();
 }
 
@@ -329,12 +411,23 @@ function panel(title, body, ...headActions) {
   );
 }
 
-function makeTable(headers, rows, emptyText = 'NO DATA') {
+function makeTable(headers, rows, emptyText = 'NO DATA', stack = true) {
   const head = el('tr', {}, headers.map((h) => el('th', { text: h })));
+  for (const row of rows) {
+    if (row instanceof HTMLElement) {
+      let i = 0;
+      for (const cell of row.children) {
+        if (cell instanceof HTMLTableCellElement && !cell.hasAttribute('colspan')) {
+          if (!cell.dataset.label && headers[i]) cell.dataset.label = headers[i];
+          i += 1;
+        }
+      }
+    }
+  }
   const body = el('tbody', {}, rows.length
     ? rows
     : el('tr', { class: 'empty-row' }, el('td', { colspan: headers.length, text: emptyText })));
-  return el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, head), body));
+  return el('div', { class: `table-wrap${stack ? ' stack-mobile' : ''}` }, el('table', {}, el('thead', {}, head), body));
 }
 
 // ---------------------------------------------------------------- overview
@@ -478,7 +571,7 @@ function renderFeed() {
   if (!host) return;
   const rows = state.feed.slice(0, 50).map((r) => el('tr', {},
     el('td', { class: 'mono faint', text: shortTime(r.ts) }),
-    statusGlyph(r.status),
+    el('td', {}, statusGlyph(r.status)),
     el('td', { class: 'mono', text: r.method || '—' }),
     el('td', { class: 'mono', text: r.backend || '—' }),
     el('td', { class: 'mono muted truncate', text: r.model || '—' }),
@@ -534,7 +627,7 @@ function renderUsers() {
     el('td', { class: 'mono faint', text: String(u.id) }),
     el('td', { class: 'mono', text: u.name }),
     el('td', { class: 'mono muted truncate', text: u.note || '—' }),
-    u.status === 'active' ? st('ACTIVE', 'ok') : st('BLOCKED', 'err'),
+    el('td', {}, u.status === 'active' ? st('ACTIVE', 'ok') : st('BLOCKED', 'err')),
     el('td', { class: 'mono muted', text: [u.rpm_limit ? `rpm:${u.rpm_limit}` : '', u.burst_limit ? `burst:${u.burst_limit}` : '', u.concurrency_limit ? `conc:${u.concurrency_limit}` : ''].filter(Boolean).join(' ') || 'default' }),
     el('td', { class: 'mono', text: `${u.active_token_count || 0} / ${u.token_count || 0}` }),
     el('td', { class: 'mono faint', text: shortDateTime(u.created_at) }),
@@ -574,7 +667,7 @@ function renderTokens() {
     el('td', { class: 'mono', text: `${t.rpm_override || 'default'} / ${t.burst_override || 'default'}` }),
     el('td', { class: 'mono', text: num(t.request_count) }),
     el('td', { class: 'mono faint', text: shortDateTime(t.expires_at) }),
-    t.status === 'active' ? st('ACTIVE', 'ok') : t.status === 'blocked' ? st('BLOCKED', 'warn') : st('REVOKED', 'err'),
+    el('td', {}, t.status === 'active' ? st('ACTIVE', 'ok') : t.status === 'blocked' ? st('BLOCKED', 'warn') : st('REVOKED', 'err')),
     el('td', { class: 'btn-row' },
       t.status !== 'blocked' ? el('button', {
         class: 'btn btn-xs btn-warn', type: 'button', text: 'Block',
@@ -976,13 +1069,15 @@ function renderBackends() {
   const m = main();
   clear(m);
   m.append(
-    pageHead('Backends & Settings', 'LIVE BACKEND TOGGLES · GLOBAL QUOTAS · STREAMING LIMITS',
+    pageHead('Backends & Settings', 'LIVE BACKEND TOGGLES · GLOBAL QUOTAS · STUDIO META-CONFIG',
       el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Reload', onclick: () => loadSettings().catch((e) => toast(e.message, 'err')) })
     ),
     el('div', { id: 'backend-toggles' }),
+    el('div', { id: 'meta-config-overview' }),
     el('div', { id: 'settings-form' })
   );
   loadSettings().catch((e) => toast(e.message, 'err'));
+  loadMetaOverview().catch((e) => toast(e.message, 'err'));
 }
 
 async function loadSettings() {
@@ -991,6 +1086,72 @@ async function loadSettings() {
   state.backends = data.backends || [];
   renderBackendToggles();
   renderSettingsForm();
+}
+
+function metaScopeOverridden(overrides, scope) {
+  const o = overrides && overrides[scope];
+  if (!o || typeof o !== 'object') return false;
+  if (o.parameters && typeof o.parameters === 'object' && Object.keys(o.parameters).length) return true;
+  return Object.keys(o).some((k) => k !== 'parameters');
+}
+
+function renderMetaOverview() {
+  const host = document.getElementById('meta-config-overview');
+  if (!host) return;
+  const d = state.metaConfig || {};
+  const cfg = d.meta_config || {};
+  const overrides = d.overrides || {};
+  const scopes = Object.keys(cfg).sort();
+  const overrideCount = scopes.filter((s) => metaScopeOverridden(overrides, s)).length;
+  const rows = scopes.map((scope) => {
+    const sc = cfg[scope] || {};
+    const isOver = metaScopeOverridden(overrides, scope);
+    const limits = [
+      sc.max_upload_mb != null ? badge(`MAX ${sc.max_upload_mb} MB`, 'accent') : null,
+      sc.timeout_sec != null ? badge(`${sc.timeout_sec}s`, 'accent') : null,
+      sc.max_concurrency != null ? badge(`${sc.max_concurrency} CONC`) : null,
+      scope === 'documents'
+        ? badge(`PDF ${sc.pdf_max_upload_mb ?? '—'} MB · VIDEO ${sc.video_max_upload_mb ?? '—'} MB`)
+        : null,
+      isOver ? badge('OVERRIDDEN', 'warn') : badge('DEFAULT', 'ok'),
+    ].filter(Boolean);
+    return el('tr', {},
+      el('td', { class: 'mono nowrap', text: scope }),
+      el('td', {}, el('div', { class: 'btn-row' }, limits)),
+      el('td', {}, el('button', {
+        class: 'btn btn-xs btn-warn', type: 'button', text: 'Reset',
+        disabled: !isOver,
+        onclick: () => resetMetaScope(scope).catch((e) => toast(e.message, 'err')),
+      }))
+    );
+  });
+  clear(host);
+  host.append(panel('Studio Meta-Config · Overview',
+    el('div', { class: 'panel-body' },
+      el('div', { class: 'alert', text: `Live Studio limits and parameter bounds · ${scopes.length} scopes · ${overrideCount} overridden. Edit bounds per capability in the Studio tab (Admin only).` }),
+      makeTable(['Scope', 'Live limits', 'Action'], rows, 'NO META-CONFIG LOADED'),
+      el('div', { class: 'btn-row', style: { 'margin-top': '10px' } },
+        el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Refresh Meta-Config', onclick: () => loadMetaOverview().catch((e) => toast(e.message, 'err')) }),
+        el('button', {
+          class: 'btn btn-xs btn-accent', type: 'button', text: 'Open Studio Meta-Config →',
+          onclick: () => { state.tab = 'studio'; state.sidebarOpen = false; renderShell(); renderTab(); },
+        })
+      )
+    )
+  ));
+}
+
+async function loadMetaOverview() {
+  if (!state.authenticated) return;
+  state.metaConfig = await api('/api/admin/meta-config');
+  renderMetaOverview();
+}
+
+async function resetMetaScope(scope) {
+  await api(`/api/admin/meta-config/${encodeURIComponent(scope)}/reset`, { method: 'POST' });
+  toast(`Meta-config "${scope}" reset to defaults`);
+  await loadMetaOverview();
+  window.dispatchEvent(new CustomEvent('ai-gw-meta-config-changed'));
 }
 
 function renderBackendToggles() {
@@ -1225,6 +1386,18 @@ function disconnectStream() {
 // ------------------------------------------------------------------- boot
 
 async function boot() {
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !modalRoot().childNodes.length) closeSidebarDrawer();
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.topbar')) return;
+    if (e.target.closest('.topbar-toggle')) return;
+    if (state.sidebarOpen) closeSidebarDrawer();
+  });
+  window.addEventListener('resize', syncSidebar);
+  window.addEventListener('ai-gw-meta-config-changed', () => {
+    if (state.tab === 'backends') loadMetaOverview().catch((e) => toast(e.message, 'err'));
+  });
   try {
     const me = await api('/api/admin/me');
     state.csrf = me.csrf || '';

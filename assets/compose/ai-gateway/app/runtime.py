@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -12,6 +14,81 @@ import httpx
 
 from app.auth import DEFAULT_ADMIN_USERNAME, LoginGuard, SessionManager
 from app.db import Database
+
+
+class ResizableSemaphore:
+    """Semaphore whose limit can change live without losing active accounting.
+
+    Lowering the limit never revokes permits already held by in-flight requests;
+    new acquires wait until active holders fall below the new limit. Raising the
+    limit immediately wakes queued waiters.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = max(int(limit), 1)
+        self._active = 0
+        self._waiters: deque[asyncio.Future[bool]] = deque()
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    def locked(self) -> bool:
+        return self._active >= self._limit
+
+    def set_limit(self, limit: int) -> None:
+        self._limit = max(int(limit), 1)
+        self._wake_waiters()
+
+    def _wake_waiters(self) -> None:
+        while self._waiters and self._active < self._limit:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(True)
+                self._active += 1
+
+    async def acquire(self) -> bool:
+        if self._active < self._limit and not self._waiters:
+            self._active += 1
+            return True
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if waiter.done() and not waiter.cancelled():
+                # A permit was granted right before cancellation; hand it on.
+                self._active -= 1
+                self._wake_waiters()
+            else:
+                with suppress(ValueError):
+                    self._waiters.remove(waiter)
+            raise
+        return True
+
+    def release(self) -> None:
+        if self._active <= 0:
+            raise ValueError("Semaphore released too many times")
+        self._active -= 1
+        self._wake_waiters()
+
+
+def request_timeout_kwargs(
+    client: httpx.AsyncClient,
+    timeout_sec: float | None,
+) -> dict[str, Any]:
+    """Per-request httpx timeout kwargs preserving the client's connect/write/pool settings."""
+    if timeout_sec is None:
+        return {}
+    base = client.timeout
+    return {
+        "timeout": httpx.Timeout(
+            connect=base.connect,
+            read=float(timeout_sec),
+            write=base.write,
+            pool=base.pool,
+        )
+    }
 
 
 def safe_upstream_url(url: str) -> str:
@@ -100,7 +177,7 @@ class GatewayState:
     token_limiters: dict[int, TokenBucket] = field(default_factory=dict)
     user_limiters: dict[int, TokenBucket] = field(default_factory=dict)
     user_sems: dict[int, asyncio.Semaphore] = field(default_factory=dict)
-    backend_sems: dict[str, asyncio.Semaphore] = field(default_factory=dict)
+    backend_sems: dict[str, ResizableSemaphore] = field(default_factory=dict)
     backend_ratelimiters: dict[str, TokenBucket] = field(default_factory=dict)
     backend_limiter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     login_guard: LoginGuard = field(default_factory=LoginGuard)
@@ -113,7 +190,13 @@ class GatewayState:
     model_info_cache: dict[str, tuple[float, bool, list[dict[str, Any]]]] = field(default_factory=dict)
     studio_schema_cache: tuple[float, dict[str, Any]] | None = None
 
+    def refresh_settings(self) -> dict[str, Any]:
+        """Reload settings without resetting live limiters or concurrency accounting."""
+        self.settings = self.db.get_settings()
+        return self.settings
+
     def reload_settings(self) -> dict[str, Any]:
+        """Apply general settings changes (resets limiters to new rate/concurrency values)."""
         self.settings = self.db.get_settings()
         self.ip_limiter = TokenBucket(self.settings["ip_rpm"], self.settings["ip_burst"])
         self.token_limiters.clear()
@@ -127,6 +210,18 @@ class GatewayState:
                 read = float(cfg.get("timeout_sec") or self.settings["stream_timeout_sec"])
                 client.timeout = httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0)
         return self.settings
+
+    def _backend_concurrency_limit(self, name: str) -> int:
+        cfg = self.backends.get(name) or {}
+        return max(min(
+            int(self.settings["max_concurrency_per_backend"]),
+            int(cfg.get("max_concurrency") or 8),
+        ), 1)
+
+    def sync_backend_concurrency(self) -> None:
+        """Apply live backend concurrency limits in place, preserving active holders."""
+        for name, sem in self.backend_sems.items():
+            sem.set_limit(self._backend_concurrency_limit(name))
 
     def backend_enabled(self, name: str) -> bool:
         base = self.backends.get(name)
@@ -169,16 +264,11 @@ class GatewayState:
             self.http_clients[key] = client
         return client
 
-    async def get_backend_semaphore(self, name: str) -> asyncio.Semaphore:
+    async def get_backend_semaphore(self, name: str) -> ResizableSemaphore:
         async with self.backend_limiter_lock:
             sem = self.backend_sems.get(name)
             if sem is None:
-                cfg = self.backends[name]
-                limit = min(
-                    int(self.settings["max_concurrency_per_backend"]),
-                    int(cfg.get("max_concurrency", 8)),
-                )
-                sem = asyncio.Semaphore(max(limit, 1))
+                sem = ResizableSemaphore(self._backend_concurrency_limit(name))
                 self.backend_sems[name] = sem
             return sem
 

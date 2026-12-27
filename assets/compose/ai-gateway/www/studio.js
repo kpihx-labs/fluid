@@ -1,11 +1,32 @@
-/* AI Gateway Studio v4 — 100% live-discovered dynamic UI, zero hardcoding.
+/* AI Gateway Studio v5 — 100% live-discovered dynamic UI, zero hardcoding.
  * Every option is fetched from GET /studio/schema (Admin session or Bearer token).
- * Simple by default + collapsible Advanced Parameters accordion on every capability.
+ * Live meta_config drives slider bounds/defaults and upload size limits.
+ * Simple by default + collapsible Advanced Parameters on every capability.
+ * Admin-only Meta-Config accordions edit live bounds (GET/PATCH/POST /api/admin/meta-config).
  * Zero-build ES module. Token simulation uses a session-scoped browser store ONLY.
  * Works standalone at /studio (Bearer token) or embedded as the Admin Dashboard Studio tab.
  */
 
 const TOKEN_KEY = 'ai_gw_studio_bearer';
+const RAIL_KEY = 'ai_gw_studio_rail_collapsed';
+const INSP_KEY = 'ai_gw_studio_inspector_collapsed';
+
+function loadBool(key, fallback = false) {
+  try { const v = localStorage.getItem(key); return v === null ? fallback : v === '1'; }
+  catch (_) { return fallback; }
+}
+function saveBool(key, value) {
+  try { localStorage.setItem(key, value ? '1' : '0'); } catch (_) { /* storage blocked */ }
+}
+// Keep fixed drawers and backdrops below the visible top bar(s) so toggles stay usable.
+function syncDrawerTop() {
+  let bottom = 0;
+  for (const bar of document.querySelectorAll('.topbar, .st-topbar')) {
+    const r = bar.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) bottom = Math.max(bottom, r.bottom);
+  }
+  document.documentElement.style.setProperty('--drawer-top', `${Math.round(bottom)}px`);
+}
 const GROUPS = [
   { id: 'reasoning', label: 'A · Reasoning & Decisions' },
   { id: 'media', label: 'B · Audio & Voice' },
@@ -184,6 +205,252 @@ function setSelectOptions(sel, options, preferred = '') {
   return sel.value;
 }
 
+// ------------------------------------------------------- live meta_config UI
+
+let sliderSeq = 0;
+function formatSliderValue(value, step, unit = '') {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return `—${unit}`;
+  const s = String(step ?? '');
+  const decimals = s.includes('.') ? Math.min(3, s.split('.')[1].length) : 0;
+  const text = decimals ? n.toFixed(decimals) : String(Math.round(n));
+  return `${text}${unit}`;
+}
+
+// Range slider whose bounds/step/default come from live meta_config parameters.
+// Fallbacks are used only before the first schema arrives (zero regression).
+function sliderControl(app, scope, paramKeys, opts = {}) {
+  const keys = Array.isArray(paramKeys) ? paramKeys : [paramKeys];
+  const fb = opts.fallback || {};
+  const fbMin = Number(fb.min ?? 0);
+  const fbMax = Number(fb.max ?? 100);
+  const fbStep = Number(fb.step ?? 1);
+  const fbDef = Number(fb.default ?? fb.value ?? fbMin);
+  const unit = opts.unit || '';
+  const label = opts.label || keys[0];
+  const id = `st-slider-${++sliderSeq}`;
+  const range = el('input', {
+    id, type: 'range', class: 'st-input st-slider',
+    min: String(fbMin), max: String(fbMax), step: String(fbStep), value: String(fbDef),
+  });
+  const valueBadge = el('span', { class: 'st-slider-badge' });
+  const scaleMin = el('span', { text: formatSliderValue(fbMin, fbStep, unit) });
+  const scaleMax = el('span', { text: formatSliderValue(fbMax, fbStep, unit) });
+  const scale = el('div', { class: 'st-slider-scale' }, scaleMin, scaleMax);
+  const node = el('div', { class: 'st-field st-slider-field' },
+    el('label', { for: id, text: label }),
+    el('div', { class: 'st-slider-row' },
+      el('div', { class: 'st-slider-head' },
+        opts.hint ? el('span', { class: 'st-hint', text: opts.hint }) : el('span'),
+        valueBadge
+      ),
+      range,
+      scale
+    )
+  );
+  let userTouched = false;
+  let currentDefault = fbDef;
+  function paint() {
+    const text = formatSliderValue(range.value, range.step || fbStep, unit);
+    valueBadge.textContent = text;
+    range.setAttribute('aria-valuetext', text);
+    range.title = `${label}: ${text} · ${range.min}–${range.max} · default ${formatSliderValue(currentDefault, range.step || fbStep, unit)}`;
+  }
+  function applyBounds() {
+    const meta = app.metaParam(scope, ...keys) || {};
+    const read = (k, fallback) => {
+      const v = Number(meta[k]);
+      return Number.isFinite(v) ? v : fallback;
+    };
+    let min = read('min', fbMin);
+    let max = read('max', fbMax);
+    let step = read('step', fbStep);
+    let def = read('default', fbDef);
+    if (!(max > min)) { max = min + (fbMax > fbMin ? fbMax - fbMin : 1); }
+    if (!(step > 0)) step = Math.max(0.01, (max - min) / 100);
+    def = Math.min(max, Math.max(min, def));
+    const prev = Number(range.value);
+    range.min = String(min);
+    range.max = String(max);
+    range.step = String(step);
+    currentDefault = def;
+    range.value = String(userTouched ? Math.min(max, Math.max(min, Number.isFinite(prev) ? prev : def)) : def);
+    scaleMin.textContent = formatSliderValue(min, step, unit);
+    scaleMax.textContent = formatSliderValue(max, step, unit);
+    paint();
+  }
+  range.addEventListener('input', () => { userTouched = true; paint(); });
+  range.addEventListener('change', () => { userTouched = true; paint(); });
+  applyBounds();
+  return {
+    node, range,
+    value: () => Number(range.value),
+    set: (v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return;
+      userTouched = true;
+      range.value = String(Math.min(Number(range.max), Math.max(Number(range.min), n)));
+      paint();
+    },
+    refresh: applyBounds,
+  };
+}
+
+function formatLimit(n) {
+  const v = Number(n);
+  return Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, '');
+}
+
+function uploadLimitBadge(app, scope, kind = 'file') {
+  const b = badge('', 'accent');
+  const update = () => {
+    const mb = app.uploadLimit(scope, kind);
+    b.textContent = mb != null ? `MAX ${formatLimit(mb)} MB` : 'LIVE UPLOAD LIMIT';
+    b.className = mb != null ? 'st-badge accent' : 'st-badge';
+    b.title = `Live configured upload limit · ${scope}${kind !== 'file' ? ` / ${kind}` : ''}`;
+  };
+  update();
+  app.liveUpdaters.push(update);
+  return b;
+}
+
+// Admin-only per-capability Meta-Config editor (PATCH + POST reset, live refresh).
+const META_PARAMS = {
+  chat: ['temperature', 'max_tokens'],
+  vision: ['image_steps', 'image_cfg'],
+  'audio-id': ['record_duration_sec', 'offset_sec', 'duration_sec'],
+  voice: ['stt_record_duration_sec'],
+  qmd: ['limit', 'min_score'],
+  research: ['search_pages', 'search_limit'],
+  documents: [],
+  global: [],
+};
+const CAP_META_SCOPES = {
+  chat: ['chat', 'global'],
+  systemone: ['systemone', 'global'],
+  'audio-id': ['audio-id', 'global'],
+  voice: ['voice', 'global'],
+  vision: ['vision', 'global'],
+  documents: ['documents', 'global'],
+  detectors: ['detectors', 'global'],
+  research: ['research', 'global'],
+  qmd: ['qmd', 'global'],
+};
+
+function metaConfigSection(app) {
+  if (app.mode !== 'admin') return null;
+  const scopes = CAP_META_SCOPES[app.state.capability] || ['global'];
+  const details = scopes.map((scope) => {
+    const sc = app.metaScope(scope);
+    const directKeys = ['max_upload_mb', 'timeout_sec', 'max_concurrency'];
+    const direct = {};
+    const directGrid = el('div', { class: 'st-metacfg-grid' }, directKeys.map((k) => {
+      const inp = input({ type: 'number', step: '1', min: '1', value: sc.limits?.[k] != null ? String(sc.limits[k]) : (sc[k] != null ? String(sc[k]) : '') });
+      direct[k] = inp;
+      return field(k, inp);
+    }));
+    const liveParams = sc.parameters && typeof sc.parameters === 'object' ? sc.parameters : {};
+    const paramKeys = [...new Set([...(META_PARAMS[scope] || []), ...Object.keys(liveParams)])];
+    const paramDefaults = {};
+    const paramList = el('div', { class: 'st-param-list' }, paramKeys.map((key) => {
+      const p = liveParams[key] || {};
+      const bounds = ['min', 'max', 'step'].filter((b) => p[b] != null).map((b) => `${b} ${p[b]}`).join(' · ');
+      const inp = input({
+        type: 'number', step: p.step != null ? String(p.step) : 'any',
+        min: p.min != null ? String(p.min) : undefined,
+        max: p.max != null ? String(p.max) : undefined,
+        value: p.default != null ? String(p.default) : (sc[key] != null ? String(sc[key]) : ''),
+      });
+      paramDefaults[key] = inp;
+      return el('div', { class: 'st-param-row' },
+        el('div', { class: 'st-inline', style: { 'justify-content': 'space-between' } },
+          el('span', { class: 'st-param-title', style: { margin: '0' }, text: key }),
+          bounds ? el('span', { class: 'st-hint', text: bounds }) : null
+        ),
+        el('div', { class: 'st-param-inputs', style: { 'grid-template-columns': 'minmax(0, 1fr)' } },
+          field('Default / value', inp)
+        )
+      );
+    }));
+    const status = el('div', { class: 'st-status' });
+    const saveBtn = button('Save scope', async () => {
+      const payload = {};
+      for (const [k, inp] of Object.entries(direct)) {
+        if (inp.value.trim() === '') continue;
+        const n = Number(inp.value);
+        if (Number.isFinite(n)) payload[k] = n;
+      }
+      const parameters = {};
+      for (const [key, inp] of Object.entries(paramDefaults)) {
+        if (inp.value.trim() === '') continue;
+        const n = Number(inp.value);
+        if (Number.isFinite(n)) parameters[key] = n;
+      }
+      if (Object.keys(parameters).length) payload.parameters = parameters;
+      saveBtn.disabled = true;
+      status.textContent = `Saving ${scope}…`;
+      try {
+        await app.apiAdmin(`/api/admin/meta-config/${encodeURIComponent(scope)}`, 'PATCH', payload);
+        await app.loadSchema(true);
+        app.refreshMetaConfig();
+        window.dispatchEvent(new CustomEvent('ai-gw-meta-config-changed'));
+        toast(`Meta-config "${scope}" saved & applied live`, 'ok');
+      } catch (err) {
+        status.textContent = err.message;
+        toast(err.message, 'err');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    }, 'sm primary');
+    const resetBtn = button('Reset scope', async () => {
+      resetBtn.disabled = true;
+      status.textContent = `Resetting ${scope}…`;
+      try {
+        await app.apiAdmin(`/api/admin/meta-config/${encodeURIComponent(scope)}/reset`, 'POST');
+        await app.loadSchema(true);
+        app.refreshMetaConfig();
+        window.dispatchEvent(new CustomEvent('ai-gw-meta-config-changed'));
+        toast(`Meta-config "${scope}" reset to defaults`, 'ok');
+      } catch (err) {
+        status.textContent = err.message;
+        toast(err.message, 'err');
+      } finally {
+        resetBtn.disabled = false;
+      }
+    }, 'sm danger');
+    const limits = [
+      sc.max_upload_mb != null ? badge(`MAX ${formatLimit(sc.max_upload_mb)} MB`, 'accent') : null,
+      sc.timeout_sec != null ? badge(`${sc.timeout_sec}s`) : null,
+      sc.max_concurrency != null ? badge(`${sc.max_concurrency} CONC`) : null,
+    ].filter(Boolean);
+    const summary = el('summary', { class: 'st-metacfg-summary' },
+      el('span', { class: 'st-metacfg-caret', text: '▸' }),
+      el('span', { text: `Meta-Config · ${scope}` }),
+      ...limits,
+      badge('ADMIN', 'violet')
+    );
+    return el('details', {
+      class: 'st-metacfg',
+      dataset: { scope },
+    }, summary, el('div', { class: 'st-metacfg-body' },
+      el('div', { class: 'st-card-title', text: 'Direct limits' }),
+      directGrid,
+      paramKeys.length ? el('div', { class: 'st-card-title', text: 'Parameter bounds & defaults' }) : null,
+      paramKeys.length ? paramList : null,
+      el('div', { class: 'st-btn-row' }, saveBtn, resetBtn),
+      status
+    ));
+  });
+  return el('section', { class: 'st-card st-metacfg-card' },
+    el('div', { class: 'st-card-head' },
+      el('span', { class: 'st-card-title', text: 'Meta-Config · Live limits & bounds' }),
+      el('div', { class: 'st-btn-row' }, badge('ADMIN ONLY', 'accent'), badge('LIVE SCHEMA', 'violet'))
+    ),
+    el('div', { class: 'st-hint', style: { 'margin-bottom': '10px' }, text: 'Changes apply immediately to sliders, upload limits and timeouts. Saved in admin meta-config overrides.' }),
+    ...details
+  );
+}
+
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -195,6 +462,8 @@ function el(tag, attrs = {}, ...children) {
       node.className = String(val);
     } else if (key === 'text') {
       node.textContent = String(val);
+    } else if (key === 'dataset') {
+      Object.assign(node.dataset, val);
     } else if (key === 'style' && typeof val === 'object') {
       for (const [k, v] of Object.entries(val)) {
         if (k.startsWith('--')) node.style.setProperty(k, String(v));
@@ -478,12 +747,21 @@ function gauge(name, value, sub = '', warn = false, err = false) {
 
 // ------------------------------------------------------------------ widgets
 
-function dropzoneWidget(accept, hint, onFile) {
+function dropzoneWidget(accept, hint, onFile, app = null, scope = '', kind = 'file') {
   let current = null;
   const hidden = input({ type: 'file', accept, style: { display: 'none' }, onchange: (e) => {
     if (e.target.files && e.target.files[0]) set(e.target.files[0]);
   } });
   const content = el('div', { class: 'st-dropzone-content' });
+  const limitBadge = app && scope ? uploadLimitBadge(app, scope, kind) : null;
+  const limitRow = () => limitBadge
+    ? el('div', { class: 'st-dropzone-limit' }, limitBadge)
+    : null;
+  const defaultContent = () => [
+    el('div', { class: 'st-dropzone-title', text: 'Drop a file here, click to browse, or paste' }),
+    el('div', { class: 'st-dropzone-sub', text: hint }),
+    limitRow(),
+  ];
   const zone = el('div', {
     class: 'st-dropzone', tabindex: '0', role: 'button',
     onclick: () => hidden.click(),
@@ -509,24 +787,31 @@ function dropzoneWidget(accept, hint, onFile) {
 
   function set(file) {
     current = file;
+    const mb = app && scope ? app.uploadLimit(scope, kind) : null;
+    const over = mb != null && file.size > mb * 1024 * 1024;
     clear(content);
     content.append(
       el('div', { class: 'st-dropzone-title', text: file.name || 'Pasted file' }),
-      el('div', { class: 'st-dropzone-sub', text: `${formatBytes(file.size)} · click or drop to replace` })
+      el('div', { class: 'st-dropzone-sub', text: `${formatBytes(file.size)} · click or drop to replace` }),
+      el('div', { class: 'st-dropzone-limit' },
+        limitRow(),
+        over ? badge(`EXCEEDS MAX ${formatLimit(mb)} MB`, 'warn') : null
+      )
     );
     onFile && onFile(file);
   }
   clear(content);
-  content.append(
-    el('div', { class: 'st-dropzone-title', text: 'Drop a file here, click to browse, or paste' }),
-    el('div', { class: 'st-dropzone-sub', text: hint })
-  );
-  return { node: zone, file: () => current, set, reset: () => { current = null; hidden.value = ''; clear(content); content.append(el('div', { class: 'st-dropzone-title', text: 'Drop a file here, click to browse, or paste' }), el('div', { class: 'st-dropzone-sub', text: hint })); } };
+  content.append(...defaultContent());
+  return {
+    node: zone, file: () => current, set,
+    reset: () => { current = null; hidden.value = ''; clear(content); content.append(...defaultContent()); },
+  };
 }
 
 function recorderWidget(app, capId, onFile) {
+  const scope = capId === 'voice' ? 'voice' : 'audio-id';
+  const paramKey = capId === 'voice' ? 'stt_record_duration_sec' : 'record_duration_sec';
   let mode = 'mic';
-  let duration = 8;
   let file = null;
   let recording = false;
   let mediaRecorder = null;
@@ -536,16 +821,21 @@ function recorderWidget(app, capId, onFile) {
   let timerId = null;
   let rafId = null;
   let chunks = [];
-  let countdown = duration;
+  let countdown = 8;
 
   const canvas = el('canvas', { class: 'st-wave', width: 640, height: 96 });
   const countdownEl = el('div', { class: 'st-countdown', text: '' });
   const recBtn = el('button', { type: 'button', class: 'st-rec-btn', text: '●', title: 'Start / stop capture' });
   const statusEl = el('div', { class: 'st-hint', text: 'Ready — choose a capture mode and press record.' });
-  const durationSel = select([['8', '8 seconds'], ['12', '12 seconds']], {
-    class: 'st-select', onchange: (e) => { duration = Number(e.target.value); if (!recording) countdownEl.textContent = ''; },
+  const durationSlider = sliderControl(app, scope, paramKey, {
+    label: capId === 'voice' ? 'STT record duration' : 'Shazam record duration',
+    unit: 's',
+    fallback: { min: 1, max: 30, step: 1, default: 8 },
   });
-  durationSel.style.width = '130px';
+  durationSlider.node.style.flex = '1 1 140px';
+  durationSlider.node.style.maxWidth = '260px';
+  durationSlider.range.addEventListener('input', () => { if (!recording) countdownEl.textContent = ''; });
+  app.liveUpdaters.push(durationSlider.refresh);
   const fileChip = el('div');
 
   const modeBar = el('div', { class: 'st-rec-modes' });
@@ -568,13 +858,20 @@ function recorderWidget(app, capId, onFile) {
     file = f;
     onFile && onFile(f);
     renderChip();
-  });
+  }, app, scope, 'audio');
   const stage = el('div', { class: 'st-rec-stage' });
 
+  const uploadLimit = uploadLimitBadge(app, scope, 'audio');
   function renderChip() {
     clear(fileChip);
+    const mb = app.uploadLimit(scope, 'audio');
+    fileChip.append(el('div', { class: 'st-inline' },
+      uploadLimit,
+      mb != null && file && file.size > mb * 1024 * 1024 ? badge(`EXCEEDS MAX ${formatLimit(mb)} MB`, 'warn') : null
+    ));
     if (file) fileChip.append(el('div', { class: 'st-file-chip' }, `♫ ${file.name || 'capture'} · ${formatBytes(file.size)}`, badge('READY', 'ok')));
   }
+  renderChip();
 
   function drawWave() {
     const ctx = canvas.getContext('2d');
@@ -655,7 +952,7 @@ function recorderWidget(app, capId, onFile) {
       };
       mediaRecorder.start(250);
       recording = true;
-      countdown = duration;
+      countdown = durationSlider.value();
       countdownEl.textContent = `${countdown}s`;
       statusEl.textContent = mode === 'tab' ? 'Capturing tab/system audio…' : 'Listening on live microphone…';
       recBtn.classList.add('recording');
@@ -663,8 +960,9 @@ function recorderWidget(app, capId, onFile) {
       renderStage();
       drawWave();
       const started = Date.now();
+      const captureDuration = durationSlider.value();
       timerId = setInterval(() => {
-        const left = Math.max(0, duration - (Date.now() - started) / 1000);
+        const left = Math.max(0, captureDuration - (Date.now() - started) / 1000);
         countdownEl.textContent = `${Math.ceil(left)}s`;
         if (left <= 0) stop();
       }, 100);
@@ -700,7 +998,7 @@ function recorderWidget(app, capId, onFile) {
       stage.append(
         canvas,
         countdownEl,
-        el('div', { class: 'st-inline' }, recBtn, durationSel),
+        el('div', { class: 'st-inline' }, recBtn, durationSlider.node),
         el('div', { class: 'st-hint', text: mode === 'tab'
           ? 'Desktop Chromium / Firefox: choose a tab or screen and tick "Share tab audio". Video is discarded immediately.'
           : 'Live microphone capture with real-time waveform; auto-stops at the countdown.' })
@@ -747,8 +1045,13 @@ function buildChat(app) {
   const promptIn = textarea({ rows: '3', placeholder: 'Ask anything…' });
   promptIn.value = 'Explain in three short bullets why streaming responses feel faster.';
   const systemIn = textarea({ rows: '2', placeholder: 'Optional system prompt…' });
-  const tempIn = input({ type: 'number', step: '0.1', min: '0', max: '2', value: '0.7' });
-  const maxTokensIn = input({ type: 'number', min: '1', max: '32768', value: '512' });
+  const tempIn = sliderControl(app, 'chat', 'temperature', {
+    label: 'Temperature', fallback: { min: 0, max: 2, step: 0.1, default: 0.7 },
+  });
+  const maxTokensIn = sliderControl(app, 'chat', 'max_tokens', {
+    label: 'Max tokens', fallback: { min: 1, max: 32768, step: 1, default: 512 },
+  });
+  app.liveUpdaters.push(() => { tempIn.refresh(); maxTokensIn.refresh(); });
   const streamIn = el('input', { type: 'checkbox', checked: true });
 
   const PROVIDERS = ['openvino', 'colibri'];
@@ -807,8 +1110,8 @@ function buildChat(app) {
     advanced('Advanced Parameters', 'system prompt · sampling · streaming',
       field('System prompt', systemIn),
       el('div', { class: 'st-form-grid' },
-        field('Temperature', tempIn),
-        field('Max tokens', maxTokensIn)
+        tempIn.node,
+        maxTokensIn.node
       ),
       el('label', { class: 'st-check' }, streamIn, 'Stream SSE chunks (zero buffering)')
     )
@@ -822,8 +1125,8 @@ function buildChat(app) {
         ...(systemIn.value.trim() ? [{ role: 'system', content: systemIn.value.trim() }] : []),
         { role: 'user', content: promptIn.value },
       ],
-      temperature: Number(tempIn.value || 0),
-      max_tokens: Number(maxTokensIn.value || 512),
+      temperature: tempIn.value(),
+      max_tokens: maxTokensIn.value(),
       stream: streamIn.checked,
     };
     const model = modelSel.value || (app.modelsFor(b)[0]?.id || '');
@@ -945,8 +1248,8 @@ function buildChat(app) {
       if (owner && providerSel.value !== owner) { providerSel.value = owner; refreshModels(); }
       if (owner || providerSel.value === 'v1') modelSel.value = p.model;
     }
-    if (p.temperature !== undefined) tempIn.value = String(p.temperature);
-    if (p.max_tokens !== undefined) maxTokensIn.value = String(p.max_tokens);
+    if (p.temperature !== undefined) tempIn.set(p.temperature);
+    if (p.max_tokens !== undefined) maxTokensIn.set(p.max_tokens);
     if (p.stream !== undefined) streamIn.checked = !!p.stream;
   } };
 }
@@ -1157,8 +1460,15 @@ function buildAudioId(app) {
   const modeHint = el('div', { class: 'st-hint' });
   const guideHost = el('div', { class: 'st-guide-host' });
   const defaults = () => app.optionsFor('web', 'audio').defaults || {};
-  const offsetIn = input({ type: 'number', step: '0.1', min: '0', value: String(defaults().offset ?? 0) });
-  const durationIn = input({ type: 'number', step: '1', min: '1', value: String(defaults().duration ?? 12) });
+  const offsetIn = sliderControl(app, 'audio-id', 'offset_sec', {
+    label: 'Offset (s)', unit: 's',
+    fallback: { min: 0, max: 120, step: 0.1, default: Number(defaults().offset ?? 0) },
+  });
+  const durationIn = sliderControl(app, 'audio-id', 'duration_sec', {
+    label: 'Duration (s)', unit: 's',
+    fallback: { min: 1, max: 120, step: 1, default: Number(defaults().duration ?? 12) },
+  });
+  app.liveUpdaters.push(() => { offsetIn.refresh(); durationIn.refresh(); });
 
   function renderModeHint() {
     const modes = app.optionsFor('web', 'audio').modes || [];
@@ -1178,9 +1488,6 @@ function buildAudioId(app) {
   function refreshAll() {
     const modes = app.optionsFor('web', 'audio').modes || [];
     setSelectOptions(modeSel, toOptions(modes, { empty: null }), modeSel.value);
-    const d = defaults();
-    if (d.offset !== undefined && offsetIn.value === '0') offsetIn.value = String(d.offset);
-    if (d.duration !== undefined && durationIn.value === '12') durationIn.value = String(d.duration);
     renderModeHint();
     app.refreshInspector();
   }
@@ -1194,15 +1501,15 @@ function buildAudioId(app) {
     guideHost,
     advanced('Advanced Parameters', 'clip window',
       el('div', { class: 'st-form-grid' },
-        field('Offset (s)', offsetIn),
-        field('Duration (s)', durationIn)
+        offsetIn.node,
+        durationIn.node
       )
     )
   );
 
   const preview = () => ({
     method: 'POST', path: '/web/audio',
-    formData: { mode: modeSel.value, offset: offsetIn.value, duration: durationIn.value },
+    formData: { mode: modeSel.value, offset: String(offsetIn.value()), duration: String(durationIn.value()) },
     file: rec.getFile(), fileField: 'file',
   });
 
@@ -1235,7 +1542,12 @@ function buildAudioId(app) {
     );
   }
   return { node, preview, renderResult, requiresFile: () => true,
-    ensureFile: () => rec.getFile(), fileError: 'Record or upload an audio clip first.' };
+    ensureFile: () => rec.getFile(), fileError: 'Record or upload an audio clip first.',
+    applyRaw: (p) => {
+      if (p.mode) modeSel.value = String(p.mode);
+      if (p.offset !== undefined) offsetIn.set(p.offset);
+      if (p.duration !== undefined) durationIn.set(p.duration);
+    } };
 }
 
 function buildVoice(app) {
@@ -1462,11 +1774,16 @@ function buildVision(app) {
   const negativeIn = input({ placeholder: 'Things to avoid (optional)' });
   const modelSel = select([]);
   const sizeSel = select([]);
-  const stepsIn = input({ type: 'number', value: '20', min: '1', max: '100' });
-  const cfgIn = input({ type: 'number', step: '0.5', value: '7', min: '1', max: '30' });
+  const stepsIn = sliderControl(app, 'vision', 'image_steps', {
+    label: 'Steps', fallback: { min: 1, max: 100, step: 1, default: 20 },
+  });
+  const cfgIn = sliderControl(app, 'vision', 'image_cfg', {
+    label: 'CFG scale', fallback: { min: 1, max: 30, step: 0.5, default: 7 },
+  });
+  app.liveUpdaters.push(() => { stepsIn.refresh(); cfgIn.refresh(); });
   const seedIn = input({ type: 'number', placeholder: 'random' });
 
-  const nobgDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector());
+  const nobgDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector(), app, 'vision', 'image');
   const nobgBackend = select([], { onchange: () => {
     renderNobgGuide();
     renderNobgControls();
@@ -1481,7 +1798,7 @@ function buildVision(app) {
   const nobgTrim = el('input', { type: 'checkbox' });
   const guideHost = el('div', { class: 'st-guide-host' });
   const nobgAdvancedHost = el('div');
-  const ocrDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector());
+  const ocrDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector(), app, 'vision', 'image');
   const ocrBackend = select([]);
   const ocrLang = select([]);
 
@@ -1577,11 +1894,6 @@ function buildVision(app) {
       label: s.label || `${s.width}x${s.height}`,
     }));
     setSelectOptions(sizeSel, toOptions(sizes, { empty: null }), sizeSel.value);
-    if (is.steps) {
-      stepsIn.min = String(is.steps.min ?? 1);
-      stepsIn.max = String(is.steps.max ?? 100);
-      if (!stepsIn.value) stepsIn.value = String(is.steps.default ?? 20);
-    }
     const ns = nobgSchema();
     const nsDevices = ns.devices || [];
     // Auto-first hardware acceleration: let the live backend pick the best
@@ -1635,8 +1947,8 @@ function buildVision(app) {
         galleryHost,
         advanced('Advanced Parameters', 'steps · CFG · seed · negative',
           el('div', { class: 'st-form-grid' },
-            field('Steps', stepsIn),
-            field('CFG scale', cfgIn)
+            stepsIn.node,
+            cfgIn.node
           ),
           field('Seed (optional)', seedIn),
           field('Negative prompt', negativeIn)
@@ -1677,8 +1989,8 @@ function buildVision(app) {
       const [width, height] = size.split('x').map(Number);
       const body = { prompt: promptIn.value };
       if (width && height) { body.width = width; body.height = height; }
-      body.steps = Number(stepsIn.value || imgSchema().steps?.default || 20);
-      body.cfg = Number(cfgIn.value || 7);
+      body.steps = stepsIn.value();
+      body.cfg = cfgIn.value();
       if (modelSel.value) body.model = modelSel.value;
       if (negativeIn.value.trim()) body.negative = negativeIn.value.trim();
       if (seedIn.value.trim()) body.seed = Number(seedIn.value);
@@ -1743,15 +2055,18 @@ function buildDocuments(app) {
   let subtab = 'extract';
   const container = el('div');
   const guideHost = el('div', { class: 'st-guide-host' });
-  const pdfExtractDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · fast, OCR or rich mode');
-  const pdfAuditDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · metadata, fonts and scan detection');
-  const videoDrop = dropzoneWidget('video/*,.mp4,.mkv,.mov,.webm', 'Video file · async 202 job with live polling');
+  const pdfExtractDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · fast, OCR or rich mode', null, app, 'documents', 'pdf');
+  const pdfAuditDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · metadata, fonts and scan detection', null, app, 'documents', 'pdf');
+  const videoDrop = dropzoneWidget('video/*,.mp4,.mkv,.mov,.webm', 'Video file · async 202 job with live polling', null, app, 'documents', 'video');
   const modeChips = chipGroup([], '', () => app.refreshInspector(), (m) => typeof m === 'object' ? `${m.id || m} extraction` : `${m} extraction`);
   const modeHint = el('div', { class: 'st-hint' });
   const pagesIn = input({ placeholder: 'optional, e.g. 1-4' });
   const samplingSel = select([]);
   const ocrKeyframes = el('input', { type: 'checkbox', checked: true });
   const asrSel = select([]);
+  const asrEngineSel = select([], { onchange: () => { renderAsrEngineHint(); renderGuide(); app.refreshInspector(); } });
+  const asrEngineHint = el('div', { class: 'st-hint' });
+  const asrEngineField = field('ASR engine', asrEngineSel);
   const progressHost = el('div');
   let activeJobId = null;
   let cancelJobFn = null;
@@ -1782,11 +2097,30 @@ function buildDocuments(app) {
       guideHost.append(guidanceAccordion(pdfSchema().guidance, { title: 'PDF Audit' }));
     } else {
       const vs = videoSchema();
+      const engineMeta = asrEngineMeta();
       guideHost.append(guidanceAccordion(
-        overlayGuidance(vs.guidance, vs.sampling_mode_metadata?.[samplingSel.value]),
-        { title: `Video Digest · ${samplingSel.value || 'sampling'}` }
+        overlayGuidance(overlayGuidance(vs.guidance, vs.sampling_mode_metadata?.[samplingSel.value]), engineMeta),
+        { title: `Video Digest · ${samplingSel.value || 'sampling'} · ASR ${asrEngineSel.value || 'auto'}` }
       ));
     }
+  }
+  function asrEngineMeta() {
+    const vs = videoSchema();
+    const sources = [vs.asr_engine_metadata, vs.asr_engine, vs.asr_engine?.metadata, vs.asr_engine?.guidance];
+    for (const src of sources) {
+      if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+      const byEngine = src[asrEngineSel.value] || (src.engines && src.engines[asrEngineSel.value]);
+      if (byEngine && typeof byEngine === 'object') return byEngine;
+      if (typeof byEngine === 'string') return { summary: byEngine };
+      if (src.summary || src.description || src.when_to_use || src.limitations || src.tips) return src;
+    }
+    return null;
+  }
+  function renderAsrEngineHint() {
+    const meta = asrEngineMeta() || {};
+    const text = [meta.description || meta.summary || meta.notes, meta.limitations ? `Limitations: ${meta.limitations}` : '', meta.speed_hint]
+      .filter(Boolean).join(' · ');
+    asrEngineHint.textContent = text || 'ASR engine from live k-ais capabilities · auto chooses the best available engine.';
   }
   samplingSel.addEventListener('change', () => { renderGuide(); app.refreshInspector(); });
 
@@ -1802,8 +2136,26 @@ function buildDocuments(app) {
     const asrModels = vs.asr_models || [];
     setSelectOptions(asrSel, toOptions(asrModels, { empty: null }),
       asrSel.value || (asrModels.includes('auto') ? 'auto' : vs.default_asr_model || ''));
+    const engines = Array.isArray(vs.asr_engines) && vs.asr_engines.length
+      ? vs.asr_engines
+      : (Array.isArray(vs.asr_engine?.options) && vs.asr_engine.options.length
+        ? vs.asr_engine.options : ['auto', 'hex', 'docling_whisper']);
+    const engineDefault = String(vs.asr_engine?.default || 'auto');
+    const meta = vs.asr_engine_metadata && typeof vs.asr_engine_metadata === 'object'
+      ? vs.asr_engine_metadata
+      : (vs.asr_engine?.metadata || vs.asr_engine?.engines || vs.asr_engine || {});
+    setSelectOptions(asrEngineSel, toOptions(engines, {
+      empty: null,
+      labelFn: (_item, e) => {
+        const m = meta[e];
+        const label = (m && typeof m === 'object' && (m.label || m.name)) || e;
+        const desc = m && typeof m === 'object' ? (m.description || m.summary || '') : (typeof m === 'string' ? m : '');
+        return desc ? `${label} · ${String(desc).slice(0, 72)}` : label;
+      },
+    }), asrEngineSel.value || (engines.includes(engineDefault) ? engineDefault : (engines.includes('auto') ? 'auto' : engines[0])));
     setSelectOptions(samplingSel, toOptions(vs.sampling_modes || [], { empty: null }), samplingSel.value);
     ocrKeyframes.checked = vs.ocr_keyframes !== false;
+    renderAsrEngineHint();
     renderGuide();
     app.refreshInspector();
   }
@@ -1835,6 +2187,7 @@ function buildDocuments(app) {
           field('Sampling mode', samplingSel),
           field('Whisper ASR model', asrSel)
         ),
+        (asrEngineField.append(asrEngineHint), asrEngineField),
         advanced('Advanced Parameters', 'keyframe OCR',
           el('label', { class: 'st-check' }, ocrKeyframes, 'OCR keyframes')
         ),
@@ -1858,7 +2211,8 @@ function buildDocuments(app) {
     }
     if (subtab === 'audit') return { method: 'POST', path: '/k-ais/pdf/audit', file: pdfAuditDrop.file(), fileField: 'file' };
     return { method: 'POST', path: '/k-ais/video/digest', file: videoDrop.file(), fileField: 'file', formData: {
-      sampling_mode: samplingSel.value, ocr_keyframes: String(ocrKeyframes.checked), asr_model: asrSel.value,
+      sampling_mode: samplingSel.value, ocr_keyframes: String(ocrKeyframes.checked),
+      asr_model: asrSel.value, asr_engine: asrEngineSel.value || 'auto',
     } };
   };
 
@@ -2109,8 +2463,13 @@ function buildResearch(app) {
   const catSel = select([]);
   const langSel = select([]);
   const timeSel = select([]);
-  const limitIn = input({ type: 'number', value: '10', min: '1', max: '50' });
-  const pagesIn = input({ type: 'number', value: '1', min: '1', max: '5' });
+  const limitIn = sliderControl(app, 'research', 'search_limit', {
+    label: 'Limit', fallback: { min: 1, max: 50, step: 1, default: 10 },
+  });
+  const pagesIn = sliderControl(app, 'research', 'search_pages', {
+    label: 'Pages', fallback: { min: 1, max: 5, step: 1, default: 1 },
+  });
+  app.liveUpdaters.push(() => { limitIn.refresh(); pagesIn.refresh(); });
   const enginesIn = input({ placeholder: 'optional engine list' });
   const engineHint = el('div', { class: 'st-hint' });
   const urlIn = input({ placeholder: 'https://example.org/article' });
@@ -2146,8 +2505,6 @@ function buildResearch(app) {
     setSelectOptions(langSel, toOptions(o.languages || [], { empty: '', emptyLabel: 'All languages (auto)' }), langSel.value);
     const timeRanges = (o.time_ranges || []).filter((t) => t !== '');
     setSelectOptions(timeSel, [['', 'Any time (auto)'], ...timeRanges.map((t) => [t, t])], timeSel.value || '');
-    if (!limitIn.value) limitIn.value = String(app.schemaFor('web', 'search').fields?.limit?.default ?? 10);
-    if (!pagesIn.value) pagesIn.value = String(app.schemaFor('web', 'search').fields?.pages?.default ?? 1);
     const top = o.top_engines || [];
     engineHint.textContent = `${o.active_engines_count ?? '?'} active / ${o.total_engines_count ?? '?'} total engines · sample: ${top.slice(0, 6).join(', ')}`;
     renderGuide();
@@ -2204,7 +2561,7 @@ function buildResearch(app) {
         el('div', { class: 'st-form-grid' }, field('Category', catSel), field('Language', langSel)),
         field('Time range', timeSel),
         advanced('Advanced Parameters', 'pages · limit · engines',
-          el('div', { class: 'st-form-grid' }, field('Limit', limitIn), field('Pages', pagesIn)),
+          el('div', { class: 'st-form-grid' }, limitIn.node, pagesIn.node),
           field('Engines (optional)', enginesIn, engineHint.textContent || undefined)
         )
       ));
@@ -2244,7 +2601,7 @@ function buildResearch(app) {
 
   const preview = () => {
     if (subtab === 'search') {
-      const body = { query: qIn.value, limit: Number(limitIn.value || 10), pages: Number(pagesIn.value || 1) };
+      const body = { query: qIn.value, limit: limitIn.value(), pages: pagesIn.value() };
       if (catSel.value) body.categories = catSel.value;
       if (langSel.value) body.lang = langSel.value;
       if (timeSel.value) body.time_range = timeSel.value;
@@ -2327,6 +2684,8 @@ function buildResearch(app) {
     if (p.categories) catSel.value = p.categories;
     if (p.lang) langSel.value = p.lang;
     if (p.time_range !== undefined) timeSel.value = p.time_range;
+    if (p.limit !== undefined) limitIn.set(p.limit);
+    if (p.pages !== undefined) pagesIn.set(p.pages);
     if (p.action && mapOpts().actions?.[p.action]) { mapAction.value = p.action; renderMapFields(); }
     if (p.params && typeof p.params === 'object') {
       if (mapFields.query && p.params.query !== undefined) mapFields.query.value = String(p.params.query);
@@ -2352,8 +2711,13 @@ function buildQmd(app) {
     ['hyde', 'HyDE Expansion (hypothetical answer)'],
   ]);
   const queryInput = input({ placeholder: 'Search your knowledge base…', value: 'tailscale serve ports' });
-  const limitInput = input({ type: 'number', value: '5', min: '1', max: '50' });
-  const minScoreInput = input({ type: 'number', value: '0', min: '0', max: '1', step: '0.05' });
+  const limitInput = sliderControl(app, 'qmd', 'limit', {
+    label: 'Limit', fallback: { min: 1, max: 50, step: 1, default: 5 },
+  });
+  const minScoreInput = sliderControl(app, 'qmd', 'min_score', {
+    label: 'Min score (0–1)', fallback: { min: 0, max: 1, step: 0.05, default: 0 },
+  });
+  app.liveUpdaters.push(() => { limitInput.refresh(); minScoreInput.refresh(); });
   const intentInput = input({ placeholder: 'Optional disambiguation intent…' });
   const rerankCheck = el('input', { type: 'checkbox', checked: true });
 
@@ -2418,7 +2782,7 @@ function buildQmd(app) {
         field('Search mode (QMD CLI parity)', searchMode),
         field('Collections (live-discovered · multi-select)', colChipHost),
         advanced('Advanced Parameters', 'limit · minScore · rerank · intent',
-          el('div', { class: 'st-grid-2' }, field('Limit', limitInput), field('Min score (0–1)', minScoreInput)),
+          el('div', { class: 'st-grid-2' }, limitInput.node, minScoreInput.node),
           field('Intent (optional)', intentInput),
           el('label', { class: 'st-check' }, rerankCheck, 'Enable LLM reranking (hybrid mode)'),
           el('label', { class: 'st-check' }, handshake, 'Send MCP initialize handshake first')
@@ -2498,8 +2862,8 @@ function buildQmd(app) {
         args.searches = [{ type: mode, query: q }];
       }
       if (cols.length) args.collections = cols;
-      if (limitInput.value) args.limit = Number(limitInput.value);
-      if (minScoreInput.value && Number(minScoreInput.value) > 0) args.minScore = Number(minScoreInput.value);
+      if (limitInput.range.value) args.limit = limitInput.value();
+      if (minScoreInput.value() > 0) args.minScore = minScoreInput.value();
       if (intentInput.value.trim()) args.intent = intentInput.value.trim();
     } else if (subtab === 'get') {
       args.file = fileInput.value.trim();
@@ -2597,6 +2961,8 @@ function buildQmd(app) {
   return { node, preview, renderResult, requiresFile: () => false, ensureFile: () => true, onBeforeExecute, applyRaw: (p) => {
     const args = (p.params && p.params.arguments) || {};
     if (args.query) queryInput.value = String(args.query);
+    if (args.limit !== undefined) limitInput.set(args.limit);
+    if (args.minScore !== undefined) minScoreInput.set(args.minScore);
     if (Array.isArray(args.collections)) { selectedCols.clear(); args.collections.forEach((c) => selectedCols.add(String(c))); renderCollectionChips(); }
     if (args.file) fileInput.value = String(args.file);
   } };
@@ -2626,6 +2992,8 @@ class StudioApp {
       capability: 'chat',
       inspectorTab: 'preview',
       inspectorOpen: window.innerWidth > 1240,
+      inspectorCollapsed: loadBool(INSP_KEY, false),
+      railCollapsed: loadBool(RAIL_KEY, false),
       railOpen: false,
       simulation: options.mode === 'standalone' || false,
       schema: { backends: {} },
@@ -2633,8 +3001,11 @@ class StudioApp {
       services: [],
     };
     this.cleanups = [];
+    this.liveUpdaters = [];
     this.onSchemaRefresh = null;
+    this.onMetaSchemaRefresh = null;
     this.onCapabilityChange = null;
+    this.metaHost = null;
     this.instances = {};
     this.abort = null;
     this.cancelled = false;
@@ -2707,6 +3078,65 @@ class StudioApp {
     return !b.enabled ? 'dis' : b.status === 'up' ? 'on' : 'off';
   }
 
+  // ----------------------------------------------------- live meta_config API
+
+  metaConfig() {
+    const raw = this.state.schema && this.state.schema.meta_config;
+    if (!raw || typeof raw !== 'object') return {};
+    if (raw.meta_config && typeof raw.meta_config === 'object') return raw.meta_config;
+    if (raw.scopes && typeof raw.scopes === 'object') return raw.scopes;
+    return raw;
+  }
+
+  metaScope(scope) {
+    const mc = this.metaConfig();
+    return (mc && typeof mc[scope] === 'object' && mc[scope]) || {};
+  }
+
+  metaParam(scope, ...keys) {
+    const params = this.metaScope(scope).parameters || {};
+    for (const key of keys) {
+      if (params[key] && typeof params[key] === 'object') return params[key];
+    }
+    return {};
+  }
+
+  metaNumber(scope, key, fallback) {
+    const v = this.metaScope(scope)[key];
+    const n = Number(v);
+    return v !== undefined && v !== null && Number.isFinite(n) ? n : fallback;
+  }
+
+  uploadLimit(scope, kind = 'file') {
+    const sc = this.metaScope(scope);
+    const global = this.metaScope('global');
+    let value;
+    if (scope === 'documents') {
+      if (kind === 'video') value = sc.video_max_upload_mb ?? sc.max_upload_mb ?? global.max_upload_mb;
+      else if (kind === 'pdf') value = sc.pdf_max_upload_mb ?? sc.max_upload_mb ?? global.max_upload_mb;
+      else value = sc.max_upload_mb ?? global.max_upload_mb;
+    } else {
+      value = sc.max_upload_mb ?? global.max_upload_mb;
+    }
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  // Admin cookie + CSRF mutation helper (only invoked from admin-only UI).
+  async apiAdmin(path, method = 'GET', body = undefined) {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (!['GET', 'HEAD'].includes(method) && this.csrf) headers['X-CSRF-Token'] = this.csrf;
+    const resp = await fetch(path, {
+      method, headers, credentials: 'same-origin',
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await resp.json(); } catch (_) { /* empty body */ }
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+    return data;
+  }
+
   async loadSchema(refresh = false) {
     const headers = {};
     if (this.state.simulation && this.token) headers.Authorization = `Bearer ${this.token}`;
@@ -2719,7 +3149,9 @@ class StudioApp {
         this.state.schema = schema;
         this.state.services = Object.keys(schema.backends || {});
         this.state.catalog.backends = this.state.services.map((name) => ({ name, ...(schema.backends[name] || {}) }));
+        for (const fn of this.liveUpdaters) { try { fn(); } catch (_) { /* ignore */ } }
         if (this.onSchemaRefresh) this.onSchemaRefresh();
+        if (this.onMetaSchemaRefresh) this.onMetaSchemaRefresh();
         this.renderRail();
         this.refreshInspector();
         return schema;
@@ -2737,10 +3169,17 @@ class StudioApp {
     return this.loadSchema(refresh);
   }
 
+  railDrawerActive() { return window.innerWidth <= 920; }
+  inspectorDrawerActive() { return window.innerWidth <= 1240; }
+
   mount() {
     clear(this.container);
+    if (this.mode === 'admin') this.container.classList.add('admin-studio-embed');
     this.shell = el('div', { class: 'st-shell' });
-    this.backdrop = el('div', { class: 'st-backdrop', onclick: () => this.closeDrawers() });
+    this.backdrop = el('div', {
+      class: 'st-backdrop', 'aria-hidden': 'true',
+      onclick: () => this.closeDrawers(),
+    });
     this.container.append(this.shell, this.backdrop);
     this.renderTopbar();
     this.renderRail();
@@ -2749,30 +3188,88 @@ class StudioApp {
     this.syncShellClasses();
     this.loadSchema();
     this.onResize = () => this.syncShellClasses();
+    this.onKeyDown = (e) => {
+      if (e.key === 'Escape' && !document.querySelector('.modal-backdrop')) this.closeDrawers();
+    };
+    // Clicking the exposed top bar while a drawer is open dismisses it (toggles excluded).
+    this.onTopbarClick = (e) => {
+      if (!e.target.closest('.st-topbar, .topbar')) return;
+      if (e.target.closest('.st-toggle, .topbar-toggle')) return;
+      if (this.state.railOpen || this.state.inspectorOpen) this.closeDrawers();
+    };
     window.addEventListener('resize', this.onResize);
+    document.addEventListener('keydown', this.onKeyDown);
+    document.addEventListener('click', this.onTopbarClick);
     this.cleanups.push(() => window.removeEventListener('resize', this.onResize));
+    this.cleanups.push(() => document.removeEventListener('keydown', this.onKeyDown));
+    this.cleanups.push(() => document.removeEventListener('click', this.onTopbarClick));
   }
 
   destroy() {
     this.abortActive();
     for (const fn of this.cleanups) { try { fn(); } catch (_) { /* ignore */ } }
     this.cleanups = [];
+    this.liveUpdaters = [];
   }
 
   syncShellClasses() {
-    const mobile = window.innerWidth <= 920;
-    const drawer = window.innerWidth <= 1240;
-    this.shell.classList.toggle('rail-open', mobile && this.state.railOpen);
-    this.shell.classList.toggle('inspector-open', drawer && this.state.inspectorOpen);
-    this.shell.classList.toggle('inspector-closed', !drawer && !this.state.inspectorOpen);
-    this.backdrop.classList.toggle('show', (mobile && this.state.railOpen) || (drawer && this.state.inspectorOpen));
-    if (this.inspToggle) this.inspToggle.title = this.state.inspectorOpen ? 'Hide Dev Inspector' : 'Show Dev Inspector';
+    syncDrawerTop();
+    const railDrawer = this.railDrawerActive();
+    const inspDrawer = this.inspectorDrawerActive();
+    this.shell.classList.toggle('rail-open', railDrawer && this.state.railOpen);
+    this.shell.classList.toggle('inspector-open', inspDrawer && this.state.inspectorOpen);
+    this.shell.classList.toggle('rail-collapsed', !railDrawer && this.state.railCollapsed);
+    this.shell.classList.toggle('inspector-closed', !inspDrawer && this.state.inspectorCollapsed);
+    this.backdrop.classList.toggle('show', (railDrawer && this.state.railOpen) || (inspDrawer && this.state.inspectorOpen));
+    if (this.railToggle) {
+      const expanded = railDrawer ? this.state.railOpen : !this.state.railCollapsed;
+      this.railToggle.setAttribute('aria-expanded', String(expanded));
+      this.railToggle.setAttribute('aria-label', expanded ? 'Hide Studio capability rail' : 'Show Studio capability rail');
+      this.railToggle.title = expanded ? 'Hide capability rail' : 'Show capability rail';
+    }
+    if (this.inspToggle) {
+      const expanded = inspDrawer ? this.state.inspectorOpen : !this.state.inspectorCollapsed;
+      this.inspToggle.setAttribute('aria-expanded', String(expanded));
+      this.inspToggle.setAttribute('aria-label', expanded ? 'Hide Dev Inspector' : 'Show Dev Inspector');
+      this.inspToggle.title = expanded ? 'Hide Dev Inspector' : 'Show Dev Inspector';
+    }
+    const railEl = this.shell.querySelector('.st-rail');
+    if (railEl) railEl.setAttribute('aria-hidden', String(railDrawer && !this.state.railOpen));
+    const inspEl = this.shell.querySelector('.st-inspector');
+    if (inspEl) inspEl.setAttribute('aria-hidden', String(inspDrawer && !this.state.inspectorOpen));
   }
 
   closeDrawers() {
+    const wasOpen = this.state.railOpen || this.state.inspectorOpen;
     this.state.railOpen = false;
     this.state.inspectorOpen = false;
     this.syncShellClasses();
+    if (wasOpen && this.inspectorDrawerActive()) this.inspToggle && this.inspToggle.focus();
+    else if (wasOpen && this.railDrawerActive()) this.railToggle && this.railToggle.focus();
+  }
+
+  toggleRail() {
+    if (this.railDrawerActive()) {
+      this.state.railOpen = !this.state.railOpen;
+      this.state.inspectorOpen = false;
+    } else {
+      this.state.railCollapsed = !this.state.railCollapsed;
+      saveBool(RAIL_KEY, this.state.railCollapsed);
+    }
+    this.syncShellClasses();
+    if (this.railToggle) this.railToggle.focus();
+  }
+
+  toggleInspector() {
+    if (this.inspectorDrawerActive()) {
+      this.state.inspectorOpen = !this.state.inspectorOpen;
+      this.state.railOpen = false;
+    } else {
+      this.state.inspectorCollapsed = !this.state.inspectorCollapsed;
+      saveBool(INSP_KEY, this.state.inspectorCollapsed);
+    }
+    this.syncShellClasses();
+    if (this.inspToggle) this.inspToggle.focus();
   }
 
   renderTopbar() {
@@ -2792,13 +3289,19 @@ class StudioApp {
     this.modePill = el('span', { class: 'st-mode-pill' });
     this.updateModePill();
 
+    this.railToggle = el('button', {
+      type: 'button', class: 'st-toggle st-drawer-toggle rail',
+      'aria-controls': 'studio-rail', 'aria-expanded': 'true',
+      'aria-label': 'Hide Studio capability rail',
+      onclick: () => this.toggleRail(),
+    }, '☰', el('span', { class: 'label', text: 'Capabilities' }));
+
     this.inspToggle = el('button', {
-      type: 'button', class: 'st-btn sm st-drawer-toggle insp',
-      onclick: () => {
-        this.state.inspectorOpen = !this.state.inspectorOpen;
-        this.syncShellClasses();
-      },
-    }, '⌘ ', el('span', { class: 'label', text: 'Inspector' }));
+      type: 'button', class: 'st-toggle st-drawer-toggle insp',
+      'aria-controls': 'studio-inspector', 'aria-expanded': 'true',
+      'aria-label': 'Hide Dev Inspector',
+      onclick: () => this.toggleInspector(),
+    }, '⌘', el('span', { class: 'label', text: 'Inspector' }));
 
     this.topStopBtn = el('button', {
       type: 'button', class: 'st-btn sm danger st-stop-btn', text: '⏹ Stop',
@@ -2807,12 +3310,12 @@ class StudioApp {
     this.topStopBtn.style.display = 'none';
 
     const top = el('header', { class: 'st-topbar' },
-      button('☰', () => { this.state.railOpen = !this.state.railOpen; this.syncShellClasses(); }, 'sm icon st-drawer-toggle rail'),
+      this.railToggle,
       el('div', { class: 'st-brand' },
         el('img', { src: '/static/logo.png', alt: '' }),
         el('div', {},
-          el('div', { class: 'st-brand-title', text: 'Studio v4' }),
-          el('div', { class: 'st-brand-sub', text: 'LIVE DISCOVERY · AUTO-FIRST · SIMPLE BY DEFAULT' })
+          el('div', { class: 'st-brand-title', text: 'Studio v5' }),
+          el('div', { class: 'st-brand-sub', text: 'LIVE DISCOVERY · LIVE META-CONFIG · SIMPLE BY DEFAULT' })
         )
       ),
       el('div', { class: 'st-topbar-spacer' }),
@@ -2831,6 +3334,7 @@ class StudioApp {
     );
     if (this.shell.firstChild) this.shell.replaceChild(top, this.shell.firstChild);
     else this.shell.append(top);
+    syncDrawerTop();
     this.updateStopUI();
   }
 
@@ -2879,9 +3383,12 @@ class StudioApp {
         }
       }
     };
-    const node = el('aside', { class: 'st-rail' },
+    const node = el('aside', { class: 'st-rail', id: 'studio-rail', 'aria-label': 'Studio capabilities' },
       el('div', { class: 'st-rail-head' },
-        el('div', { class: 'st-rail-title', text: 'CAPABILITIES' }),
+        el('div', { class: 'st-inline', style: { 'justify-content': 'space-between' } },
+          el('div', { class: 'st-rail-title', style: { margin: '0' }, text: 'CAPABILITIES' }),
+          button('×', () => { this.state.railOpen = false; this.syncShellClasses(); this.railToggle && this.railToggle.focus(); }, 'sm ghost st-rail-close')
+        ),
         search
       ),
       scroll,
@@ -2917,6 +3424,8 @@ class StudioApp {
     const meta = this.currentMeta();
     this.resultHost = el('div', { class: 'st-result' });
     this.onSchemaRefresh = null;
+    this.onMetaSchemaRefresh = null;
+    this.liveUpdaters = [];
 
     const runBtn = el('button', { type: 'button', class: 'st-btn primary', text: '▶ Execute' });
     runBtn.onclick = () => this.run();
@@ -2954,6 +3463,9 @@ class StudioApp {
     const syncInspector = () => this.refreshInspector();
     instance.node.addEventListener('input', syncInspector);
     instance.node.addEventListener('change', syncInspector);
+    this.metaHost = el('div');
+    this.onMetaSchemaRefresh = () => this.refreshMetaConfig();
+    if (this.mode === 'admin') this.metaHost.append(metaConfigSection(this));
     const pane = el('main', { class: 'st-human' },
       el('div', { class: 'st-human-inner' },
         hero, gate,
@@ -2972,13 +3484,27 @@ class StudioApp {
             el('span', { class: 'st-hint', text: 'Streams, media and structured results appear here' })
           ),
           this.resultHost
-        )
+        ),
+        this.metaHost
       )
     );
     if (old) this.shell.replaceChild(pane, old);
     else this.shell.append(pane);
     this.updateStopUI();
     this.refreshInspector();
+  }
+
+  refreshMetaConfig() {
+    if (!this.metaHost || this.mode !== 'admin') return;
+    const open = new Set(Array.from(this.metaHost.querySelectorAll('.st-metacfg[open]')).map((d) => d.dataset.scope));
+    clear(this.metaHost);
+    const section = metaConfigSection(this);
+    if (section) {
+      this.metaHost.append(section);
+      for (const d of this.metaHost.querySelectorAll('.st-metacfg')) {
+        if (open.has(d.dataset.scope)) d.open = true;
+      }
+    }
   }
 
   describe(id) {
@@ -3266,11 +3792,20 @@ class StudioApp {
       })
     ));
     const body = el('div', { class: 'st-insp-body' });
-    const node = el('aside', { class: 'st-inspector' },
+    const node = el('aside', { class: 'st-inspector', id: 'studio-inspector', 'aria-label': 'Synced Dev Inspector' },
       el('div', { class: 'st-insp-head' },
         el('div', { class: 'st-insp-title' },
           el('span', { text: 'SYNCED DEV INSPECTOR' }),
-          button('×', () => { this.state.inspectorOpen = false; this.syncShellClasses(); }, 'sm ghost')
+          button('×', {
+            class: 'st-btn sm ghost st-insp-close',
+            'aria-label': 'Close Dev Inspector',
+            onClick: () => {
+              if (this.inspectorDrawerActive()) this.state.inspectorOpen = false;
+              else { this.state.inspectorCollapsed = true; saveBool(INSP_KEY, true); }
+              this.syncShellClasses();
+              if (this.inspToggle) this.inspToggle.focus();
+            },
+          })
         ),
         tabBar
       ),
@@ -3279,6 +3814,7 @@ class StudioApp {
     if (old) this.shell.replaceChild(node, old);
     else this.shell.append(node);
     this.inspectorBody = body;
+    this.syncShellClasses();
     this.refreshInspector();
   }
 

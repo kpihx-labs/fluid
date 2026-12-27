@@ -20,8 +20,12 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from app.db import utc_now
-from app.runtime import GatewayState, safe_upstream_url
+from app.db import (
+    META_CONFIG_DEFAULTS,
+    meta_config_merged,
+    utc_now,
+)
+from app.runtime import GatewayState, request_timeout_kwargs, safe_upstream_url
 
 STUDIO_SCHEMA_VERSION = 4
 STUDIO_SCHEMA_TTL_SEC = 30.0
@@ -100,6 +104,192 @@ STUDIO_CAPABILITIES = [
         "endpoints": ["/qmd/mcp"],
     },
 ]
+
+META_CONFIG_VIDEO_ASR_ENGINES = ("auto", "hex", "docling_whisper")
+META_CONFIG_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+_FORM_SUPPORTS_MAX_PART_SIZE = "max_part_size" in inspect.signature(Request.form).parameters
+
+
+def build_meta_config_registry(
+    gw: GatewayState,
+    base_backend_defaults: dict[str, tuple[float, int]] | None = None,
+) -> dict[str, dict[str, dict[str, dict[str, Any]]]]:
+    """Build the live declarative registry for capability and configured backend scopes.
+
+    Precedence (lowest to highest):
+      1. Declared per-capability defaults in META_CONFIG_DEFAULTS stay verbatim so
+         each capability's declared timeout/concurrency is authoritative and live.
+      2. The ``global`` scope is runtime-bound to stream_timeout_sec and
+         max_concurrency_per_backend (declarations are fallbacks), preserving the
+         legacy global default timeout/concurrency behavior.
+      3. Backend scopes bind to immutable config.yaml defaults when supplied, or
+         the legacy ``cfg.timeout_sec or stream_timeout_sec`` /
+         ``cfg.max_concurrency or max_concurrency_per_backend`` fallbacks.
+      4. Stored overrides applied by meta_config_merged (global override < scope override).
+    """
+    global_declared = META_CONFIG_DEFAULTS["global"]["limits"]
+    stream_timeout = int(gw.settings.get("stream_timeout_sec") or global_declared["timeout_sec"]["default"])
+    max_conc = int(gw.settings.get("max_concurrency_per_backend") or global_declared["max_concurrency"]["default"])
+    registry: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    for scope, entry in META_CONFIG_DEFAULTS.items():
+        limits = {key: dict(spec) for key, spec in (entry.get("limits") or {}).items()}
+        if scope == "global":
+            if "timeout_sec" in limits:
+                limits["timeout_sec"]["default"] = stream_timeout
+            if "max_concurrency" in limits:
+                limits["max_concurrency"]["default"] = max_conc
+        registry[scope] = {
+            "limits": limits,
+            "parameters": {key: dict(spec) for key, spec in (entry.get("parameters") or {}).items()},
+        }
+    for name in sorted(gw.backends):
+        cfg = gw.backends[name]
+        default_timeout, default_conc = (base_backend_defaults or {}).get(
+            name, (float(cfg.get("timeout_sec") or stream_timeout), int(cfg.get("max_concurrency") or max_conc))
+        )
+        if name in registry:
+            if "timeout_sec" in registry[name]["limits"]:
+                registry[name]["limits"]["timeout_sec"]["default"] = float(default_timeout)
+            if "max_concurrency" in registry[name]["limits"]:
+                registry[name]["limits"]["max_concurrency"]["default"] = int(default_conc)
+            continue
+        registry[name] = {
+            "limits": {
+                "max_upload_mb": dict(registry["global"]["limits"]["max_upload_mb"]),
+                "timeout_sec": {
+                    "type": "int", "min": 1, "max": 7200, "step": 1,
+                    "default": float(default_timeout), "unit": "s",
+                },
+                "max_concurrency": {
+                    "type": "int", "min": 1, "max": 1000, "step": 1,
+                    "default": int(default_conc),
+                },
+            },
+            "parameters": {},
+        }
+    return registry
+
+
+def effective_meta_config(
+    gw: GatewayState,
+    meta_registry: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return merged live limits/parameters for every scope."""
+    registry = meta_registry if meta_registry is not None else build_meta_config_registry(gw)
+    return meta_config_merged(registry, gw.db.get_meta_config_overrides())
+
+
+def invalidate_studio_schema(gw: GatewayState) -> None:
+    """Force the next /studio/schema call to rebuild live introspection + meta_config."""
+    gw.studio_schema_cache = None
+
+
+def meta_scope_for_path(raw_path: str) -> str:
+    """Resolve a request path to its capability scope via the agnostic capability map."""
+    path = "/" + str(raw_path or "").split("?", 1)[0].lstrip("/")
+    for cap in STUDIO_CAPABILITIES:
+        for endpoint in cap.get("endpoints") or []:
+            if "{" in endpoint:
+                prefix = endpoint.split("{", 1)[0].rstrip("/")
+                if path == prefix or path.startswith(prefix + "/"):
+                    return cap["id"]
+            elif path == endpoint or path.startswith(endpoint + "/"):
+                return cap["id"]
+    return "global"
+
+
+def _meta_scalar(container: dict[str, Any], key: str, default: Any = None) -> Any:
+    """Read a scalar from a merged meta map (value or bound descriptor)."""
+    val = container.get(key)
+    if isinstance(val, dict):
+        return val.get("value", val.get("default", default))
+    return default if val is None else val
+
+
+def _is_scoped_upload_path(path: str) -> bool:
+    lowered = "/" + str(path or "").split("?", 1)[0].lstrip("/").lower()
+    return any(seg in lowered for seg in (
+        "/video/digest", "/pdf/", "/audio", "/stt", "/tts",
+        "/image", "/nobg", "/ocr", "/detect",
+    ))
+
+
+def upload_file_limit_bytes(
+    meta: dict[str, Any],
+    raw_path: str,
+    *,
+    backend: str = "",
+    overrides: dict[str, Any] | None = None,
+) -> int:
+    """Return the scoped maximum single-file upload size in bytes for a request path."""
+    path = "/" + str(raw_path or "").split("?", 1)[0].lstrip("/").lower()
+    scope = meta_scope_for_path(path)
+    if "/video/digest" in path:
+        docs = meta.get("documents") or {}
+        mb = _meta_scalar(docs.get("parameters") or {}, "video_max_upload_mb")
+        if mb is None:
+            mb = _meta_scalar(docs.get("limits") or {}, "max_upload_mb", 250)
+    elif "/pdf/" in path:
+        docs = meta.get("documents") or {}
+        mb = _meta_scalar(docs.get("parameters") or {}, "pdf_max_upload_mb")
+        if mb is None:
+            mb = _meta_scalar(docs.get("limits") or {}, "max_upload_mb", 50)
+    elif path.endswith("/audio"):
+        mb = _meta_scalar((meta.get("audio-id") or {}).get("limits") or {}, "max_upload_mb", 50)
+    elif path.endswith("/stt") or path.endswith("/tts"):
+        mb = _meta_scalar((meta.get("voice") or {}).get("limits") or {}, "max_upload_mb", 50)
+    elif any(seg in path for seg in ("/image", "/nobg", "/ocr", "/detect")):
+        cap_scope = "detectors" if "/detect" in path and "/detectors" not in path else "vision"
+        mb = _meta_scalar((meta.get(cap_scope) or {}).get("limits") or {}, "max_upload_mb", 25)
+    else:
+        mb = _meta_scalar((meta.get("global") or {}).get("limits") or {}, "max_upload_mb", 10)
+        if scope != "global":
+            scoped_mb = _meta_scalar((meta.get(scope) or {}).get("limits") or {}, "max_upload_mb")
+            if scoped_mb is not None:
+                mb = min(float(mb), float(scoped_mb))
+    backend_override = (((overrides or {}).get(backend) or {}).get("limits") or {}).get("max_upload_mb") if backend else None
+    if backend_override is not None:
+        mb = backend_override
+    return max(int(float(mb) * 1024 * 1024), 1)
+
+
+def effective_max_body_bytes(
+    gw: GatewayState,
+    raw_path: str,
+    content_type: str,
+    meta: dict[str, Any] | None = None,
+    overrides: dict[str, Any] | None = None,
+    backend: str = "",
+) -> int:
+    """Return the effective request body cap, honoring scoped multipart upload limits."""
+    config_cap = int(gw.settings["max_body_bytes"])
+    if "multipart/form-data" not in str(content_type or "").lower():
+        return config_cap
+    merged = meta if meta is not None else effective_meta_config(gw)
+    path = str(raw_path or "").split("?", 1)[0].strip()
+    file_cap = upload_file_limit_bytes(merged, path, backend=backend, overrides=overrides)
+    frame_cap = file_cap + META_CONFIG_MULTIPART_OVERHEAD_BYTES
+    if _is_scoped_upload_path(path):
+        return frame_cap
+    return min(config_cap, frame_cap)
+
+
+def request_timeout_override(
+    overrides: dict[str, Any],
+    scope: str,
+    backend: str = "",
+) -> float | None:
+    """Return an explicit capability/global timeout override (backend override wins)."""
+    backend_val = (((overrides.get(backend) or {}).get("limits") or {}).get("timeout_sec") if backend else None)
+    if backend_val is not None:
+        return float(backend_val)
+    scope_val = ((overrides.get(scope) or {}).get("limits") or {}).get("timeout_sec")
+    if scope_val is not None:
+        return float(scope_val)
+    global_val = ((overrides.get("global") or {}).get("limits") or {}).get("timeout_sec")
+    if global_val is not None:
+        return float(global_val)
+    return None
 
 
 def _clean_headers(candidate: Any, hop_by_hop: set[str] | frozenset[str]) -> dict[str, str]:
@@ -254,6 +444,7 @@ async def forward_to_upstream(
     hop_by_hop: set[str] | frozenset[str],
     err,
     t0: float,
+    timeout_sec: float | None = None,
 ) -> Response:
     """Forward with ordered upstream failover and zero-buffering response streaming."""
     urls = gw.backend_urls(backend)
@@ -284,6 +475,7 @@ async def forward_to_upstream(
             "method": method,
             "url": target_path,
             "headers": fwd_headers,
+            **request_timeout_kwargs(client, timeout_sec),
         }
         if files:
             kwargs["files"] = files
@@ -381,6 +573,22 @@ async def forward_to_upstream(
     )
 
 
+class _PayloadTooLarge(Exception):
+    """Raised when a bounded request-body receive exceeds its ceiling."""
+
+
+async def _receive_bounded(request: Request, cap: int) -> bytes:
+    """Consume the request body in bounded chunks, refusing anything over ``cap``."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > cap:
+            raise _PayloadTooLarge
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def execute_studio_request(
     request: Request,
     gw: GatewayState,
@@ -388,12 +596,23 @@ async def execute_studio_request(
     hop_by_hop: set[str] | frozenset[str],
     fetch_catalog,
     err,
+    meta_registry: dict[str, Any] | None = None,
 ) -> Response:
     """Parse JSON or multipart Studio execute envelope and proxy to the resolved backend."""
     t0 = time.monotonic()
+    registry = meta_registry if meta_registry is not None else build_meta_config_registry(gw)
+    overrides = gw.db.get_meta_config_overrides()
+    meta = meta_config_merged(registry, overrides)
     max_body = int(gw.settings["max_body_bytes"])
+    # Pre-parse ceiling covers the largest scoped upload so >10 MB media is not
+    # refused before the target capability is known; exact checks follow below.
+    highest_upload = max(
+        int(float((entry.get("limits") or {}).get("max_upload_mb", 10)) * 1024 * 1024)
+        for entry in meta.values()
+    )
+    coarse_cap = max(max_body, highest_upload + META_CONFIG_MULTIPART_OVERHEAD_BYTES)
     cl = request.headers.get("content-length")
-    if cl and cl.isdigit() and int(cl) > max_body:
+    if cl and cl.isdigit() and int(cl) > coarse_cap:
         return err("Payload too large", 413)
 
     content_type = request.headers.get("content-type", "").lower()
@@ -406,10 +625,25 @@ async def execute_studio_request(
     extra_headers: dict[str, str] = {}
     json_body: Any = None
     query = ""
+    multipart_raw: bytes | None = None
 
     if "multipart/form-data" in content_type:
         try:
-            form = await request.form()
+            multipart_raw = await _receive_bounded(request, coarse_cap)
+        except _PayloadTooLarge:
+            return err("Payload too large", 413)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return err("Invalid multipart/form-data body", 400)
+        # Replay the bounded bytes into Starlette's form parser so chunked bodies
+        # and Content-Length-less extended multipart envelopes behave identically.
+        request._body = multipart_raw
+        form_kwargs = {"max_part_size": coarse_cap} if _FORM_SUPPORTS_MAX_PART_SIZE else {}
+        try:
+            form = await request.form(**form_kwargs)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             return err("Invalid multipart/form-data body", 400)
         method = str(form.get("method") or "POST").upper()
@@ -445,6 +679,12 @@ async def execute_studio_request(
                 upstream_ct = "application/json"
         elif files or form_data:
             data = form_data or None
+        if str(raw_path).split("?", 1)[0].rstrip("/").endswith("/video/digest"):
+            # Video Digest requires an explicit ASR engine; default to auto.
+            form_data.setdefault("asr_engine", "auto")
+            if not str(form_data.get("asr_engine") or "").strip():
+                form_data["asr_engine"] = "auto"
+            data = form_data
     elif "application/json" in content_type or not content_type:
         try:
             payload = await request.json()
@@ -470,8 +710,18 @@ async def execute_studio_request(
         method = str(request.query_params.get("method") or "POST").upper()
         raw_path = str(request.query_params.get("path") or "").strip()
 
-    if len(body_bytes) > max_body:
+    effective_body_cap = effective_max_body_bytes(gw, raw_path, content_type, meta, overrides)
+    # The complete extended multipart envelope (all files + all non-control
+    # fields + framing) must fit the classified aggregate scoped cap, which
+    # already includes ordinary multipart overhead.
+    if multipart_raw is not None and len(multipart_raw) > effective_body_cap:
         return err("Payload too large", 413)
+    if len(body_bytes) > effective_body_cap:
+        return err("Payload too large", 413)
+    if files:
+        file_cap = upload_file_limit_bytes(meta, raw_path, overrides=overrides)
+        if any(len(item[1]) > file_cap for _key, item in files):
+            return err("Payload too large", 413)
     if method not in PROXY_METHODS:
         return err(f"Unsupported method '{method}'", 400)
     if query and "?" not in raw_path:
@@ -490,6 +740,16 @@ async def execute_studio_request(
         })
         return resp
     backend, target_path = resolved
+    if multipart_raw is not None:
+        backend_body_cap = effective_max_body_bytes(
+            gw, raw_path, content_type, meta, overrides, backend=backend,
+        )
+        if len(multipart_raw) > backend_body_cap:
+            return err("Payload too large", 413)
+    if files:
+        backend_cap = upload_file_limit_bytes(meta, raw_path, backend=backend, overrides=overrides)
+        if any(len(item[1]) > backend_cap for _key, item in files):
+            return err("Payload too large", 413)
     if await request.is_disconnected():
         raise asyncio.CancelledError
 
@@ -498,6 +758,9 @@ async def execute_studio_request(
         body_bytes=body_bytes, content_type=upstream_ct,
         files=files, data=data, extra_headers=extra_headers,
         hop_by_hop=hop_by_hop, err=err, t0=t0,
+        timeout_sec=request_timeout_override(
+            overrides, meta_scope_for_path(raw_path), backend,
+        ),
     )
 
 
@@ -936,12 +1199,44 @@ INTROSPECTORS = {
 }
 
 
-async def build_studio_schema(gw: GatewayState, *, refresh: bool = False) -> tuple[dict[str, Any], bool]:
+def _apply_video_asr_schema_fallback(payload: dict[str, Any]) -> dict[str, Any]:
+    """Ensure Video Digest advertises auto/hex/docling_whisper ASR engines."""
+    backends = payload.get("backends")
+    k_ais = backends.get("k-ais") if isinstance(backends, dict) else None
+    schema = k_ais.get("schema") if isinstance(k_ais, dict) else None
+    video = schema.get("video") if isinstance(schema, dict) else None
+    if not isinstance(video, dict):
+        return payload
+    models = video.get("asr_models")
+    clean = [str(m) for m in models if isinstance(m, str) and m.strip()] if isinstance(models, list) else []
+    for engine in META_CONFIG_VIDEO_ASR_ENGINES:
+        if engine not in clean:
+            clean.append(engine)
+    updated = dict(video)
+    updated["asr_models"] = clean
+    updated.setdefault("default_asr_model", "auto")
+    updated["asr_engines"] = list(META_CONFIG_VIDEO_ASR_ENGINES)
+    engine_spec = dict(video.get("asr_engine")) if isinstance(video.get("asr_engine"), dict) else {}
+    engine_spec.setdefault("default", "auto")
+    engine_spec.setdefault("options", list(META_CONFIG_VIDEO_ASR_ENGINES))
+    updated["asr_engine"] = engine_spec
+    schema["video"] = updated
+    return payload
+
+
+async def build_studio_schema(
+    gw: GatewayState,
+    *,
+    refresh: bool = False,
+    meta_registry: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Build (or return cached) live dynamic UI schema across all enabled backends."""
     now = time.monotonic()
     cached = gw.studio_schema_cache
     if not refresh and cached and now - cached[0] < STUDIO_SCHEMA_TTL_SEC:
-        return cached[1], True
+        payload = _apply_video_asr_schema_fallback(cached[1])
+        payload["meta_config"] = effective_meta_config(gw, meta_registry)
+        return payload, True
     names = [
         name for name in sorted(gw.backends)
         if gw.backend_enabled(name) and gw.backend_urls(name)
@@ -987,7 +1282,9 @@ async def build_studio_schema(gw: GatewayState, *, refresh: bool = False) -> tup
         "ttl_sec": STUDIO_SCHEMA_TTL_SEC,
         "backends": backends,
         "capabilities": STUDIO_CAPABILITIES,
+        "meta_config": effective_meta_config(gw, meta_registry),
     }
+    _apply_video_asr_schema_fallback(payload)
     gw.studio_schema_cache = (now, payload)
     return payload, False
 

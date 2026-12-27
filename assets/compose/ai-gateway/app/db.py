@@ -38,6 +38,114 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "backends_enabled": "{}",
 }
 
+# Declarative Studio v5 meta-configuration registry.
+# Every scope exposes direct limit fields and a nested parameter map; each field
+# declares its type, min, max, step and default for live validation and UI schema.
+# Backend scopes are added dynamically from gateway config without hardcoded hosts.
+META_CONFIG_DEFAULTS: dict[str, dict[str, dict[str, dict[str, Any]]]] = {
+    "global": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 10, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 600, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {},
+    },
+    "chat": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 10, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 600, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {
+            "temperature": {"type": "number", "min": 0, "max": 2, "step": 0.05, "default": 0.7},
+            "max_tokens": {"type": "int", "min": 32, "max": 8192, "step": 32, "default": 512},
+        },
+    },
+    "systemone": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 10, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 120, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {},
+    },
+    "audio-id": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 50, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 120, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {
+            "record_duration_sec": {"type": "int", "min": 3, "max": 30, "step": 1, "default": 12, "unit": "s"},
+            "offset_sec": {"type": "int", "min": 0, "max": 600, "step": 1, "default": 0, "unit": "s"},
+            "duration_sec": {"type": "int", "min": 3, "max": 30, "step": 1, "default": 12, "unit": "s"},
+        },
+    },
+    "voice": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 50, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 600, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {
+            "stt_record_duration_sec": {"type": "int", "min": 3, "max": 60, "step": 1, "default": 15, "unit": "s"},
+        },
+    },
+    "vision": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 25, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 600, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {
+            "image_steps": {"type": "int", "min": 1, "max": 50, "step": 1, "default": 20},
+            "image_cfg": {"type": "number", "min": 1, "max": 20, "step": 0.5, "default": 7},
+        },
+    },
+    "documents": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 250, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 600, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {
+            "pdf_max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 50, "unit": "MB"},
+            "video_max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 250, "unit": "MB"},
+        },
+    },
+    "detectors": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 25, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 300, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {},
+    },
+    "research": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 10, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 120, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {
+            "search_pages": {"type": "int", "min": 1, "max": 10, "step": 1, "default": 1},
+            "search_limit": {"type": "int", "min": 1, "max": 50, "step": 1, "default": 10},
+        },
+    },
+    "qmd": {
+        "limits": {
+            "max_upload_mb": {"type": "number", "min": 1, "max": 1024, "step": 1, "default": 10, "unit": "MB"},
+            "timeout_sec": {"type": "int", "min": 1, "max": 7200, "step": 1, "default": 120, "unit": "s"},
+            "max_concurrency": {"type": "int", "min": 1, "max": 1000, "step": 1, "default": 8},
+        },
+        "parameters": {
+            "limit": {"type": "int", "min": 1, "max": 50, "step": 1, "default": 5},
+            "min_score": {"type": "number", "min": 0, "max": 1, "step": 0.05, "default": 0},
+        },
+    },
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,6 +202,13 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS meta_config_overrides (
+    scope TEXT PRIMARY KEY,
+    limits_json TEXT NOT NULL DEFAULT '{}',
+    parameters_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -139,6 +254,145 @@ def _iso_or_none(value: Any, field: str) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def meta_config_defaults(registry: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Return the plain default values map for a declarative registry."""
+    return {
+        scope: {
+            section: {key: spec["default"] for key, spec in entry.get(section, {}).items()}
+            for section in ("limits", "parameters")
+        }
+        for scope, entry in registry.items()
+    }
+
+
+def meta_config_schema(registry: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Return public field metadata (type/min/max/step/default) for every scope."""
+    return {
+        scope: {
+            section: {key: dict(spec) for key, spec in entry.get(section, {}).items()}
+            for section in ("limits", "parameters")
+        }
+        for scope, entry in registry.items()
+    }
+
+
+def meta_config_merged(
+    registry: dict[str, Any],
+    overrides: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Merge global defaults, scope defaults, global overrides and scope overrides.
+
+    Each scope exposes direct limit values, a nested ``limits`` map, effective
+    scalar parameter values under ``limits``, and a ``parameters`` map of live
+    ``min``/``max``/``step``/``default`` bound descriptors for UI sliders.
+    """
+    defaults = meta_config_defaults(registry)
+    global_override = overrides.get("global") or {}
+    out: dict[str, dict[str, Any]] = {}
+    for scope, values in defaults.items():
+        merged: dict[str, dict[str, Any]] = {"limits": {}, "parameters": {}}
+        for section in ("limits", "parameters"):
+            row = dict(values.get(section) or {})
+            # A global override applies to any scope exposing that field.
+            for key, val in (global_override.get(section) or {}).items():
+                if key in row:
+                    row[key] = val
+            for key, val in ((overrides.get(scope) or {}).get(section) or {}).items():
+                if key in row:
+                    row[key] = val
+            merged[section] = row
+        param_specs: dict[str, dict[str, Any]] = {}
+        for key, spec in (registry.get(scope, {}).get("parameters") or {}).items():
+            item = dict(spec)
+            if key in merged["parameters"]:
+                item["default"] = merged["parameters"][key]
+                item["value"] = merged["parameters"][key]
+            param_specs[key] = item
+        # Direct limits at scope level plus parameter values under limits keep
+        # the scope object usable both as a flat limit map and a scalar reader.
+        limits = dict(merged["limits"])
+        for key, spec in param_specs.items():
+            limits[key] = spec.get("default")
+        merged["limits"] = limits
+        merged["parameters"] = param_specs
+        for key, val in limits.items():
+            merged[key] = val
+        out[scope] = merged
+    return out
+
+
+def _validate_meta_value(value: Any, spec: dict[str, Any], field: str) -> int | float:
+    """Validate one numeric meta-config field against its declarative spec."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field} must be a number")
+    if isinstance(value, (int, float)):
+        num = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            num = float(value.strip())
+        except ValueError:
+            raise ValueError(f"{field} must be a number") from None
+    else:
+        raise ValueError(f"{field} must be a number")
+    if isinstance(num, float) and (num != num or num in (float("inf"), float("-inf"))):
+        raise ValueError(f"{field} must be finite")
+    low, high = float(spec["min"]), float(spec["max"])
+    if float(num) < low or float(num) > high:
+        raise ValueError(f"{field} must be between {spec['min']} and {spec['max']}")
+    if spec.get("type") == "int":
+        if float(num) != int(num):
+            raise ValueError(f"{field} must be an integer")
+        return int(num)
+    return int(num) if isinstance(num, int) else float(num)
+
+
+def _normalize_meta_patch(
+    scope: str,
+    payload: Any,
+    registry: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Normalize and validate a partial scope object into limits/parameters maps."""
+    if not isinstance(payload, dict):
+        raise ValueError("meta-config payload must be an object")
+    entry = registry.get(scope)
+    if entry is None:
+        raise ValueError(f"Unknown meta-config scope: {scope}")
+    specs = {section: entry.get(section) or {} for section in ("limits", "parameters")}
+    clean: dict[str, dict[str, Any]] = {"limits": {}, "parameters": {}}
+
+    def put(key: str, val: Any, section: str | None = None) -> None:
+        if section is None:
+            section = "limits" if key in specs["limits"] else (
+                "parameters" if key in specs["parameters"] else None
+            )
+        if section is None or key not in specs[section]:
+            raise ValueError(f"Unknown meta-config field: {scope}.{key}")
+        clean[section][key] = _validate_meta_value(val, specs[section][key], f"{scope}.{section}.{key}")
+
+    direct: dict[str, Any] = {}
+    for key, val in payload.items():
+        if key == "limits":
+            if not isinstance(val, dict):
+                raise ValueError("limits must be an object")
+        elif key == "parameters":
+            if not isinstance(val, dict):
+                raise ValueError("parameters must be an object")
+        else:
+            direct[key] = val
+    for key, val in direct.items():
+        put(key, val)
+    for key, val in (payload.get("limits") or {}).items():
+        put(key, val, "limits")
+    for key, val in (payload.get("parameters") or {}).items():
+        put(key, val, "parameters")
+    if existing:
+        for section in ("limits", "parameters"):
+            merged_section = dict((existing.get(section) or {}), **clean[section])
+            clean[section] = merged_section
+    return clean
 
 
 class Database:
@@ -222,6 +476,85 @@ class Database:
                     list(updates.items()),
                 )
         return self.get_settings()
+
+    # ------------------------------------------------------------ meta-config
+
+    def get_meta_config_overrides(self) -> dict[str, dict[str, Any]]:
+        """Return stored per-scope overrides (only explicitly set fields)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT scope, limits_json, parameters_json FROM meta_config_overrides"
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            out[row["scope"]] = {
+                "limits": _json_loads(row["limits_json"], {}),
+                "parameters": _json_loads(row["parameters_json"], {}),
+            }
+        return out
+
+    def get_meta_config_bundle(self, registry: dict[str, Any]) -> dict[str, Any]:
+        """Return the full GET /api/admin/meta-config contract payload."""
+        overrides = self.get_meta_config_overrides()
+        return {
+            "meta_config": meta_config_merged(registry, overrides),
+            "overrides": overrides,
+            "defaults": meta_config_merged(registry, {}),
+            "schema": meta_config_schema(registry),
+            "scopes": sorted(registry),
+        }
+
+    def patch_meta_config(
+        self,
+        scope: str,
+        payload: Any,
+        registry: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Validate and atomically apply a partial scope override, returning the full bundle."""
+        if scope not in registry:
+            raise ValueError(f"Unknown meta-config scope: {scope}")
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT limits_json, parameters_json FROM meta_config_overrides WHERE scope = ?",
+                    (scope,),
+                ).fetchone()
+                existing = {
+                    "limits": _json_loads(row["limits_json"], {}),
+                    "parameters": _json_loads(row["parameters_json"], {}),
+                } if row else None
+                clean = _normalize_meta_patch(scope, payload, registry, existing)
+                conn.execute(
+                    "INSERT INTO meta_config_overrides (scope, limits_json, parameters_json, updated_at) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(scope) DO UPDATE SET "
+                    "limits_json=excluded.limits_json, parameters_json=excluded.parameters_json, "
+                    "updated_at=excluded.updated_at",
+                    (
+                        scope,
+                        json.dumps(clean["limits"], separators=(",", ":")),
+                        json.dumps(clean["parameters"], separators=(",", ":")),
+                        utc_now(),
+                    ),
+                )
+            except Exception:
+                conn.rollback()
+                raise
+        return self.get_meta_config_bundle(registry)
+
+    def reset_meta_config(self, scope: str, registry: dict[str, Any]) -> dict[str, Any]:
+        """Atomically delete all overrides for one scope, returning the full bundle."""
+        if scope not in registry:
+            raise ValueError(f"Unknown meta-config scope: {scope}")
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM meta_config_overrides WHERE scope = ?", (scope,))
+            except Exception:
+                conn.rollback()
+                raise
+        return self.get_meta_config_bundle(registry)
 
     # --------------------------------------------------------------------- users
 
