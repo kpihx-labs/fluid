@@ -1363,7 +1363,11 @@ function buildVision(app) {
       if (!stepsIn.value) stepsIn.value = String(is.steps.default ?? 20);
     }
     const ns = nobgSchema();
-    setSelectOptions(nobgDevice, toOptions(ns.devices || [], { empty: null }), nobgDevice.value || ns.default_device || '');
+    const nsDevices = ns.devices || [];
+    // 'auto' can pick an unavailable accelerator and crash the upstream CLI;
+    // prefer the live-discovered CPU device for a deterministic default.
+    const nsDefault = nsDevices.includes('cpu') ? 'cpu' : (ns.default_device || nsDevices[0] || '');
+    setSelectOptions(nobgDevice, toOptions(nsDevices, { empty: null }), nobgDevice.value || nsDefault);
     const os = ocrSchema();
     setSelectOptions(ocrLang, toOptions([...(os.languages || []), ...(os.combos || [])], { empty: null }), ocrLang.value || os.default_lang || '');
     const ocrTools = (app.backend('k-ais').tools?.ocr) || {};

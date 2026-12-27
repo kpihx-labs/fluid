@@ -1149,4 +1149,6 @@ def test_studio_execute_file_gates_and_ensure_file_regression():
     assert runner["rawEditorOnFileCap"] == {"calls": 1, "toasts": []}
     assert runner["legacyTrueSentinel"] == {"calls": 1, "toasts": []}
     assert runner["legacyNoRequiresFile"] == {"calls": 1, "toasts": []}
+    # Upstream rmbg CLI crashes with device=auto; prefer live-discovered CPU.
+    assert "nsDevices.includes('cpu')" in (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
 
