@@ -776,9 +776,12 @@ def register_routes(app, DB, Admin):
                 pass
 
     @app.websocket("/websockify")
-    async def proxy_fmdn_websockify(ws: WebSocket):
-        await _proxy_fmdn_ws(ws, "websockify")
-
+    @app.websocket("/vnc/websockify")
     @app.websocket("/api/admin/bridges/fmdn/websockify")
-    async def proxy_fmdn_websockify_prefixed(ws: WebSocket):
-        await _proxy_fmdn_ws(ws, "websockify")
+    async def proxy_fmdn_websockify(ws: WebSocket):
+        await _proxy_fmdn_ws(ws, "vnc/websockify")
+
+    @app.websocket("/ws/{path:path}")
+    @app.websocket("/api/admin/bridges/fmdn/ws/{path:path}")
+    async def proxy_fmdn_ws_events(ws: WebSocket, path: str):
+        await _proxy_fmdn_ws(ws, f"ws/{path}")
