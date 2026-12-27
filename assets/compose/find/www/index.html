@@ -72,6 +72,10 @@
       </nav>
       <div id="management"></div>
     </dialog>
+    <dialog id="bridge-modal" class="panel manage" style="width:min(96vw,960px);height:min(88dvh,760px);padding:12px" aria-label="Integrated bridge">
+      <div class="heading"><h2 id="bridge-title">FMD Ring &amp; Control</h2><button id="bridge-close" aria-label="Close bridge">×</button></div>
+      <iframe id="bridge-frame" style="width:100%;height:calc(100% - 48px);border:1px solid var(--line);border-radius:8px;background:#0d141b"></iframe>
+    </dialog>
   </main>
   <div id="notice" role="status" aria-live="polite" hidden></div>
 </body>

@@ -413,7 +413,9 @@ function selectDevice(id) {
   });
   lost.id = 'lost-mode';
   actions.append(button('Ring Device', () => queue('ring', {duration_s: Number(duration.value)}), 'primary'),
-    duration, button('Locate Now', () => queue('locate_now')), lost, message,
+    duration,
+    ...(device.category === 'phone' ? [button('Ring via FMD', () => openBridge('FMD · Ring & Locate', '/fmd/'))] : []),
+    button('Locate Now', () => queue('locate_now')), lost, message,
     button('Lock notice', () => queue('lock_notice', {message: message.value})),
     button('Cancel pending', () => queue('cancel')));
   const commands = element('ul', '', 'command-list');
@@ -789,6 +791,17 @@ $('logout').addEventListener('click', async () => {
 $('fleet-toggle').addEventListener('click', () => toggleFleet());
 $('fit').addEventListener('click', fitDevices);
 $('layer').addEventListener('change', applyLayer);
+function openBridge(title, url) {
+  $('bridge-title').textContent = title;
+  $('bridge-frame').src = url;
+  $('bridge-modal').showModal();
+}
+
+$('bridge-close').addEventListener('click', () => {
+  $('bridge-frame').src = 'about:blank';
+  $('bridge-modal').close();
+});
+$('bridge-modal').addEventListener('close', () => { $('bridge-frame').src = 'about:blank'; });
 $('manage-open').addEventListener('click', () => { $('manage').showModal(); showManagement(managementTab); });
 $('manage-close').addEventListener('click', () => $('manage').close());
 $('manage').addEventListener('close', () => { managementVersion++; $('management').replaceChildren(); });
