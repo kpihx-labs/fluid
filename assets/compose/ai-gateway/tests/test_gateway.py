@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("AI_GATEWAY_CONFIG", str(ROOT / "config.yaml"))
 os.environ.setdefault("AI_GATEWAY_DB_PATH", str(Path(tempfile.gettempdir()) / "ai_gateway_import.db"))
 
-from app.auth import hash_password, verify_password  # noqa: E402
+from app.auth import hash_password, verify_password, verify_username  # noqa: E402
 from app.main import create_app  # noqa: E402
 
 ADMIN_PASSWORD = "correct-horse-battery-staple"
@@ -94,13 +94,34 @@ def upstream():
         thread.join(timeout=2)
 
 
+ADMIN_USERNAME = "operator"
+
+
+def _isolated_app(tmp_path, monkeypatch, upstream, *, config_path=None, db_name="isolated.db", **env):
+    """Create a fresh app with explicit env/config overrides (no shared state)."""
+    monkeypatch.setenv("AI_GATEWAY_DB_PATH", str(tmp_path / db_name))
+    monkeypatch.setenv("AI_GATEWAY_CONFIG", str(config_path or (ROOT / "config.yaml")))
+    monkeypatch.setenv("AI_GATEWAY_WWW_DIR", str(ROOT / "www"))
+    monkeypatch.setenv("AI_GATEWAY_ADMIN_PASSWORD_HASH", hash_password(ADMIN_PASSWORD, iterations=1000))
+    monkeypatch.setenv("AI_GATEWAY_SESSION_SECRET", SESSION_SECRET)
+    monkeypatch.setenv("OPENVINO_ENABLED", "true")
+    monkeypatch.setenv("OPENVINO_UPSTREAM_URL", upstream)
+    monkeypatch.setenv("AI_GATEWAY_IP_RPM", "1000")
+    monkeypatch.setenv("AI_GATEWAY_IP_BURST", "1000")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return create_app()
+
+
 @pytest.fixture
 def gw(tmp_path, monkeypatch, upstream):
     monkeypatch.setenv("AI_GATEWAY_DB_PATH", str(tmp_path / "ai_gateway.db"))
     monkeypatch.setenv("AI_GATEWAY_CONFIG", str(ROOT / "config.yaml"))
     monkeypatch.setenv("AI_GATEWAY_WWW_DIR", str(ROOT / "www"))
     monkeypatch.setenv("AI_GATEWAY_ADMIN_PASSWORD_HASH", hash_password(ADMIN_PASSWORD, iterations=1000))
+    monkeypatch.setenv("AI_GATEWAY_ADMIN_USERNAME", ADMIN_USERNAME)
     monkeypatch.setenv("AI_GATEWAY_SESSION_SECRET", SESSION_SECRET)
+    monkeypatch.setenv("AI_GATEWAY_LOCKOUT_ENABLED", "false")
     monkeypatch.setenv("OPENVINO_ENABLED", "true")
     monkeypatch.setenv("OPENVINO_UPSTREAM_URL", upstream)
     monkeypatch.setenv("COLIBRI_ENABLED", "true")
@@ -119,10 +140,10 @@ def gw(tmp_path, monkeypatch, upstream):
         yield SimpleNamespace(client=client, app=app, gw=app.state.gw, db=app.state.gw.db)
 
 
-def login(client: TestClient, ip: str = "10.0.0.1", password: str = ADMIN_PASSWORD):
+def login(client: TestClient, ip: str = "10.0.0.1", password: str = ADMIN_PASSWORD, username: str = ADMIN_USERNAME):
     resp = client.post(
         "/api/admin/login",
-        json={"password": password},
+        json={"username": username, "password": password},
         headers={"X-Forwarded-For": ip},
     )
     assert resp.status_code == 200, resp.text
@@ -181,47 +202,57 @@ def test_zero_default_tokens_and_schema(gw):
 
 def test_password_hash_cli_and_verify(gw):
     h = hash_password("s3cret-pass", iterations=1000)
-    assert h.startswith("pbkdf2_sha256$1000$")
+    assert h.startswith("pbkdf2_sha256:1000:")
+    assert "$" not in h
+    assert len(h.split(":")) == 4
     assert verify_password("s3cret-pass", h)
     assert not verify_password("wrong", h)
     assert not verify_password("s3cret-pass", "")
 
-    # scrypt format compatibility
+    # Legacy '$' pbkdf2_sha256 hashes remain accepted.
+    legacy = h.replace(":", "$")
+    assert "$" in legacy
+    assert verify_password("s3cret-pass", legacy)
+    assert not verify_password("wrong", legacy)
+
+    # scrypt format compatibility (both ':' and legacy '$')
     import hashlib
     salt = b"0123456789abcdef"
     digest = hashlib.scrypt(b"scrypt-pass", salt=salt, n=1024, r=8, p=1, dklen=32)
     scrypt_hash = f"scrypt$1024$8$1${salt.hex()}${digest.hex()}"
     assert verify_password("scrypt-pass", scrypt_hash)
+    assert verify_password("scrypt-pass", scrypt_hash.replace("$", ":"))
     assert not verify_password("nope", scrypt_hash)
+
+    assert verify_username(ADMIN_USERNAME, ADMIN_USERNAME)
+    assert not verify_username("admin", ADMIN_USERNAME)
+    assert not verify_username("ünicode", ADMIN_USERNAME)
 
     proc = subprocess.run(
         [sys.executable, "-m", "app.hash_password", "cli-pass"],
         cwd=ROOT, capture_output=True, text=True, check=True,
     )
     cli_hash = proc.stdout.strip()
+    assert cli_hash.startswith("pbkdf2_sha256:600000:")
+    assert "$" not in cli_hash
     assert verify_password("cli-pass", cli_hash)
     assert not verify_password("other", cli_hash)
 
 
 # ----------------------------------------------------- admin auth / CSRF
 
-def test_admin_login_csrf_and_lockout(gw):
+def test_admin_login_and_csrf(gw):
     client = gw.client
     for path in ("/api/admin/me", "/api/admin/overview", "/api/admin/users",
                  "/api/admin/tokens", "/api/admin/logs", "/api/admin/settings"):
         assert client.get(path).status_code == 401
 
-    attacker_ip = "198.51.100.10"
-    for i in range(5):
-        r = client.post("/api/admin/login", json={"password": "bad"}, headers={"X-Forwarded-For": attacker_ip})
-        assert r.status_code == (429 if i == 4 else 401)
-    locked = client.post("/api/admin/login", json={"password": ADMIN_PASSWORD}, headers={"X-Forwarded-For": attacker_ip})
-    assert locked.status_code == 429
-    assert int(locked.headers["Retry-After"]) >= 290
-
-    # Lockout is per IP; another IP can still log in.
-    resp = client.post("/api/admin/login", json={"password": ADMIN_PASSWORD}, headers={"X-Forwarded-For": "198.51.100.11"})
-    assert resp.status_code == 200
+    resp = client.post(
+        "/api/admin/login",
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+        headers={"X-Forwarded-For": "198.51.100.11"},
+    )
+    assert resp.status_code == 200, resp.text
     csrf = resp.json()["csrf"]
     assert resp.json()["ok"] is True
     assert "ag_session" in resp.cookies
@@ -255,13 +286,170 @@ def test_admin_login_csrf_and_lockout(gw):
     assert client.get("/api/admin/me", headers=base_headers).status_code == 401
 
     # Verify signed cookie flags on a fresh login response via Set-Cookie headers.
-    raw = client.post("/api/admin/login", json={"password": ADMIN_PASSWORD}, headers=base_headers)
+    raw = client.post(
+        "/api/admin/login",
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+        headers=base_headers,
+    )
+    assert raw.status_code == 200
     cookies = raw.headers.get_list("set-cookie")
     session_cookie = next(c for c in cookies if c.startswith("ag_session="))
     assert "httponly" in session_cookie.lower()
     assert "secure" in session_cookie.lower()
     assert "samesite=strict" in session_cookie.lower()
     assert "ag_csrf=" in "\n".join(cookies)
+
+
+def test_username_honeypot_rejects_admin_and_accepts_configured(gw):
+    client = gw.client
+    ip = "198.51.100.20"
+    # The UI pre-fills 'admin' as a honeypot: even with the right password it fails.
+    for payload in (
+        {"username": "admin", "password": ADMIN_PASSWORD},
+        {"username": "", "password": ADMIN_PASSWORD},
+        {"password": ADMIN_PASSWORD},
+        {"username": ADMIN_USERNAME, "password": "wrong"},
+    ):
+        r = client.post("/api/admin/login", json=payload, headers={"X-Forwarded-For": ip})
+        assert r.status_code == 401, r.text
+
+    ok = client.post(
+        "/api/admin/login",
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+        headers={"X-Forwarded-For": ip},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["ok"] is True
+
+
+def test_admin_username_env_default_and_override(tmp_path, monkeypatch, upstream):
+    monkeypatch.delenv("AI_GATEWAY_ADMIN_USERNAME", raising=False)
+    default_app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="default-user.db",
+        AI_GATEWAY_LOCKOUT_ENABLED="false",
+    )
+    assert default_app.state.gw.admin_username == "operator"
+
+    custom_app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="custom-user.db",
+        AI_GATEWAY_ADMIN_USERNAME="custom-operator",
+        AI_GATEWAY_LOCKOUT_ENABLED="false",
+    )
+    assert custom_app.state.gw.admin_username == "custom-operator"
+    with TestClient(custom_app, base_url="https://testserver") as client:
+        for uname in ("admin", "operator", ""):
+            r = client.post(
+                "/api/admin/login",
+                json={"username": uname, "password": ADMIN_PASSWORD},
+                headers={"X-Forwarded-For": "198.51.100.22"},
+            )
+            assert r.status_code == 401, r.text
+        ok = client.post(
+            "/api/admin/login",
+            json={"username": "custom-operator", "password": ADMIN_PASSWORD},
+            headers={"X-Forwarded-For": "198.51.100.22"},
+        )
+        assert ok.status_code == 200, ok.text
+
+
+def test_lockout_disabled_by_default(gw):
+    assert gw.gw.login_guard.enabled is False
+    client = gw.client
+    ip = "198.51.100.10"
+    for _ in range(8):
+        r = client.post(
+            "/api/admin/login",
+            json={"username": ADMIN_USERNAME, "password": "bad"},
+            headers={"X-Forwarded-For": ip},
+        )
+        assert r.status_code == 401, r.text
+    assert gw.gw.login_guard.lock_remaining(ip) == 0
+    ok = client.post(
+        "/api/admin/login",
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+        headers={"X-Forwarded-For": ip},
+    )
+    assert ok.status_code == 200, ok.text
+
+
+def test_lockout_enabled_via_env(tmp_path, monkeypatch, upstream):
+    app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="lockout-env.db",
+        AI_GATEWAY_LOCKOUT_ENABLED="true",
+        AI_GATEWAY_LOCKOUT_SECONDS="60",
+        AI_GATEWAY_LOCKOUT_MAX_ATTEMPTS="3",
+    )
+    assert app.state.gw.login_guard.enabled is True
+    with TestClient(app, base_url="https://testserver") as client:
+        ip = "198.51.100.30"
+        for i in range(3):
+            r = client.post(
+                "/api/admin/login",
+                json={"username": ADMIN_USERNAME, "password": "bad"},
+                headers={"X-Forwarded-For": ip},
+            )
+            assert r.status_code == (429 if i == 2 else 401), r.text
+        locked = client.post(
+            "/api/admin/login",
+            json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+            headers={"X-Forwarded-For": ip},
+        )
+        assert locked.status_code == 429
+        assert int(locked.headers["Retry-After"]) >= 59
+        # Lockout is per IP; another IP can still log in.
+        other = client.post(
+            "/api/admin/login",
+            json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+            headers={"X-Forwarded-For": "198.51.100.31"},
+        )
+        assert other.status_code == 200, other.text
+
+
+def test_lockout_enabled_via_config_yaml(tmp_path, monkeypatch, upstream):
+    cfg = tmp_path / "auth-config.yaml"
+    cfg.write_text(
+        "auth:\n"
+        "  lockout_enabled: true\n"
+        "  lockout_seconds: 42\n"
+        "  lockout_max_attempts: 2\n"
+        "limits:\n"
+        "  ip_rpm: 1000\n"
+        "  ip_burst: 1000\n",
+        encoding="utf-8",
+    )
+    app = _isolated_app(
+        tmp_path, monkeypatch, upstream, config_path=cfg, db_name="lockout-cfg.db",
+        AI_GATEWAY_LOCKOUT_ENABLED="false",
+    )
+    assert app.state.gw.login_guard.enabled is True
+    assert app.state.gw.login_guard.lockout_sec == 42
+    assert app.state.gw.login_guard.max_fails == 2
+    with TestClient(app, base_url="https://testserver") as client:
+        ip = "198.51.100.40"
+        r = client.post(
+            "/api/admin/login",
+            json={"username": ADMIN_USERNAME, "password": "bad"},
+            headers={"X-Forwarded-For": ip},
+        )
+        assert r.status_code == 401
+        r = client.post(
+            "/api/admin/login",
+            json={"username": ADMIN_USERNAME, "password": "bad"},
+            headers={"X-Forwarded-For": ip},
+        )
+        assert r.status_code == 429
+        assert int(r.headers["Retry-After"]) >= 41
+
+
+def test_ui_logo_favicon_and_honeypot_wiring(gw):
+    idx = (ROOT / "www" / "index.html").read_text(encoding="utf-8")
+    assert 'rel="icon"' in idx and 'href="/static/logo.png"' in idx
+    js = (ROOT / "www" / "app.js").read_text(encoding="utf-8")
+    assert "value: 'admin'" in js
+    assert "body: { username: user.value, password: pass.value }" in js
+    assert js.count("src: '/static/logo.png'") >= 2
+    css = (ROOT / "www" / "style.css").read_text(encoding="utf-8")
+    assert ".login-mark" in css and ".brand-mark" in css and "object-fit: contain" in css
 
 
 # ------------------------------------------------ user/token lifecycle

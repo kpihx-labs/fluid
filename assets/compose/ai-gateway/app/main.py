@@ -25,11 +25,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.auth import (
     CSRF_COOKIE,
+    DEFAULT_ADMIN_USERNAME,
+    LOCKOUT_SEC,
+    MAX_LOGIN_FAILS,
     SESSION_COOKIE,
     SESSION_TTL_SEC,
     LoginGuard,
     SessionManager,
     verify_password,
+    verify_username,
 )
 from app.db import Database, utc_now
 from app.runtime import GatewayState
@@ -207,17 +211,43 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     secret = os.getenv("AI_GATEWAY_SESSION_SECRET", "").strip()
     session = SessionManager(secret) if len(secret) >= 16 else None
     admin_hash = os.getenv("AI_GATEWAY_ADMIN_PASSWORD_HASH", "").strip() or None
+    admin_username = (
+        os.getenv("AI_GATEWAY_ADMIN_USERNAME", "").strip() or DEFAULT_ADMIN_USERNAME
+    )
     secure_cookies = not _bool(os.getenv("AI_GATEWAY_INSECURE_COOKIES"), False)
+
+    auth_cfg = config.get("auth") or {}
+    lockout_enabled = _bool(
+        auth_cfg.get("lockout_enabled")
+        if "lockout_enabled" in auth_cfg
+        else os.getenv("AI_GATEWAY_LOCKOUT_ENABLED"),
+        False,
+    )
+    lockout_seconds = int(
+        auth_cfg.get("lockout_seconds")
+        or os.getenv("AI_GATEWAY_LOCKOUT_SECONDS")
+        or LOCKOUT_SEC
+    )
+    lockout_max_attempts = int(
+        auth_cfg.get("lockout_max_attempts")
+        or os.getenv("AI_GATEWAY_LOCKOUT_MAX_ATTEMPTS")
+        or MAX_LOGIN_FAILS
+    )
 
     gw = GatewayState(
         db=db,
         config=config,
         backends=backends,
         admin_password_hash=admin_hash,
+        admin_username=admin_username,
         session=session,
         secure_cookies=secure_cookies,
         www_dir=os.getenv("AI_GATEWAY_WWW_DIR", "/app/www"),
-        login_guard=LoginGuard(),
+        login_guard=LoginGuard(
+            max_fails=lockout_max_attempts,
+            lockout_sec=lockout_seconds,
+            enabled=lockout_enabled,
+        ),
     )
     gw.reload_settings()
 
@@ -329,10 +359,14 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         if lock:
             return _err(f"Too many failed logins; try again in {lock}s", 429, lock)
         body = await _json_body(request)
+        username = body.get("username")
         password = body.get("password")
         if not isinstance(password, str):
             password = ""
-        if not verify_password(password, gw.admin_password_hash):
+        # Always run password verification to keep username/password failures uniform.
+        username_ok = verify_username(username, gw.admin_username)
+        password_ok = verify_password(password, gw.admin_password_hash)
+        if not (username_ok and password_ok):
             lock = gw.login_guard.record_failure(ip)
             if lock:
                 return _err(f"Too many failed logins; try again in {lock}s", 429, lock)

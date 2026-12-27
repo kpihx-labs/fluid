@@ -1,4 +1,10 @@
 # AI Gateway v2 configuration — 100% agnostic, all origins/secrets injected via .env
+# Auth / brute-force protection (disabled by default; toggle via env/config)
+auth:
+  lockout_enabled: ${AI_GATEWAY_LOCKOUT_ENABLED:-false}
+  lockout_seconds: ${AI_GATEWAY_LOCKOUT_SECONDS:-300}
+  lockout_max_attempts: ${AI_GATEWAY_LOCKOUT_MAX_ATTEMPTS:-5}
+
 # Limits below seed the SQLite settings table once on a fresh volume; thereafter
 # they are managed live via the admin dashboard (Backends & Settings).
 limits:

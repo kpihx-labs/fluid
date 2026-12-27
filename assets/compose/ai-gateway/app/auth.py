@@ -16,7 +16,8 @@ from typing import Any
 SESSION_COOKIE = "ag_session"
 CSRF_COOKIE = "ag_csrf"
 SESSION_TTL_SEC = 12 * 3600
-PBKDF2_ITERATIONS = 310_000
+PBKDF2_ITERATIONS = 600_000
+DEFAULT_ADMIN_USERNAME = "operator"
 MAX_LOGIN_FAILS = 5
 LOCKOUT_SEC = 300
 
@@ -31,21 +32,29 @@ def _b64url_decode(text: str) -> bytes:
 
 
 def hash_password(password: str, iterations: int = PBKDF2_ITERATIONS) -> str:
-    """Return a self-describing pbkdf2_sha256 password hash string."""
+    """Return a colon-separated pbkdf2_sha256 hash (zero '$' for compose/.env)."""
     if not isinstance(password, str) or not password:
         raise ValueError("password must be a non-empty string")
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), salt, iterations, dklen=32
     )
-    return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
+    return f"pbkdf2_sha256:{iterations}:{salt.hex()}:{digest.hex()}"
+
+
+def verify_username(username: Any, expected: str | None) -> bool:
+    """Constant-time comparison of the admin username honeypot field."""
+    if not isinstance(username, str) or not isinstance(expected, str) or not expected:
+        return False
+    return hmac.compare_digest(username.encode("utf-8"), expected.encode("utf-8"))
 
 
 def verify_password(password: str, stored: str | None) -> bool:
-    """Constant-time verification of pbkdf2_sha256 or scrypt password hashes."""
+    """Constant-time verification of ':' or legacy '$' pbkdf2_sha256/scrypt hashes."""
     if not stored or not isinstance(password, str):
         return False
-    parts = str(stored).strip().split("$")
+    # Legacy hashes used '$' as separator; normalize so both formats verify.
+    parts = str(stored).strip().replace("$", ":").split(":")
     try:
         if parts[0] == "pbkdf2_sha256" and len(parts) == 4:
             iterations = int(parts[1])
@@ -122,14 +131,22 @@ class _LoginState:
 
 
 class LoginGuard:
-    """Per-IP brute-force lockout: 5 failures -> 5 minutes blocked."""
+    """Optional per-IP brute-force lockout (5 failures -> 5 min when enabled)."""
 
-    def __init__(self, max_fails: int = MAX_LOGIN_FAILS, lockout_sec: int = LOCKOUT_SEC) -> None:
-        self.max_fails = max_fails
-        self.lockout_sec = lockout_sec
+    def __init__(
+        self,
+        max_fails: int = MAX_LOGIN_FAILS,
+        lockout_sec: int = LOCKOUT_SEC,
+        enabled: bool = False,
+    ) -> None:
+        self.max_fails = max(1, int(max_fails))
+        self.lockout_sec = max(1, int(lockout_sec))
+        self.enabled = bool(enabled)
         self._states: dict[str, _LoginState] = {}
 
     def lock_remaining(self, ip: str) -> int:
+        if not self.enabled:
+            return 0
         state = self._states.get(ip)
         if not state:
             return 0
@@ -141,6 +158,8 @@ class LoginGuard:
         return 0
 
     def record_failure(self, ip: str) -> int:
+        if not self.enabled:
+            return 0
         now = time.monotonic()
         state = self._states.setdefault(ip, _LoginState(first_fail=now))
         if state.locked_until and state.locked_until <= now:

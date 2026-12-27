@@ -1,5 +1,8 @@
 """CLI helper to generate an admin password hash for AI_GATEWAY_ADMIN_PASSWORD_HASH.
 
+Output uses colon-separated fields (pbkdf2_sha256:<iterations>:<salt>:<hash>)
+with zero '$' characters so Docker Compose / .env interpolation never mangles it.
+
 Usage:
     python -m app.hash_password
     python -m app.hash_password 'my-strong-password'

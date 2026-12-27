@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from app.auth import LoginGuard, SessionManager
+from app.auth import DEFAULT_ADMIN_USERNAME, LoginGuard, SessionManager
 from app.db import Database
 
 
@@ -78,7 +78,8 @@ class GatewayState:
     config: dict[str, Any]
     backends: dict[str, dict[str, Any]]
     admin_password_hash: str | None
-    session: SessionManager | None
+    admin_username: str = DEFAULT_ADMIN_USERNAME
+    session: SessionManager | None = None
     secure_cookies: bool = True
     www_dir: str = "/app/www"
     settings: dict[str, Any] = field(default_factory=dict)

@@ -170,7 +170,8 @@ function submitForm(handler) {
 
 function renderLogin(message = '') {
   state.authenticated = false;
-  const pass = input({ type: 'password', name: 'password', autocomplete: 'current-password', placeholder: '••••••••••••', required: true, autofocus: true });
+  const user = input({ type: 'text', name: 'username', autocomplete: 'username', placeholder: 'admin', value: 'admin', required: true, autofocus: true });
+  const pass = input({ type: 'password', name: 'password', autocomplete: 'current-password', placeholder: '••••••••••••', required: true });
   const errBox = el('div', { class: message ? 'alert alert-err' : '', text: message || '' });
   const submit = el('button', { class: 'btn btn-primary', type: 'submit', text: 'Sign in →' });
   const form = el('form', {
@@ -179,7 +180,7 @@ function renderLogin(message = '') {
       errBox.className = '';
       errBox.textContent = '';
       try {
-        const res = await api('/api/admin/login', { method: 'POST', body: { password: pass.value } });
+        const res = await api('/api/admin/login', { method: 'POST', body: { username: user.value, password: pass.value } });
         state.csrf = res.csrf;
         state.authenticated = true;
         pass.value = '';
@@ -192,6 +193,7 @@ function renderLogin(message = '') {
       }
     }),
   },
+    field('Admin username', user),
     field('Admin password', pass),
     errBox,
     el('div', { class: 'btn-row' }, submit)
@@ -201,7 +203,7 @@ function renderLogin(message = '') {
     el('div', { class: 'login-wrap' },
       el('div', { class: 'login-panel' },
         el('div', { class: 'login-head' },
-          el('div', { class: 'login-mark', text: 'π' }),
+          el('img', { class: 'login-mark', src: '/static/logo.png', alt: 'AI Gateway' }),
           el('div', {},
             el('div', { class: 'login-title', text: 'AI Gateway' }),
             el('div', { class: 'login-sub', text: 'v2 · control plane · zero default tokens' })
@@ -215,7 +217,7 @@ function renderLogin(message = '') {
       )
     )
   );
-  setTimeout(() => pass.focus(), 30);
+  setTimeout(() => user.focus(), 30);
 }
 
 // ------------------------------------------------------------------- shell
@@ -244,7 +246,7 @@ function renderShell() {
     el('div', { class: 'shell' },
       el('div', { class: 'topbar' },
         el('div', { class: 'brand' },
-          el('div', { class: 'brand-mark', text: 'π' }),
+          el('img', { class: 'brand-mark', src: '/static/logo.png', alt: 'AI Gateway' }),
           el('div', { class: 'brand-name', text: 'AI Gateway' }),
           el('div', { class: 'brand-tag', text: 'V2' })
         ),
