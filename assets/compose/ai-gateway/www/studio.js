@@ -1350,7 +1350,20 @@ function buildVision(app) {
   const seedIn = input({ type: 'number', placeholder: 'random' });
 
   const nobgDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector());
+  const nobgBackend = select([], { onchange: () => {
+    renderNobgGuide();
+    renderNobgControls();
+    app.refreshInspector();
+  } });
   const nobgDevice = select([]);
+  const nobgBgColor = input({ placeholder: 'auto / hex, e.g. ffffff' });
+  const nobgFgColor = input({ placeholder: 'optional hex, e.g. 1e1e1e or auto' });
+  const nobgBgThreshold = input({ placeholder: '0.0 – 1.0 (optional)' });
+  const nobgFgThreshold = input({ placeholder: '0.0 – 1.0 (optional)' });
+  const nobgStrict = el('input', { type: 'checkbox' });
+  const nobgTrim = el('input', { type: 'checkbox' });
+  const nobgGuide = el('div', { class: 'st-card st-nobg-guide', 'data-nobg-guide': '' });
+  const nobgAdvancedHost = el('div');
   const ocrDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector());
   const ocrBackend = select([]);
   const ocrLang = select([]);
@@ -1358,6 +1371,93 @@ function buildVision(app) {
   const imgSchema = () => app.schemaFor('k-ais', 'image');
   const nobgSchema = () => app.schemaFor('k-ais', 'nobg');
   const ocrSchema = () => app.schemaFor('k-ais', 'ocr');
+
+  // Backend catalog comes exclusively from k-ais's live schema.nobg.backends.
+  function nobgBackends() {
+    const list = (nobgSchema().backends || []).filter((b) => b && b.id && b.available !== false);
+    if (list.length) return list;
+    const tools = (app.backend('k-ais').tools?.nobg) || {};
+    return Object.keys(tools)
+      .filter((id) => tools[id]?.available !== false)
+      .map((id) => ({ id, label: id }));
+  }
+
+  function nobgMeta() {
+    return nobgBackends().find((b) => b.id === nobgBackend.value) || {};
+  }
+
+  function renderNobgGuide() {
+    clear(nobgGuide);
+    const meta = nobgMeta();
+    const id = meta.id || nobgBackend.value || 'auto';
+    const rows = [];
+    const addRow = (label, text, key) => {
+      if (!text) return;
+      rows.push(el('div', { class: 'st-nobg-guide-row', [`data-nobg-${key}`]: '' },
+        el('span', { class: 'st-nobg-guide-label', text: label }),
+        el('span', { class: 'st-nobg-guide-text', text })
+      ));
+    };
+    addRow('Description', meta.description, 'description');
+    addRow('When to use', meta.when_to_use, 'when');
+    addRow('Limitations', meta.limitations, 'limitations');
+    addRow('Speed', meta.speed_hint, 'speed');
+    nobgGuide.append(
+      el('div', { class: 'st-card-head' },
+        el('span', { class: 'st-card-title', text: `Backend guidance · ${meta.label || id}` }),
+        el('div', { class: 'st-badge-row' },
+          badge(`BACKEND ${id}`, 'violet'),
+          meta.speed_hint ? badge(`SPEED ${meta.speed_hint}`, 'accent') : null
+        )
+      ),
+      el('div', { class: 'st-nobg-guide-body' }, ...rows)
+    );
+  }
+
+  function renderNobgControls() {
+    const supports = nobgMeta().supports || {};
+    const wasOpen = !!(nobgAdvancedHost.querySelector && nobgAdvancedHost.querySelector('details')?.open);
+    const children = [];
+    if (supports.device) {
+      children.push(field('Device', nobgDevice, 'Semantic matting compute device (ignored by color-unmixing backends).'));
+    }
+    const colors = [];
+    if (supports.bg_color) colors.push(field('Background color (optional)', nobgBgColor));
+    if (supports.fg_color) colors.push(field('Foreground color (optional)', nobgFgColor));
+    if (supports.bg_threshold) colors.push(field('BG snap threshold (0–1)', nobgBgThreshold));
+    if (supports.fg_threshold) colors.push(field('FG similarity threshold (0–1)', nobgFgThreshold));
+    if (colors.length) children.push(el('div', { class: 'st-form-grid' }, ...colors));
+    const flags = [];
+    if (supports.strict) flags.push(el('label', { class: 'st-check' }, nobgStrict, el('span', { text: 'Strict (require FG colors)' })));
+    if (supports.trim) flags.push(el('label', { class: 'st-check' }, nobgTrim, el('span', { text: 'Trim transparent edges' })));
+    if (flags.length) children.push(el('div', { class: 'st-inline', style: { 'flex-wrap': 'wrap' } }, ...flags));
+    if (!children.length) children.push(el('div', { class: 'st-hint', text: 'No extra parameters for this backend.' }));
+    const hint = ['device', 'bg_color', 'fg_color', 'bg_threshold', 'fg_threshold', 'strict', 'trim']
+      .filter((k) => supports[k]).join(' · ');
+    clear(nobgAdvancedHost);
+    const details = advanced('Advanced Parameters', hint, ...children);
+    details.open = wasOpen;
+    nobgAdvancedHost.append(details);
+  }
+
+  function nobgFormData() {
+    const fd = {};
+    if (nobgBackend.value) fd.backend = nobgBackend.value;
+    const supports = nobgMeta().supports || {};
+    if (supports.device && nobgDevice.value) fd.device = nobgDevice.value;
+    const addText = (key, node) => {
+      if (!supports[key]) return;
+      const v = String(node.value || '').trim();
+      if (v) fd[key] = v;
+    };
+    addText('bg_color', nobgBgColor);
+    addText('fg_color', nobgFgColor);
+    addText('bg_threshold', nobgBgThreshold);
+    addText('fg_threshold', nobgFgThreshold);
+    if (supports.strict && nobgStrict.checked) fd.strict = 'true';
+    if (supports.trim && nobgTrim.checked) fd.trim = 'true';
+    return fd;
+  }
 
   function refreshLiveOptions() {
     const is = imgSchema();
@@ -1378,6 +1478,15 @@ function buildVision(app) {
     // prefer the live-discovered CPU device for a deterministic default.
     const nsDefault = nsDevices.includes('cpu') ? 'cpu' : (ns.default_device || nsDevices[0] || '');
     setSelectOptions(nobgDevice, toOptions(nsDevices, { empty: null }), nobgDevice.value || nsDefault);
+    const availableBackends = nobgBackends();
+    const defaultBackend = availableBackends.some((b) => b.id === ns.default_backend)
+      ? ns.default_backend : (availableBackends[0]?.id || 'auto');
+    setSelectOptions(nobgBackend, toOptions(availableBackends, {
+      empty: null,
+      labelFn: (b) => `${b.label || b.id}${b.speed_hint ? ` · ${b.speed_hint}` : ''}`,
+    }), nobgBackend.value || defaultBackend);
+    renderNobgGuide();
+    renderNobgControls();
     const os = ocrSchema();
     setSelectOptions(ocrLang, toOptions([...(os.languages || []), ...(os.combos || [])], { empty: null }), ocrLang.value || os.default_lang || '');
     const ocrTools = (app.backend('k-ais').tools?.ocr) || {};
@@ -1423,7 +1532,9 @@ function buildVision(app) {
     } else if (subtab === 'nobg') {
       container.append(el('div', { class: 'st-form-stack' },
         field('Source image', nobgDrop.node),
-        field('Device', nobgDevice),
+        field('Backend', nobgBackend),
+        nobgGuide,
+        nobgAdvancedHost,
         el('div', { class: 'st-notice', text: 'After removal, drag the divider to compare original vs transparent PNG.' })
       ));
     } else {
@@ -1457,13 +1568,20 @@ function buildVision(app) {
       if (seedIn.value.trim()) body.seed = Number(seedIn.value);
       return { method: 'POST', path: '/k-ais/image/generate', body };
     }
-    if (subtab === 'nobg') return { method: 'POST', path: '/k-ais/nobg', file: nobgDrop.file(), fileField: 'file', formData: { device: nobgDevice.value } };
+    if (subtab === 'nobg') return { method: 'POST', path: '/k-ais/nobg', file: nobgDrop.file(), fileField: 'file', formData: nobgFormData() };
     return { method: 'POST', path: '/k-ais/ocr', file: ocrDrop.file(), fileField: 'file', formData: { backend: ocrBackend.value, lang: ocrLang.value } };
   };
 
   function renderResult(resHost, res, meta) {
     clear(resHost);
-    const bar = el('div', { class: 'st-result-bar' }, badge(`HTTP ${res.status}`, res.ok ? 'ok' : 'err'), badge(`${meta.latencyMs} ms`, 'accent'));
+    const xBackend = subtab === 'nobg'
+      ? ((res.headers || {})['x-backend'] || (res.meta?.headers || {})['x-backend'] || '')
+      : '';
+    const bar = el('div', { class: 'st-result-bar' },
+      badge(`HTTP ${res.status}`, res.ok ? 'ok' : 'err'),
+      badge(`${meta.latencyMs} ms`, 'accent'),
+      xBackend ? badge(`BACKEND ${xBackend}`, 'violet') : null
+    );
     resHost.append(bar);
     if (!res.ok) { resHost.append(el('pre', { class: 'st-pre st-pre-wrap st-err', text: res.text || `HTTP ${res.status}` })); return; }
     if (subtab === 'generate') {

@@ -250,6 +250,11 @@ body {
   color: var(--st-muted); border-radius: var(--st-radius-sm); padding: 9px 12px; font-size: 12px;
 }
 .st-notice.warn { border-color: rgba(233, 168, 76, .35); background: rgba(233, 168, 76, .08); }
+.st-nobg-guide { padding: 12px 14px; border-color: rgba(167, 139, 250, .24); background: rgba(167, 139, 250, .04); }
+.st-nobg-guide-body { display: flex; flex-direction: column; gap: 7px; }
+.st-nobg-guide-row { display: grid; grid-template-columns: 108px minmax(0, 1fr); gap: 10px; align-items: start; font-size: 12px; line-height: 1.5; }
+.st-nobg-guide-label { font-size: 10.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--st-violet); }
+.st-nobg-guide-text { color: var(--st-ink); }
 .st-gate {
   max-width: 440px; margin: 8vh auto 0; padding: 28px; text-align: center;
   background: var(--st-panel); border: 1px solid var(--st-border); border-radius: var(--st-radius);

@@ -481,6 +481,307 @@ def test_studio_execute_multipart_js_envelope_roundtrip(monkeypatch):
         srv.server_close()
 
 
+# --------------------------------------------- Studio JS multi-backend nobg UI
+
+# Executes the real buildVision() from www/studio.js in Node against a minimal
+# DOM shim so live backend selection, guidance metadata and formData wiring are
+# verified directly from the shipped JavaScript (no guessed snapshots).
+_NODE_VISION_HARNESS = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+function slice(startMarker, endMarker) {
+  const a = src.indexOf(startMarker);
+  const b = src.indexOf(endMarker, a + 1);
+  if (a < 0 || b < 0) throw new Error('Marker not found: ' + startMarker + ' / ' + endMarker);
+  return src.slice(a, b);
+}
+const helpers = slice('const ADMIN_CONTROL_FIELDS', 'function parseSSE(');
+const widgets = slice('function dropzoneWidget(', 'function recorderWidget(');
+const vision = slice('function buildVision(app) {', 'function buildDocuments(app) {');
+
+class FakeText {
+  constructor(text) { this.textContent = String(text); }
+}
+class FakeNode {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.listeners = {};
+    this.style = { setProperty(k, v) { this[k] = v; } };
+    this.classList = { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false };
+  }
+  append(...kids) {
+    for (const k of kids.flat(Infinity)) {
+      if (k === null || k === undefined || k === false) continue;
+      this.children.push(k instanceof FakeNode || k instanceof FakeText ? k : new FakeText(k));
+    }
+  }
+  removeChild(c) { this.children = this.children.filter((x) => x !== c); }
+  get firstChild() { return this.children[0] || null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'value') this.value = String(v); }
+  addEventListener(k, fn) { (this.listeners[k] = this.listeners[k] || []).push(fn); }
+  emit(k, evt = {}) { for (const fn of this.listeners[k] || []) fn(evt); }
+  walk(out = []) { out.push(this); for (const c of this.children) if (c instanceof FakeNode) c.walk(out); return out; }
+  all() { return this.walk(); }
+  querySelector(sel) {
+    const m = /^\[([^=\]]+)\]$/.exec(sel);
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    return this.all().find((n) => n !== this && (
+      (m && n.attrs[m[1]] !== undefined) ||
+      (cls && (n.className || '').split(/\s+/).includes(cls)) ||
+      n.tagName === sel.toUpperCase()
+    )) || null;
+  }
+  get text() {
+    return this.textContent || this.children.map((c) => c instanceof FakeNode ? c.text : c.textContent).join('');
+  }
+}
+global.Node = FakeNode;
+global.HTMLInputElement = class HTMLInputElement extends FakeNode {};
+global.HTMLSelectElement = class HTMLSelectElement extends FakeNode {};
+global.HTMLTextAreaElement = class HTMLTextAreaElement extends FakeNode {};
+global.document = { createElement: (t) => new FakeNode(t), createTextNode: (t) => new FakeText(t) };
+global.URL = { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} };
+
+const app = JSON.parse(process.argv[2]);
+app.refreshInspector = () => {};
+app.backend = (name) => app.schema?.backends?.[name] || {};
+app.schemaFor = (name, section) => app.backend(name).schema?.[section] || {};
+const factory = new Function('app', helpers + '\n' + widgets + '\n' + vision + '\nreturn buildVision(app);');
+const inst = factory(app);
+const mode = process.argv[3];
+const tab = (label) => inst.node.all().find((n) => n.tagName === 'BUTTON' && n.text === label);
+const labels = () => inst.node.all().filter((n) => n.tagName === 'LABEL').map((n) => n.text);
+const selects = () => inst.node.all().filter((n) => n.tagName === 'SELECT');
+const options = (sel) => sel.all().filter((n) => n.tagName === 'OPTION').map((o) => [o.attrs.value, o.text]);
+const inputs = () => inst.node.all().filter((n) => n.tagName === 'INPUT');
+
+if (mode === 'result') {
+  tab('Remove Background').emit('click');
+  const host = new FakeNode('div');
+  inst.renderResult(host, {
+    status: 200, ok: true, headers: { 'x-backend': 'bgone' },
+    blob: { type: 'image/png', size: 10 },
+  }, { latencyMs: 12 });
+  console.log(JSON.stringify({
+    bar: host.all().find((n) => (n.className || '').includes('st-result-bar')).text,
+    slider: !!host.all().find((n) => (n.className || '').includes('st-ba')),
+  }));
+} else {
+  tab('Remove Background').emit('click');
+  const allSelects = selects();
+  const backendSel = allSelects.find((s) => options(s).some(([v]) => v === 'bgone'));
+  const deviceSel = allSelects.find((s) => options(s).some(([v]) => v === 'cpu'));
+  if (mode === 'bgone') {
+    backendSel.value = 'bgone';
+    backendSel.emit('change');
+    inputs().find((n) => (n.attrs.placeholder || '').includes('ffffff')).value = 'ffffff';
+    inputs().find((n) => (n.attrs.placeholder || '').includes('0.0')).value = '0.02';
+    inputs().filter((n) => n.attrs.type === 'checkbox').forEach((c) => { c.checked = true; });
+  } else if (mode === 'nobg') {
+    backendSel.value = 'nobg';
+    backendSel.emit('change');
+    deviceSel.value = 'xpu';
+  }
+  const guide = inst.node.all().find((n) => n.attrs['data-nobg-guide'] !== undefined);
+  const guideRow = (key) => guide?.querySelector(`[data-nobg-${key}]`)?.text || '';
+  const out = {
+    backendOptions: options(backendSel),
+    backend: backendSel.value,
+    device: deviceSel.value,
+    guide: {
+      description: guideRow('description'),
+      when: guideRow('when'),
+      limitations: guideRow('limitations'),
+      speed: guideRow('speed'),
+    },
+    labels: labels(),
+    preview: inst.preview(),
+  };
+  if (mode === 'other-tabs') {
+    tab('Generate').emit('click');
+    out.generateLabels = labels();
+    tab('OCR').emit('click');
+    out.ocrLabels = labels();
+  }
+  console.log(JSON.stringify(out));
+}
+"""
+
+# Agnostic, schema-shaped fixture mirroring live k-ais /capabilities fields.
+_NOBG_BACKENDS = [
+    {
+        "id": "auto", "label": "Auto (first available backend)",
+        "description": "Selects the highest-priority installed background-removal backend.",
+        "when_to_use": "Default choice when no specific engine is required.",
+        "limitations": "The effective backend varies by host depending on installed binaries.",
+        "speed_hint": "Depends on selected backend", "available": True,
+        "supports": {"device": True, "bg_color": True, "fg_color": True,
+                     "bg_threshold": True, "fg_threshold": True, "strict": True, "trim": True},
+    },
+    {
+        "id": "nobg", "label": "nobg · Semantic Matting (AI)",
+        "description": "Semantic alpha matting with a fine-tuned BiRefNet model.",
+        "when_to_use": "Photos, gradients, anti-aliased edges, hair, logos and illustrations.",
+        "limitations": "Slower on CPU; requires PyTorch and a ~200 MB model download.",
+        "speed_hint": "~8-15s XPU / slower CPU", "available": True,
+        "supports": {"device": True, "bg_color": False, "fg_color": False,
+                     "bg_threshold": False, "fg_threshold": False, "strict": False, "trim": False},
+    },
+    {
+        "id": "bgone", "label": "bgone · Fast Color Unmixing (Rust CPU)",
+        "description": "Deterministic least-squares color unmixing for uniform backgrounds.",
+        "when_to_use": "Uniform solid-color backgrounds with flat icons or simple logos.",
+        "limitations": "Removes matching interior foreground colors; fails on gradients.",
+        "speed_hint": "~0.2s CPU", "available": True,
+        "supports": {"device": False, "bg_color": True, "fg_color": True,
+                     "bg_threshold": True, "fg_threshold": True, "strict": True, "trim": True},
+    },
+    {
+        "id": "rembg", "label": "rembg · ONNX Semantic Segmentation",
+        "description": "Unavailable fallback backend.",
+        "when_to_use": "Fallback when nobg is absent.",
+        "limitations": "Requires ONNX weights.", "speed_hint": "~1-5s CPU", "available": False,
+        "supports": {"device": False, "bg_color": False, "fg_color": False,
+                     "bg_threshold": False, "fg_threshold": False, "strict": False, "trim": False},
+    },
+]
+
+
+def _node_vision(schema, mode):
+    cmd = ["node", "-e", _NODE_VISION_HARNESS, "--",
+           str(ROOT / "www" / "studio.js"), json.dumps(schema), mode]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+def test_studio_js_nobg_multibackend_guidance_and_supports():
+    """Remove Background renders live backend catalog, guidance and supports-gated controls."""
+    schema = {"schema": {"backends": {"k-ais": {
+        "schema": {"nobg": {
+            "devices": ["auto", "cpu", "cuda", "xpu"], "default_device": "auto",
+            "default_backend": "auto", "backends": _NOBG_BACKENDS,
+        }},
+    }}}}
+    auto = _node_vision(schema, "auto")
+    ids = [v for v, _ in auto["backendOptions"]]
+    assert ids == ["auto", "nobg", "bgone"]  # unavailable rembg filtered out
+    assert "· ~0.2s CPU" in dict(auto["backendOptions"])["bgone"]
+    assert "· ~8-15s XPU" in dict(auto["backendOptions"])["nobg"]
+    assert auto["backend"] == "auto" and auto["device"] == "cpu"
+    assert "Selects the highest-priority" in auto["guide"]["description"]
+    assert "Default choice" in auto["guide"]["when"]
+    assert "varies by host" in auto["guide"]["limitations"]
+    assert "Depends on selected backend" in auto["guide"]["speed"]
+    assert auto["preview"]["formData"] == {"backend": "auto", "device": "cpu"}
+
+    bgone = _node_vision(schema, "bgone")
+    # Guidance updates immediately on backend change and shows all live metadata.
+    assert "least-squares color unmixing" in bgone["guide"]["description"]
+    assert "Uniform solid-color backgrounds" in bgone["guide"]["when"]
+    assert "matching interior foreground colors" in bgone["guide"]["limitations"]
+    assert "~0.2s CPU" in bgone["guide"]["speed"]
+    assert "Device" not in bgone["labels"]  # bgone does not support device
+    for label in ("Background color (optional)", "Foreground color (optional)",
+                  "BG snap threshold (0–1)", "FG similarity threshold (0–1)",
+                  "Strict (require FG colors)", "Trim transparent edges"):
+        assert label in bgone["labels"]
+    assert bgone["preview"] == {
+        "method": "POST", "path": "/k-ais/nobg", "file": None, "fileField": "file",
+        "formData": {"backend": "bgone", "bg_color": "ffffff", "bg_threshold": "0.02",
+                     "strict": "true", "trim": "true"},
+    }
+
+    nobg = _node_vision(schema, "nobg")
+    assert "Semantic alpha matting" in nobg["guide"]["description"]
+    assert "Photos, gradients" in nobg["guide"]["when"]
+    assert "PyTorch" in nobg["guide"]["limitations"]
+    assert "~8-15s XPU" in nobg["guide"]["speed"]
+    assert "Device" in nobg["labels"]
+    assert "Background color (optional)" not in nobg["labels"]
+    assert "Strict (require FG colors)" not in nobg["labels"]
+    assert nobg["preview"]["formData"] == {"backend": "nobg", "device": "xpu"}
+
+    # X-Backend response badge rendered alongside the Before/After slider.
+    result = _node_vision(schema, "result")
+    assert "HTTP 200" in result["bar"] and "BACKEND bgone" in result["bar"]
+    assert result["slider"] is True
+
+    # Generate and OCR subtabs keep their original dynamic controls.
+    other = _node_vision(schema, "other-tabs")
+    assert "Prompt" in other["generateLabels"] and "Model / Checkpoint" in other["generateLabels"]
+    assert "Language" in other["ocrLabels"] and "Backend" in other["ocrLabels"]
+
+
+def test_studio_nobg_multibackend_envelope_and_x_backend_passthrough(monkeypatch):
+    """nobg backend + options survive Admin Execute / Token Simulation and X-Backend reaches Studio."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import re
+
+    cases = [
+        {"backend": "bgone", "bg_color": "ffffff", "fg_threshold": "0.05",
+         "strict": "true", "trim": "true"},
+        {"backend": "nobg", "device": "xpu"},
+    ]
+    for fd in cases:
+        admin, fields, files = _node_build_fetch("/k-ais/nobg", "emblem.png", "image/png", fd)
+        assert json.loads(fields["form_data"]) == {"backend": fd["backend"]}
+        assert "backend" not in fields
+        assert all(fields[k] == v for k, v in fd.items() if k != "backend")
+        sim, sim_fields, _ = _node_build_fetch("/k-ais/nobg", "emblem.png", "image/png", fd, mode="sim")
+        assert sim_fields == fd and "form_data" not in sim_fields
+
+    class EchoNobg(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("latin-1")
+            m = re.search(r'name="backend"\r\n\r\n([a-z0-9_-]+)', body)
+            out = json.dumps({"path": self.path, "raw": body}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Backend", m.group(1) if m else "unknown")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EchoNobg)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    echo = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        app = _isolated_app(
+            Path(tempfile.mkdtemp()), monkeypatch, echo,
+            db_name="studio-nobg-multi.db",
+            K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=echo,
+        )
+        with TestClient(app, base_url="https://testserver") as c:
+            h = login(c)
+            for fd in cases:
+                _, fields, files = _node_build_fetch("/k-ais/nobg", "emblem.png", "image/png", fd)
+                upload = [(files[0][0], (files[0][1]["filename"], b"FAKE-PNG", files[0][1]["type"]))]
+                r = c.post(STUDIO_EXECUTE, data=fields, files=upload, headers=h)
+                assert r.status_code == 200, r.text
+                assert r.headers["x-backend"] == fd["backend"]
+                raw = r.json()["raw"]
+                assert f'name="backend"' in raw and fd["backend"] in raw
+                assert 'name="form_data"' not in raw
+                for key, val in fd.items():
+                    if key != "backend":
+                        assert f'name="{key}"' in raw and val in raw
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_studio_execute_all_enabled_backends(tmp_path, monkeypatch, upstream):
     app = _isolated_app(
         tmp_path, monkeypatch, upstream, db_name="studio-all.db",
