@@ -11,7 +11,7 @@ import time
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import Depends, HTTPException, Query, Request, Response
+from fastapi import Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 import httpx
 from starlette.concurrency import run_in_threadpool
@@ -711,3 +711,74 @@ def register_routes(app, DB, Admin):
             path,
             rewrite_prefix="/api/admin/bridges/fmdn",
         )
+
+    @app.api_route("/vnc/{path:path}", methods=["GET", "HEAD"])
+    async def proxy_fmdn_vnc(request: Request, admin: Admin, path: str):
+        return await _proxy_to(request, request.app.state.settings.fmdn_upstream, f"vnc/{path}")
+
+    async def _proxy_fmdn_ws(ws: WebSocket, upstream_path: str):
+        cookie = ws.cookies.get("find_session", "")
+        if not cookie or len(cookie) > 100:
+            await ws.close(code=1008)
+            return
+        with ws.app.state.db.connect() as conn:
+            current = conn.execute(
+                "SELECT 1 FROM sessions WHERE digest=? AND expires_at>? AND credential_version=?",
+                (digest(cookie), time.time(), ws.app.state.credential_version),
+            ).fetchone()
+        if current is None:
+            await ws.close(code=1008)
+            return
+        upstream = ws.app.state.settings.fmdn_upstream
+        if not upstream:
+            await ws.close(code=1011)
+            return
+        import websockets as ws_lib
+
+        ws_url = upstream.replace("http://", "ws://").replace("https://", "wss://").rstrip("/") + "/" + upstream_path.lstrip("/")
+        subprotos = [p.strip() for p in ws.headers.get("sec-websocket-protocol", "").split(",") if p.strip()]
+        try:
+            async with ws_lib.connect(ws_url, subprotocols=subprotos or None, max_size=None) as up:
+                await ws.accept(subprotocol=up.subprotocol)
+
+                async def c2u():
+                    try:
+                        while True:
+                            msg = await ws.receive()
+                            if msg["type"] == "websocket.disconnect":
+                                break
+                            if msg.get("bytes") is not None:
+                                await up.send(msg["bytes"])
+                            elif msg.get("text") is not None:
+                                await up.send(msg["text"])
+                    except WebSocketDisconnect:
+                        pass
+
+                async def u2c():
+                    try:
+                        async for data in up:
+                            if isinstance(data, bytes):
+                                await ws.send_bytes(data)
+                            else:
+                                await ws.send_text(data)
+                    except Exception:
+                        pass
+
+                t1 = asyncio.create_task(c2u())
+                t2 = asyncio.create_task(u2c())
+                done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+        except Exception:
+            try:
+                await ws.close(code=1011)
+            except Exception:
+                pass
+
+    @app.websocket("/websockify")
+    async def proxy_fmdn_websockify(ws: WebSocket):
+        await _proxy_fmdn_ws(ws, "websockify")
+
+    @app.websocket("/api/admin/bridges/fmdn/websockify")
+    async def proxy_fmdn_websockify_prefixed(ws: WebSocket):
+        await _proxy_fmdn_ws(ws, "websockify")

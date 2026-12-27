@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 RUN pip install --no-cache-dir fastapi==0.169.0 starlette==1.11.2 \
-    uvicorn==0.58.0 httpx==0.28.1 pyyaml==6.0.2 maxminddb==3.3.0
+    uvicorn==0.58.0 httpx==0.28.1 pyyaml==6.0.2 maxminddb==3.3.0 websockets==15.0.1
 
 WORKDIR /app
 COPY app/ /app/app/
