@@ -142,7 +142,9 @@ def main() -> int:
     # (k-cloudflare: https://traefik:443) — do not invent :80 in validators.
     tr = stacks["stacks"]["traefik"]
     assert tr.get("placement") == "replicated", "traefik must be placement=replicated"
-    assert "node-c" in (tr.get("carriers") or []), "traefik carriers must keep node-c"
+    assert tr.get("carriers") == ["node-a", "node-b"], (
+        "traefik carriers must be Linux Docker peers (node-a, node-b)"
+    )
     assert int((tr.get("health") or {}).get("port") or 0) == 443, "traefik health.port=443"
     cf = stacks["stacks"]["cloudflared"]
     assert cf.get("placement") == "replicated", "cloudflared must stay replicated"
