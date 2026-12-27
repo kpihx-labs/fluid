@@ -27,7 +27,7 @@ from fluid.core.compose import (
     stack_meta,
     stack_order,
 )
-from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config, load_root_env
+from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config, load_infras, load_root_env
 from fluid.ops.edge_resilience import (
     should_ensure_local_edge,
     sync_traefik_acme_from_peer,
@@ -36,30 +36,69 @@ from fluid.ops.edge_resilience import (
 from fluid.ops.zombie_guard import should_stop_local_compose
 
 
+def _api_candidates() -> list[str]:
+    override = os.environ.get("FLUID_API_URL", "").strip().rstrip("/")
+    if override:
+        return [override]
+    port = api_port()
+    try:
+        infra = current_infra()
+        infras = load_infras().get("infras") or {}
+        meta = infras.get(infra) or {}
+        if meta.get("peer", True) is False:
+            urls: list[str] = []
+            for _name, pmeta in infras.items():
+                if not isinstance(pmeta, dict) or pmeta.get("peer", True) is False:
+                    continue
+                for ip in pmeta.get("tailscale_ips") or []:
+                    u = f"http://{ip}:{port}"
+                    if u not in urls:
+                        urls.append(u)
+                mdns = (pmeta.get("magicdns") or "").strip().rstrip(".")
+                if mdns:
+                    u = f"http://{mdns}:{port}"
+                    if u not in urls:
+                        urls.append(u)
+            if urls:
+                return urls
+    except Exception:
+        pass
+    return [f"http://127.0.0.1:{port}"]
+
+
+_LAST_API_BASE: str = ""
+
+
 def _api_request(method: str, path: str, payload: dict[str, Any] | None = None, timeout: float = 5.0) -> tuple[int, Any]:
+    global _LAST_API_BASE
     load_root_env()
-    url = f"http://127.0.0.1:{api_port()}{path}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     token = os.environ.get("FLUID_DEPLOY_TOKEN", "").strip()
     if token and method != "GET":
         headers["X-Fluid-Token"] = token
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-            try:
-                return resp.status, json.loads(body)
-            except Exception:
-                return resp.status, body
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+    last_err: Any = {"error": "no fluid API candidates"}
+    for base in _api_candidates():
+        url = f"{base}{path}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            return exc.code, json.loads(body)
-        except Exception:
-            return exc.code, body
-    except Exception as exc:
-        return 0, {"error": str(exc)}
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                _LAST_API_BASE = base
+                body = resp.read().decode("utf-8")
+                try:
+                    return resp.status, json.loads(body)
+                except Exception:
+                    return resp.status, body
+        except urllib.error.HTTPError as exc:
+            _LAST_API_BASE = base
+            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                return exc.code, json.loads(body)
+            except Exception:
+                return exc.code, body
+        except Exception as exc:
+            last_err = {"error": str(exc), "url": base}
+    return 0, last_err
 
 
 def _ensure_api() -> bool:
@@ -92,8 +131,9 @@ def _hitl_confirm(prompt: str) -> bool:
 def cmd_status_overview() -> int:
     infra = current_infra()
     code, health = _api_request("GET", "/health", timeout=2.0)
+    api_target = _LAST_API_BASE or _api_candidates()[0]
     print(f"infra: {infra}")
-    print(f"api:   {'UP' if code == 200 else 'DOWN'} (http://127.0.0.1:{api_port()})")
+    print(f"api:   {'UP' if code == 200 else 'DOWN'} ({api_target})")
     if isinstance(health, dict) and code == 200:
         print(f"auto:  {health.get('auto_enabled')} | gen={health.get('reload_generation')} | k={health.get('successor_window_k')}")
     return 0 if code == 200 else 1
