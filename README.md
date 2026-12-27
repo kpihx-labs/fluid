@@ -25,3 +25,54 @@ fluid --version
 fluid status
 fluid place <stack>
 ```
+
+## AI Gateway (`ai.kpihx-labs.com`) — Static Map
+
+Fluid stack `ai-gateway` (`assets/compose/ai-gateway/`, **single-writer**, `fluid-ai-gateway`, container `:8080` on `proxy`, SQLite WAL `/data/ai_gateway.db` on named volume `ai_gateway_data`). Gateway v2.2 = FastAPI admin dashboard + authenticated zero-buffering streaming reverse proxy + ordered-upstream failover; **zero default usage tokens** (created in Dashboard, stored as SHA-256 hash + 12-char prefix only).
+
+**Edge path:** Tailscale Split DNS `kpihx-labs.com` → Ubuntu AdGuard/Traefik `100.64.0.2` (`mesh-fallback` priority 5 → `https://100.64.0.1:443` with `X-Fluid-Mesh-Hop: 1`) → PVE Debian Traefik router `Host(ai.kpihx-labs.com)` → `ai-gateway:8080`. Public path: Cloudflare Tunnel `kpihx-labs` (`db6721cb-…`) ingress `ai.kpihx-labs.com` → `https://traefik:443`, gated by Cloudflare Access app `AI` (`a780fa9e-…`, `Admins`, 24h SSO).
+
+**Live Tailscale Serve origins (tailnet-only HTTPS, verified 2026-12-27):**
+
+| Infra | Serve ports → proxy target | Service | Gateway backend |
+|---|---|---|---|
+| `node-b` (`100.64.0.2`) | `:8000 → 127.0.0.1:8000` | Colibri (on-demand `:18000`, `bonsai-4b`) | `colibri` ✅ |
+| | `:11435 → 127.0.0.1:11435` | Ollaya (`largha:latest`, `/v1/systemone`) | `ollaya` ✅ |
+| | `:11437 → 127.0.0.1:11437` | OpenVINO GenAI (OpenAI-compatible) | `openvino` ✅ |
+| | `:11440 → 127.0.0.1:11440` | k-ais (full profile: hex/edge-tts/tesseract/nobg/uncanny/confyui) | `k-ais` ✅ upstream #1 |
+| | `:1443 → 127.0.0.1:30011` | K-Opencode UI | — |
+| | `:2443 → 100.64.0.2:9119` | Hermes Agent UI | — |
+| | `:8181 → 127.0.0.1:8181` | QMD HTTP MCP (`/mcp`, `/health`) | `qmd` ⛔ disabled |
+| `node-a` (`100.64.0.1`) | `:11440 → 127.0.0.1:11440` | k-ais (lightweight: `edge-tts` only) | `k-ais` ✅ upstream #2 failover |
+| | `:1443 → 127.0.0.1:30011` | K-Opencode UI | — |
+
+`hex` and `qmd` backends are declared in `config.yaml` but disabled. Discovery: `/v1/models` for `openvino`/`colibri`/`ollaya`, `/capabilities` for `k-ais`. Live defaults: `ip_rpm=30`, `token_rpm=60`, `max_body_bytes=10 MiB`, concurrency 8, stream timeout 600 s.
+
+**Repos:** `kpihx-labs/fluid` · `kpihx-labs/k-ais` · `KpihX/colibri` · `kpihx-labs/openvino` · `kpihx-labs/confyui` (GitHub + GitLab dual remotes).
+
+## AI Gateway — Dynamic Map
+
+```bash
+# 1. Engine host: expose local HTTP engines over Tailscale Serve (persistent --bg, tailnet-only)
+sudo tailscale serve --bg --yes --https=11437 http://127.0.0.1:11437   # OpenVINO
+sudo tailscale serve --bg --yes --https=8000  http://127.0.0.1:8000    # Colibri
+sudo tailscale serve --bg --yes --https=11435 http://127.0.0.1:11435   # Ollaya
+sudo tailscale serve --bg --yes --https=11440 http://127.0.0.1:11440   # k-ais
+
+# 2. Carrier: prepare assets/compose/ai-gateway/.env (chmod 600, gitignored)
+python -m app.hash_password 'choose-a-strong-admin-password'  # → AI_GATEWAY_ADMIN_PASSWORD_HASH
+openssl rand -hex 32                                         # → AI_GATEWAY_SESSION_SECRET
+# Set AI_GATEWAY_HOST, *_ENABLED=true, *_UPSTREAM_URL=https://<node>.<tailnet>.ts.net:<port>
+
+# 3. Place via Fluid (single-writer; never bare docker compose)
+fluid place --soft ai-gateway
+curl -s https://ai.kpihx-labs.com/health    # {"status":"ok"}
+curl -s https://ai.kpihx-labs.com/ready     # {"status":"ready","backends_configured":4,...}
+```
+
+- **Add a backend:** add `<NAME>` to `config.yaml` (`enabled`, `upstream_url`/`upstreams`, `discovery_path`, `test_path`, `verify_tls`, `max_concurrency`, `timeout_sec`) + `<NAME>_*` vars in `.env`, `fluid place ai-gateway`, then verify in Dashboard → Backends & Settings and scope a token.
+- **Tokens:** Dashboard → Users & Tokens → create user + New Token (label, scopes `*` or backend names, optional `allowed_models`, rpm/burst overrides, expiry). Plaintext `sk-ai-…` shown **once** → store as `K_AI_API_KEY` in `$HOME/.agents/.env`; block/unblock is reversible, revoke is permanent. Call with `with-env curls -p k-ai https://ai.kpihx-labs.com/<backend>/...` (`POST` = tmux HITL).
+- **OpenCode:** providers `openvino-kai` (`…/openvino/v1`) and `colibri-kai` (`…/colibri/v1`) in `k-opencode/assets/opencode.jsonc`; authenticate with `opencode --standalone auth login`, verify `opencode auth list` + `opencode models`.
+- **Backups / replication:** `stacks.jsonc` snapshot replication (300 s, keep 3) + encrypted `sqlite-volume` backup of `fluid-ai-gateway_ai_gateway_data` / `ai_gateway.db` → `AI-Gateway`.
+
+Full human/agent handbook (architecture diagram, exact examples + response formats for OpenVINO, Colibri, Ollaya, k-ais TTS/STT/OCR/nobg/detect/image, QMD): **`$HOME/.agents/skills/k-ai/references/ai-gateway.md`**; gateway internals: `assets/compose/ai-gateway/README.md`.

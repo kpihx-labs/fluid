@@ -119,6 +119,113 @@ class SlowUpstreamHandler(UpstreamHandler):
             pass
 
 
+class TaggedUpstreamHandler(UpstreamHandler):
+    """Distinct model catalog + LiteLLM /v1/model/info (optional) + backend tag."""
+
+    BACKEND = "generic"
+    MODEL_INFO: list[dict] | None = None
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self._send(200, json.dumps({
+                "object": "list",
+                "data": [{"id": m, "object": "model"} for m in self.MODELS],
+            }).encode())
+        elif self.path == "/v1/model/info":
+            if self.MODEL_INFO is None:
+                self._send(404, b'{"detail":"Not Found"}')
+            else:
+                self._send(200, json.dumps({"object": "list", "data": self.MODEL_INFO}).encode())
+        else:
+            super().do_GET()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw) if raw else {}
+        except ValueError:
+            payload = {}
+        self._send(200, json.dumps({
+            "path": self.path, "method": "POST", "backend": self.BACKEND,
+            "model": payload.get("model") if isinstance(payload, dict) else None,
+            "host": self.headers.get("Host", ""),
+        }).encode())
+
+
+class HostStrictHandler(BaseHTTPRequestHandler):
+    """Requires an exact Host on health/models; optional forced /health status."""
+
+    protocol_version = "HTTP/1.1"
+    REQUIRE_HOST = "localhost"
+    HEALTH_STATUS = 200
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code: int, body: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if self.path == "/health":
+            code = self.HEALTH_STATUS if host == self.REQUIRE_HOST else 403
+            self._send(code, json.dumps({"host": host, "status": code}).encode())
+        elif self.path == "/v1/models":
+            if host != self.REQUIRE_HOST:
+                self._send(403, json.dumps({"detail": "bad Host"}).encode())
+            else:
+                self._send(200, json.dumps({
+                    "object": "list", "data": [{"id": "host-model", "object": "model"}],
+                }).encode())
+        else:
+            self._send(404, b'{"detail":"Not Found"}')
+
+
+@pytest.fixture
+def host_strict_upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HostStrictHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.fixture
+def fixed_health_upstream_factory():
+    servers = []
+
+    def make(status: int) -> str:
+        class Handler(HostStrictHandler):
+            def do_GET(self):
+                if self.path == "/health":
+                    self._send(status, json.dumps({"status": status}).encode())
+                else:
+                    super().do_GET()
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+        return f"http://127.0.0.1:{srv.server_port}"
+
+    try:
+        yield make
+    finally:
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
 @pytest.fixture(scope="session")
 def upstream():
     server = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
@@ -763,40 +870,65 @@ def test_audit_filters_and_streaming_sse(gw):
 
 
 def test_admin_sse_stream_receives_live_request_event(gw):
+    import asyncio
+    import httpx
+    import uvicorn
+
     client = gw.client
     headers = login(client)
     user = create_user(client, headers, "sse-user")
     tok = create_token(client, headers, user["id"])
     raw = tok["token"]
+    cookie_header = "; ".join(f"{k}={v}" for k, v in client.cookies.items())
+    headers = {**headers, "Cookie": cookie_header}
 
-    with client.stream("GET", "/api/admin/stream", headers=headers) as resp:
-        assert resp.status_code == 200
-        assert "text/event-stream" in resp.headers["content-type"]
-        lines = resp.iter_lines()
-        # First event is the initial snapshot.
-        assert next(lines) == "event: snapshot"
-        data = json.loads(next(lines).removeprefix("data: "))
-        assert "metrics" in data
+    # Real uvicorn socket: httpx 0.28's TestClient/ASGITransport buffer SSE bodies.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(gw.app, host="127.0.0.1", port=port, log_level="error", lifespan="off"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.02)
+    assert server.started
 
-        # Trigger a proxy request while the admin stream is open.
-        proxied = client.get("/openvino/v1/models", headers=auth_header(raw))
-        assert proxied.status_code == 200
+    async def run():
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=10.0) as ac:
+            async with ac.stream("GET", "/api/admin/stream", headers=headers) as resp:
+                assert resp.status_code == 200
+                assert "text/event-stream" in resp.headers["content-type"]
+                lines = resp.aiter_lines()
+                # First event is the initial snapshot.
+                assert await lines.__anext__() == "event: snapshot"
+                data = json.loads((await lines.__anext__()).removeprefix("data: "))
+                assert "metrics" in data
 
-        # Read until the live request event arrives.
-        event_type = ""
-        for _ in range(30):
-            line = next(lines)
-            if line.startswith("event: "):
-                event_type = line.removeprefix("event: ")
-            elif line.startswith("data: ") and event_type == "request":
-                record = json.loads(line.removeprefix("data: "))
-                assert record["status"] == 200
-                assert record["user_name"] == "sse-user"
-                assert record["token_prefix"] == tok["prefix"]
-                assert record["backend"] == "openvino"
-                break
-        else:
-            pytest.fail("No live request event received on admin SSE stream")
+                # Trigger a proxy request while the admin stream is open.
+                proxied = await ac.get("/openvino/v1/models", headers=auth_header(raw))
+                assert proxied.status_code == 200
+
+                # Read until the live request event arrives.
+                event_type = ""
+                async for line in lines:
+                    if line.startswith("event: "):
+                        event_type = line.removeprefix("event: ")
+                    elif line.startswith("data: ") and event_type == "request":
+                        record = json.loads(line.removeprefix("data: "))
+                        assert record["status"] == 200
+                        assert record["user_name"] == "sse-user"
+                        assert record["token_prefix"] == tok["prefix"]
+                        assert record["backend"] == "openvino"
+                        return
+                pytest.fail("No live request event received on admin SSE stream")
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=3)
 
 
 # ------------------------------------------------ multi-upstream failover (v2.2)
@@ -971,4 +1103,194 @@ def test_v22_ui_wiring():
     assert "All (*)" in js and "Any model (*)" in js
     assert ".chip-group" in css and ".badge-ok" in css and ".upstream-row" in css
     assert "v2.2" in html
+
+
+# ----------------------------------------------------- unified /v1/* router (v2.3)
+
+@pytest.fixture
+def unified_app(tmp_path, monkeypatch):
+    """Three distinct OpenAI-compatible backends with known model ownership."""
+    servers = []
+    try:
+        for name, models, info in (
+            ("openvino", ["ov-chat"], [{"model_name": "ov-chat", "model_info": {"backend": "openvino"}}]),
+            ("colibri", ["col-chat"], None),
+            ("ollaya", ["oll-embed"], None),
+        ):
+            handler = type(f"Handler_{name}", (TaggedUpstreamHandler,), {
+                "BACKEND": name, "MODELS": models, "MODEL_INFO": info,
+            })
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append((name, srv, f"http://127.0.0.1:{srv.server_port}"))
+        env = {}
+        for name, _srv, url in servers:
+            env[f"{name.upper()}_ENABLED"] = "true"
+            env[f"{name.upper()}_UPSTREAM_URL"] = url
+        app = _isolated_app(tmp_path, monkeypatch, servers[0][2], db_name="unified.db", **env)
+        with TestClient(app, base_url="https://testserver") as client:
+            yield SimpleNamespace(client=client, app=app, gw=app.state.gw)
+    finally:
+        for _name, srv, _url in servers:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_unified_v1_models_and_model_info(unified_app):
+    client = unified_app.client
+    headers = login(client)
+    user = create_user(client, headers, "v1-agent")
+    tok = create_token(client, headers, user["id"], scopes=["*"])
+    auth = auth_header(tok["token"])
+
+    models = client.get("/v1/models", headers=auth)
+    assert models.status_code == 200, models.text
+    by_id = {m["id"]: m for m in models.json()["data"]}
+    assert set(by_id) == {"ov-chat", "col-chat", "oll-embed"}
+    assert by_id["ov-chat"]["owned_by"] == "openvino"
+    assert by_id["col-chat"]["owned_by"] == "colibri"
+    assert by_id["oll-embed"]["owned_by"] == "ollaya"
+    assert models.json()["object"] == "list"
+
+    # LiteLLM /v1/model/info: only backends exposing it are aggregated.
+    info = client.get("/v1/model/info", headers=auth)
+    assert info.status_code == 200, info.text
+    assert [d["model_name"] for d in info.json()["data"]] == ["ov-chat"]
+    assert info.json()["data"][0]["owned_by"] == "openvino"
+
+    # Scope + allowed_models filtering on both discovery endpoints.
+    narrow = create_token(
+        client, headers, user["id"], label="narrow-v1",
+        scopes=["colibri"], allowed_models=["col-chat"],
+    )
+    auth_n = auth_header(narrow["token"])
+    assert [m["id"] for m in client.get("/v1/models", headers=auth_n).json()["data"]] == ["col-chat"]
+    assert client.get("/v1/model/info", headers=auth_n).json()["data"] == []
+
+    # Unauthenticated is rejected.
+    assert client.get("/v1/models").status_code == 401
+    assert client.get("/v1/model/info").status_code == 401
+
+    # Audit logs record the unified route cleanly (no 'Unknown backend v1' 404s).
+    logs = client.get("/api/admin/logs?backend=v1", headers=headers).json()
+    assert logs["total"] >= 4
+    assert sum(1 for l in logs["items"] if l["status"] == 200) >= 4
+    assert not any("Unknown backend" in (l["error"] or "") for l in logs["items"])
+
+
+def test_unified_v1_auto_routing_and_explicit_routes(unified_app):
+    client = unified_app.client
+    headers = login(client)
+    user = create_user(client, headers, "route-agent")
+    tok = create_token(client, headers, user["id"], scopes=["*"])
+    auth = auth_header(tok["token"])
+
+    for path, model, expected_backend in (
+        ("/v1/chat/completions", "ov-chat", "openvino"),
+        ("/v1/chat/completions", "col-chat", "colibri"),
+        ("/v1/completions", "col-chat", "colibri"),
+        ("/v1/embeddings", "oll-embed", "ollaya"),
+    ):
+        r = client.post(path, json={"model": model, "stream": False}, headers=auth)
+        assert r.status_code == 200, (path, model, r.text)
+        assert r.json()["backend"] == expected_backend
+        assert r.json()["path"] == path
+        assert r.json()["model"] == model
+
+    # Unknown model / missing model return clean errors, never 'Unknown backend v1'.
+    unknown = client.post("/v1/chat/completions", json={"model": "no-such-model"}, headers=auth)
+    assert unknown.status_code == 404 and "Unknown model" in unknown.json()["detail"]
+    missing = client.post("/v1/chat/completions", json={}, headers=auth)
+    assert missing.status_code == 400 and "model" in missing.json()["detail"].lower()
+
+    # Token scope & allowed_models enforcement on unified POST.
+    narrow = create_token(
+        client, headers, user["id"], label="route-narrow",
+        scopes=["colibri"], allowed_models=["col-chat"],
+    )
+    auth_n = auth_header(narrow["token"])
+    assert client.post("/v1/chat/completions", json={"model": "col-chat"}, headers=auth_n).status_code == 200
+    denied_model = client.post("/v1/chat/completions", json={"model": "ov-chat"}, headers=auth_n)
+    assert denied_model.status_code == 403 and "model" in denied_model.json()["detail"].lower()
+    # With no allowed_models restriction, out-of-scope backend models are not candidates.
+    scoped_only = create_token(client, headers, user["id"], label="scope-only", scopes=["colibri"])
+    denied_scope = client.post("/v1/embeddings", json={"model": "oll-embed"}, headers=auth_header(scoped_only["token"]))
+    assert denied_scope.status_code == 404 and "Unknown model" in denied_scope.json()["detail"]
+
+    # Explicit /<backend>/v1/... routes remain 100% intact.
+    explicit = client.get("/openvino/v1/models", headers=auth)
+    assert explicit.status_code == 200 and explicit.json()["object"] == "list"
+    assert [m["id"] for m in explicit.json()["data"]] == ["ov-chat"]
+    explicit_post = client.post("/ollaya/v1/chat/completions", json={"model": "col-chat"}, headers=auth)
+    assert explicit_post.status_code == 200 and explicit_post.json()["backend"] == "ollaya"
+
+
+# --------------------------------------------------- host_header + strict probes
+
+def test_host_header_propagates_to_probe_and_proxy(tmp_path, monkeypatch, host_strict_upstream):
+    from app.main import _load_config
+    shipped = _load_config(ROOT / "config.yaml")["backends"]
+    assert shipped["colibri"]["host_header"] == "localhost"
+    assert shipped["ollaya"]["host_header"] == "localhost"
+    cfg = tmp_path / "host-header.yaml"
+    cfg.write_text(
+        "limits:\n  ip_rpm: 1000\n  ip_burst: 1000\n"
+        "backends:\n  colibri:\n    enabled: true\n"
+        f"    upstream_url: {host_strict_upstream}\n"
+        "    host_header: localhost\n",
+        encoding="utf-8",
+    )
+    app = _isolated_app(tmp_path, monkeypatch, host_strict_upstream, config_path=cfg, db_name="host-hdr.db")
+    assert app.state.gw.backends["colibri"]["host_header"] == "localhost"
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        probe = next(b for b in client.get("/api/admin/overview", headers=headers).json()["backends"] if b["name"] == "colibri")
+        assert probe["status"] == "up", probe
+        user = create_user(client, headers, "host-user")
+        tok = create_token(client, headers, user["id"], scopes=["colibri"])
+        r = client.get("/colibri/v1/models", headers=auth_header(tok["token"]))
+        assert r.status_code == 200, r.text
+        assert r.json()["data"][0]["id"] == "host-model"
+        models = client.get("/v1/models", headers=auth_header(tok["token"]))
+        assert models.status_code == 200, models.text
+        assert [m["id"] for m in models.json()["data"]] == ["host-model"]
+
+
+@pytest.mark.parametrize("status", [403, 404, 503])
+def test_health_probe_only_2xx_is_up(tmp_path, monkeypatch, fixed_health_upstream_factory, status):
+    upstream = fixed_health_upstream_factory(status)
+    _run_strict_probe_case(tmp_path, monkeypatch, upstream, status)
+
+
+def _run_strict_probe_case(tmp_path, monkeypatch, upstream, status):
+    cfg = tmp_path / f"probe-{status}.yaml"
+    cfg.write_text(
+        "limits:\n  ip_rpm: 1000\n  ip_burst: 1000\n"
+        "backends:\n  colibri:\n    enabled: true\n"
+        f"    upstream_url: {upstream}\n"
+        "    host_header: localhost\n",
+        encoding="utf-8",
+    )
+    app = _isolated_app(tmp_path, monkeypatch, upstream, config_path=cfg, db_name=f"probe-{status}.db")
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        probe = next(b for b in client.get("/api/admin/overview", headers=headers).json()["backends"] if b["name"] == "colibri")
+        assert probe["status"] == "down", probe
+        assert f"HTTP {status}" in probe["error"]
+
+
+def test_qmd_env_wiring_ready_count(tmp_path, monkeypatch, upstream):
+    app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="qmd-ready.db",
+        OPENVINO_ENABLED="true", OPENVINO_UPSTREAM_URL=upstream,
+        COLIBRI_ENABLED="true", COLIBRI_UPSTREAM_URL=upstream,
+        OLLAYA_ENABLED="true", OLLAYA_UPSTREAM_URL=upstream,
+        K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=upstream,
+        QMD_ENABLED="true", QMD_UPSTREAM_URL=upstream,
+    )
+    assert app.state.gw.backend_enabled("qmd") is True
+    with TestClient(app, base_url="https://testserver") as client:
+        ready = client.get("/ready").json()
+        assert ready["status"] == "ready"
+        assert ready["backends_enabled"] == 5
 

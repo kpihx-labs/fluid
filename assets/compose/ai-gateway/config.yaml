@@ -1,4 +1,4 @@
-# AI Gateway v2.2 configuration — 100% agnostic, all origins/secrets injected via .env
+# AI Gateway v2.3 configuration — 100% agnostic, all origins/secrets injected via .env
 # Auth / brute-force protection (disabled by default; toggle via env/config)
 auth:
   lockout_enabled: ${AI_GATEWAY_LOCKOUT_ENABLED:-false}
@@ -19,6 +19,11 @@ limits:
 # Each backend supports a primary upstream_url plus an ordered 'upstreams' list
 # (comma-separated env string or YAML list). Requests fail over to the next
 # upstream on connect error, timeout or HTTP 502/503/504.
+# Optional per-backend settings:
+#   host_header: override the HTTP Host header in health probes and proxied
+#                requests (e.g. localhost for local origins that reject FQDN Hosts)
+#   openai_compatible: include in the unified /v1/* router (default: discovery_kind == models)
+#   models: optional static model ID list for unified /v1/* routing before discovery
 backends:
   # Exposed via an internal encrypted origin (e.g. Tailscale Serve HTTPS)
   openvino:
@@ -28,6 +33,7 @@ backends:
     verify_tls: ${OPENVINO_VERIFY_TLS:-true}
     max_concurrency: ${OPENVINO_MAX_CONCURRENCY:-4}
     timeout_sec: ${OPENVINO_TIMEOUT_SEC:-600}
+    openai_compatible: true
 
   # Additional backends (set <NAME>_UPSTREAM_URL or <NAME>_UPSTREAMS in .env to activate)
   colibri:
@@ -37,6 +43,8 @@ backends:
     verify_tls: true
     max_concurrency: 2
     timeout_sec: 600
+    host_header: localhost
+    openai_compatible: true
 
   ollaya:
     enabled: ${OLLAYA_ENABLED:-false}
@@ -45,6 +53,8 @@ backends:
     verify_tls: true
     max_concurrency: 8
     timeout_sec: 60
+    host_header: localhost
+    openai_compatible: true
 
   # k-ais exposes capabilities at /capabilities instead of /v1/models
   k-ais:
@@ -56,6 +66,7 @@ backends:
     verify_tls: true
     max_concurrency: 8
     timeout_sec: 60
+    openai_compatible: false
 
   hex:
     enabled: ${HEX_ENABLED:-false}
@@ -64,6 +75,7 @@ backends:
     verify_tls: true
     max_concurrency: 4
     timeout_sec: 300
+    openai_compatible: false
 
   qmd:
     enabled: ${QMD_ENABLED:-false}
@@ -72,3 +84,4 @@ backends:
     verify_tls: true
     max_concurrency: 8
     timeout_sec: 60
+    openai_compatible: false

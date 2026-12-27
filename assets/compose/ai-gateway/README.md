@@ -1,6 +1,6 @@
-# AI Gateway v2 (`fluid` stack)
+# AI Gateway v2.3 (`fluid` stack)
 
-Agnostic, security-hardened AI gateway with a SQLite-backed **Admin Control Plane** and an authenticated zero-buffering streaming reverse proxy (`/openvino/...`, `/colibri/...`, `/ollaya/...`, `/hex/...`, `/qmd/...`, or any backend named in `config.yaml`).
+Agnostic, security-hardened AI gateway with a SQLite-backed **Admin Control Plane**, an authenticated zero-buffering streaming reverse proxy (`/openvino/...`, `/colibri/...`, `/ollaya/...`, `/hex/...`, `/qmd/...`, or any backend named in `config.yaml`), and a unified OpenAI-compatible `/v1/*` router.
 
 All state lives in `/data/ai_gateway.db` (SQLite WAL on named volume `ai_gateway_data`). **Zero default usage tokens**: the gateway boots with no API credentials until an administrator creates users and tokens in the dashboard.
 
@@ -27,6 +27,13 @@ openssl rand -hex 32
 
 ### 2. Configure backends (100% agnostic)
 Expose each backend on an encrypted internal origin (e.g. `tailscale serve --bg --https=<port> http://127.0.0.1:<port>`), then set `AI_GATEWAY_HOST`, `<BACKEND>_ENABLED=true` and `<BACKEND>_UPSTREAM_URL` in `.env`. No hostnames or IPs are hardcoded in code or defaults.
+
+Optional per-backend keys in `config.yaml`:
+- `host_header`: override the HTTP `Host` header sent in health probes, catalog discovery and proxied requests (e.g. `localhost` for origins that reject FQDN `Host` headers with 403).
+- `openai_compatible`: include the backend in the unified `/v1/*` router (default: `true` when `discovery_path` is `/v1/models`).
+- `models`: optional static model ID list used for auto-routing before dynamic `/v1/models` discovery.
+
+Health probes are strict: **only HTTP 2xx** marks an upstream UP; 3xx/403/404/5xx mark it DOWN.
 
 ### 3. Deploy via Fluid
 ```bash
@@ -55,3 +62,7 @@ fluid place ai-gateway
 - `GET /health` — liveness (`{"status":"ok"}`)
 - `GET /ready` — readiness (admin configured + backends configured)
 - `GET /services` — authenticated list of backends allowed for the presented token
+- `GET /v1/models` — aggregated OpenAI model catalog across enabled, in-scope OpenAI-compatible backends (`openvino`, `colibri`, `ollaya`), filtered by token scopes and `allowed_models`
+- `GET /v1/model/info` — aggregated LiteLLM `/v1/model/info` from backends exposing it, filtered by token permissions
+- `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` — auto-route by the `model` field to the enabled backend owning that model
+- `<backend>/...` — explicit per-backend proxy routes remain intact

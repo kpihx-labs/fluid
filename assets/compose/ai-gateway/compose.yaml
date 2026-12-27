@@ -25,6 +25,13 @@ services:
       - AI_GATEWAY_DB_PATH=/data/ai_gateway.db
       - AI_GATEWAY_WWW_DIR=/app/www
       - TZ=${TZ:-UTC}
+      # Explicit QMD wiring in addition to env_file (ensures fresh env on recreate).
+      - QMD_ENABLED=${QMD_ENABLED:-false}
+      - QMD_UPSTREAM_URL=${QMD_UPSTREAM_URL:-}
+      - QMD_UPSTREAMS=${QMD_UPSTREAMS:-}
+    # Agnostic Docker-to-host alias (e.g. host-published services); no personal hosts.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ai_gateway_data:/data

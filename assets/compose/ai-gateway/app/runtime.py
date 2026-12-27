@@ -109,6 +109,7 @@ class GatewayState:
     probe_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
     upstream_health: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     catalog_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
+    model_info_cache: dict[str, tuple[float, bool, list[dict[str, Any]]]] = field(default_factory=dict)
 
     def reload_settings(self) -> dict[str, Any]:
         self.settings = self.db.get_settings()
@@ -277,6 +278,10 @@ class GatewayState:
 
     async def _probe_upstream(self, name: str, cfg: dict[str, Any], url: str) -> dict[str, Any]:
         t0 = time.monotonic()
+        headers = {}
+        host_header = cfg.get("host_header") or ""
+        if host_header:
+            headers["Host"] = host_header
         try:
             async with httpx.AsyncClient(
                 base_url=url,
@@ -284,8 +289,9 @@ class GatewayState:
                 timeout=httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0),
                 follow_redirects=False,
             ) as client:
-                resp = await client.get("/health")
-            status = "up" if resp.status_code < 500 else "down"
+                resp = await client.get("/health", headers=headers)
+            # Strict: ONLY 2xx is healthy. 3xx/403/404/5xx are all DOWN.
+            status = "up" if 200 <= resp.status_code < 300 else "down"
             err = "" if status == "up" else f"HTTP {resp.status_code}"
         except Exception as exc:
             status, err = "down", type(exc).__name__

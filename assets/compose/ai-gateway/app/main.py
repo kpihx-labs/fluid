@@ -1,4 +1,4 @@
-"""AI Gateway v2.2 — FastAPI admin dashboard + failover streaming reverse proxy."""
+"""AI Gateway v2.3 — FastAPI admin dashboard + unified /v1/* & failover streaming reverse proxy."""
 
 from __future__ import annotations
 
@@ -218,14 +218,62 @@ def _extract_catalog_names(payload: Any, kind: str) -> list[str]:
     return names[:200]
 
 
+def _upstream_headers(cfg: dict[str, Any]) -> dict[str, str]:
+    """Headers applied to health probes, discovery and proxied upstream requests."""
+    headers: dict[str, str] = {}
+    host_header = cfg.get("host_header") or ""
+    if host_header:
+        headers["Host"] = host_header
+    if cfg.get("upstream_api_key"):
+        headers["Authorization"] = f"Bearer {cfg['upstream_api_key']}"
+    return headers
+
+
+def _model_info_name(item: dict[str, Any]) -> str:
+    for key in ("model_name", "id", "name"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+async def _fetch_model_info(cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch LiteLLM /v1/model/info from upstreams that expose it; return (items, supported)."""
+    headers = _upstream_headers(cfg)
+    for url in cfg["upstreams"]:
+        try:
+            async with httpx.AsyncClient(
+                base_url=url,
+                verify=cfg["verify_tls"],
+                timeout=httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0),
+                follow_redirects=False,
+            ) as client:
+                resp = await client.get("/v1/model/info", headers=headers)
+            if resp.status_code == 404:
+                return [], False
+            if resp.status_code >= 400:
+                continue
+            payload = resp.json()
+            if isinstance(payload, dict):
+                data = payload.get("data")
+                if isinstance(data, list):
+                    return [d for d in data if isinstance(d, dict)], True
+                if "model_name" in payload or "model_info" in payload:
+                    return [payload], True
+            elif isinstance(payload, list):
+                return [d for d in payload if isinstance(d, dict)], True
+            return [], False
+        except Exception:
+            continue
+    return [], False
+
+
 async def _fetch_catalog(cfg: dict[str, Any]) -> tuple[list[str], str]:
     """Fetch discovery data from the first reachable upstream in priority order."""
     path = cfg["discovery_path"]
     kind = cfg["discovery_kind"]
     last_err = "no upstreams"
-    headers = {}
-    if cfg["upstream_api_key"]:
-        headers["Authorization"] = f"Bearer {cfg['upstream_api_key']}"
+    headers = _upstream_headers(cfg)
     for url in cfg["upstreams"]:
         try:
             async with httpx.AsyncClient(
@@ -313,6 +361,16 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             discovery_path = "/" + discovery_path
         kind = "capabilities" if "capabilities" in discovery_path.lower() else "models"
         enabled = _bool(bcfg.get("enabled"), False) and bool(unique_urls)
+        openai_compatible = bcfg.get("openai_compatible")
+        if openai_compatible is None:
+            openai_compatible = kind == "models"
+        static_models = bcfg.get("models") or []
+        if isinstance(static_models, str):
+            static_models = [m.strip() for m in static_models.split(",") if m.strip()]
+        elif isinstance(static_models, (list, tuple)):
+            static_models = [str(m).strip() for m in static_models if str(m).strip()]
+        else:
+            static_models = []
         backends[name] = {
             "enabled": enabled,
             "upstream_url": unique_urls[0] if unique_urls else "",
@@ -322,6 +380,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "max_concurrency": int(bcfg.get("max_concurrency") or limits_cfg.get("max_concurrency_per_backend") or 8),
             "strip_prefix": _bool(bcfg.get("strip_prefix"), True),
             "upstream_api_key": str(bcfg.get("upstream_api_key") or "").strip(),
+            "host_header": str(bcfg.get("host_header") or "").strip(),
+            "openai_compatible": _bool(openai_compatible, False),
+            "models": list(dict.fromkeys(static_models))[:200],
             "discovery_path": discovery_path,
             "discovery_kind": kind,
             "test_path": str(bcfg.get("test_path") or "/v1/chat/completions").strip(),
@@ -404,7 +465,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
     app = FastAPI(
         title="AI Gateway",
-        version="2.2",
+        version="2.3",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -776,10 +837,214 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         ]
         return JSONResponse({"services": allowed, "user": user["name"], "token_prefix": tok["prefix"]})
 
+    # ------------------------------------------------------ unified /v1/* router
+
+    def _audit_v1(
+        request: Request,
+        tok: dict[str, Any] | None,
+        user: dict[str, Any] | None,
+        model: str,
+        status_code: int,
+        error: str,
+        t0: float,
+    ) -> None:
+        row = gw.db.insert_log(
+            client_ip=_client_ip(request),
+            user_id=user["id"] if user else None,
+            user_name=user["name"] if user else "",
+            token_prefix=tok["prefix"] if tok else "",
+            backend="v1",
+            model=model,
+            method=request.method,
+            path=request.url.path[:512],
+            status=status_code,
+            latency_ms=round((time.monotonic() - t0) * 1000, 1),
+            error=error[:500],
+        )
+        gw.publish_event("request", row)
+
+    def _v1_candidates(tok: dict[str, Any]) -> list[str]:
+        """Enabled, in-scope OpenAI-compatible backends in config priority order."""
+        scopes = tok["scopes"]
+        return [
+            name for name in gw.backends
+            if gw.backend_enabled(name)
+            and gw.backends[name]["openai_compatible"]
+            and gw.backend_urls(name)
+            and ("*" in scopes or name in scopes)
+        ]
+
+    def _model_allowed(tok: dict[str, Any], model: str) -> bool:
+        allowed = tok["allowed_models"]
+        return not allowed or "*" in allowed or model in allowed
+
+    async def _v1_backend_models(name: str, cfg: dict[str, Any]) -> list[str]:
+        if cfg["models"]:
+            return cfg["models"]
+        now = time.monotonic()
+        cached = gw.catalog_cache.get(name)
+        if cached and now - cached[0] < CATALOG_TTL_SEC:
+            return cached[1]["items"]
+        items, err = await _fetch_catalog(cfg)
+        gw.catalog_cache[name] = (now, {"items": items, "catalog_error": err})
+        return items
+
+    async def _v1_model_info(name: str, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        cached = gw.model_info_cache.get(name)
+        if cached:
+            if now - cached[0] < 15.0 and cached[1]:
+                return cached[2]
+            if now - cached[0] < 60.0 and not cached[1]:
+                return []
+        items, supported = await _fetch_model_info(cfg)
+        gw.model_info_cache[name] = (now, supported, items)
+        return items if supported else []
+
+    async def _v1_authorized(
+        request: Request, t0: float
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, JSONResponse | None]:
+        ip = _client_ip(request)
+        ok, retry = gw.ip_limiter.allow(ip)
+        if not ok:
+            err = "IP rate limit exceeded"
+            _audit_v1(request, None, None, "", 429, err, t0)
+            return None, None, _err(err, 429, retry)
+        tok, user, err, code = _authenticate_token(request, gw)
+        if code != 200:
+            _audit_v1(request, tok, user, "", code, err, t0)
+            return None, None, _err(err, code)
+        assert tok is not None and user is not None
+        tlim = await gw.get_token_limiter(tok["id"], tok["rpm_override"], tok["burst_override"])
+        ok, retry = tlim.allow(f"tok:{tok['id']}")
+        if not ok:
+            err = "Token rate limit exceeded"
+            _audit_v1(request, tok, user, "", 429, err, t0)
+            return None, None, _err(err, 429, retry)
+        if user["rpm_limit"] or user["burst_limit"]:
+            ulim = await gw.get_user_limiter(user["id"], user["rpm_limit"], user["burst_limit"])
+            if ulim is not None:
+                ok_u, retry_u = ulim.allow(f"u:{user['id']}")
+                if not ok_u:
+                    err = "User rate limit exceeded"
+                    _audit_v1(request, tok, user, "", 429, err, t0)
+                    return None, None, _err(err, 429, retry_u)
+        return tok, user, None
+
+    @app.get("/v1/models")
+    async def unified_models(request: Request) -> Response:
+        """Aggregate OpenAI /v1/models across enabled, in-scope backends."""
+        t0 = time.monotonic()
+        tok, user, err_resp = await _v1_authorized(request, t0)
+        if err_resp is not None:
+            return err_resp
+        assert tok is not None
+        names = _v1_candidates(tok)
+        discovered = await asyncio.gather(
+            *(_v1_backend_models(n, gw.backend_config(n)) for n in names if gw.backend_config(n))
+        )
+        data: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for name, models in zip([n for n in names if gw.backend_config(n)], discovered):
+            for model in models:
+                if model in seen or not _model_allowed(tok, model):
+                    continue
+                seen.add(model)
+                data.append({"id": model, "object": "model", "created": 0, "owned_by": name})
+        gw.db.touch_token(tok["id"])
+        _audit_v1(request, tok, user, "", 200, "", t0)
+        return JSONResponse({"object": "list", "data": data})
+
+    @app.get("/v1/model/info")
+    async def unified_model_info(request: Request) -> Response:
+        """Aggregate LiteLLM /v1/model/info from backends that expose it."""
+        t0 = time.monotonic()
+        tok, user, err_resp = await _v1_authorized(request, t0)
+        if err_resp is not None:
+            return err_resp
+        assert tok is not None
+        names = _v1_candidates(tok)
+        configs = [(n, gw.backend_config(n)) for n in names]
+        configs = [(n, c) for n, c in configs if c is not None]
+        gathered = await asyncio.gather(*(_v1_model_info(n, c) for n, c in configs))
+        data: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for (name, _cfg), items in zip(configs, gathered):
+            for item in items:
+                model_name = _model_info_name(item)
+                if not model_name or model_name in seen or not _model_allowed(tok, model_name):
+                    continue
+                seen.add(model_name)
+                row = dict(item)
+                row.setdefault("owned_by", name)
+                data.append(row)
+        gw.db.touch_token(tok["id"])
+        _audit_v1(request, tok, user, "", 200, "", t0)
+        return JSONResponse({"object": "list", "data": data})
+
+    @app.post("/v1/chat/completions")
+    @app.post("/v1/completions")
+    @app.post("/v1/embeddings")
+    async def unified_completion(request: Request) -> Response:
+        """Auto-route OpenAI requests by 'model' to the enabled backend owning it."""
+        t0 = time.monotonic()
+        ip = _client_ip(request)
+        ok, retry = gw.ip_limiter.allow(ip)
+        if not ok:
+            err = "IP rate limit exceeded"
+            _audit_v1(request, None, None, "", 429, err, t0)
+            return _err(err, 429, retry)
+        tok, user, err, code = _authenticate_token(request, gw)
+        if code != 200:
+            _audit_v1(request, tok, user, "", code, err, t0)
+            return _err(err, code)
+        assert tok is not None and user is not None
+
+        max_body = int(gw.settings["max_body_bytes"])
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > max_body:
+            _audit_v1(request, tok, user, "", 413, "Payload too large", t0)
+            return _err("Payload too large", 413)
+        body = await request.body()
+        if len(body) > max_body:
+            _audit_v1(request, tok, user, "", 413, "Payload too large", t0)
+            return _err("Payload too large", 413)
+
+        model = _extract_model(body, request.headers.get("content-type", ""))
+        if not model:
+            err = "Missing 'model' field"
+            _audit_v1(request, tok, user, "", 400, err, t0)
+            return _err(err, 400)
+        if not _model_allowed(tok, model):
+            err = "Model not allowed by token"
+            _audit_v1(request, tok, user, model, 403, err, t0)
+            return _err(err, 403)
+
+        candidates = _v1_candidates(tok)
+        if not candidates:
+            err = "Token lacks scope for any OpenAI-compatible backend"
+            _audit_v1(request, tok, user, model, 403, err, t0)
+            return _err(err, 403)
+
+        # Static model lists take precedence, then dynamically discovered catalogs.
+        chosen = next((n for n in candidates if model in gw.backends[n]["models"]), None)
+        if chosen is None:
+            discovered = await asyncio.gather(
+                *(_v1_backend_models(n, gw.backend_config(n)) for n in candidates if gw.backend_config(n))
+            )
+            for name, models in zip([n for n in candidates if gw.backend_config(n)], discovered):
+                if model in models:
+                    chosen = name
+                    break
+        if chosen is None:
+            err = f"Unknown model '{model}'"
+            _audit_v1(request, tok, user, model, 404, err, t0)
+            return _err(err, 404)
+        return await _proxy_request(chosen, request.url.path.lstrip("/"), request)
+
     # ------------------------------------------------------------ proxy route
 
-    @app.api_route("/{backend}/{path:path}", methods=PROXY_METHODS)
-    async def proxy(backend: str, path: str, request: Request) -> Response:
+    async def _proxy_request(backend: str, path: str, request: Request) -> Response:
         t0 = time.monotonic()
         ip = _client_ip(request)
         settings = gw.settings
@@ -921,8 +1186,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 k: v for k, v in request.headers.items()
                 if k.lower() not in HOP_BY_HOP_HEADERS
             }
-            if bcfg["upstream_api_key"]:
-                fwd_headers["Authorization"] = f"Bearer {bcfg['upstream_api_key']}"
+            fwd_headers.update(_upstream_headers(bcfg))
 
             target_path = f"/{path}" if bcfg["strip_prefix"] else f"/{backend}/{path}"
             if request.url.query:
@@ -956,8 +1220,16 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                         await candidate.aclose()
                         gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
                         status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
-                    else:
+                    elif 200 <= candidate.status_code < 300:
                         gw.record_upstream_outcome(backend, url, "up", latency_ms, "")
+                        upstream_resp = candidate
+                        chosen_index = idx
+                        failovers = idx
+                        break
+                    else:
+                        # Strict health: non-2xx (including 403/404) is never "up".
+                        gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
+                        status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
                         upstream_resp = candidate
                         chosen_index = idx
                         failovers = idx
@@ -1021,6 +1293,11 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         finally:
             if not streaming:
                 finish(status_code, error)
+
+    @app.api_route("/{backend}/{path:path}", methods=PROXY_METHODS)
+    async def proxy(backend: str, path: str, request: Request) -> Response:
+        """Explicit /<backend>/... proxy route (kept 100% intact)."""
+        return await _proxy_request(backend, path, request)
 
     return app
 
