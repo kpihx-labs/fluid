@@ -184,10 +184,10 @@ async function refresh() {
 }
 
 const tileLayers = {
-  dark: ['https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
-    '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> © <a href="https://carto.com/attributions">CARTO</a>'],
-  street: ['https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-    '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> © <a href="https://carto.com/attributions">CARTO</a>'],
+  dark: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'],
+  street: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'],
   satellite: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
     'Tiles © Esri, Maxar, Earthstar Geographics and the GIS User Community'],
 };
@@ -221,6 +221,7 @@ function applyLayer() {
   }
   $('offline').hidden = true;
   $('map').hidden = false;
+  $('map').classList.toggle('map-dark-tiles', layer === 'dark');
   $('map-status').hidden = true;
   if (!map) {
     map = L.map('map', {zoomControl: false, worldCopyJump: true}).setView([25, 0], 2);

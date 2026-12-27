@@ -138,3 +138,4 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); paddin
   .manage { padding: 13px; }
 }
 .leaflet-top.leaflet-right { top: 62px; }
+.map-dark-tiles .leaflet-tile-pane { filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(92%); }
