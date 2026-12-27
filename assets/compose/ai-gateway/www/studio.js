@@ -981,8 +981,10 @@ function buildSystemOne(app) {
     const questions = {};
     for (const row of rows) {
       const q = row._get();
-      const entry = { type: q.type === 'enum' ? 'choice' : q.type, instructions: q.instructions };
-      if (q.type === 'enum' && q.options.length) entry.options = q.options;
+      const isChoice = q.type === 'enum' || q.type === 'choice';
+      const entry = isChoice
+        ? { type: 'choice', criteria: q.instructions, ...(q.options.length ? { options: q.options } : {}) }
+        : { type: q.type, instructions: q.instructions };
       questions[q.key] = entry;
     }
     const b = backendSel.value || 'ollaya';
@@ -1045,7 +1047,7 @@ function buildSystemOne(app) {
       clear(questionsHost);
       rows = [];
       for (const [key, q] of Object.entries(p.questions)) {
-        addRow({ name: key, type: q.type === 'choice' ? 'enum' : q.type, instructions: q.instructions, options: q.options });
+        addRow({ name: key, type: q.type === 'choice' ? 'enum' : q.type, instructions: q.criteria || q.instructions, options: q.options });
       }
     }
   } };
@@ -2825,7 +2827,7 @@ class StudioApp {
         badge(this.state.simulation ? 'BEARER SIMULATION' : 'ADMIN EXECUTE', this.state.simulation ? 'warn' : 'accent'),
         badge(url.startsWith('/api/admin') ? 'PROTECTED ENVELOPE' : 'DIRECT BACKEND')
       ),
-      preview.file ? el('div', { class: 'st-file-chip' }, `FILE ${preview.file.name} · ${formatBytes(preview.file.size)}`) : null,
+      ...(preview.file ? [el('div', { class: 'st-file-chip' }, `FILE ${preview.file.name} · ${formatBytes(preview.file.size)}`)] : []),
       el('div', { class: 'st-card-title', text: 'PAYLOAD' }),
       el('pre', { class: 'st-pre st-pre-wrap', text: preview.formData ? formatJSON({ ...preview.formData, [preview.fileField || 'file']: preview.file ? `<${preview.file.name}>` : '<no file>' }) : (preview.body !== undefined ? formatJSON(preview.body) : '(no body)') }),
       el('div', { class: 'st-hint', text: 'Updates on every form edit. Raw Editor is bidirectional.' })
