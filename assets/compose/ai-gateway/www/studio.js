@@ -589,11 +589,14 @@ function button(label, onclick, cls = '') {
   return el('button', { type: 'button', class: `st-btn ${cls}`.trim(), onclick }, label);
 }
 
-function copyButton(getText, label = 'Copy') {
-  return button(label, async () => {
+function copyButton(getText, label = 'Copy', cls = 'sm') {
+  return button(label, async (ev) => {
+    // Keep summary-embedded copy buttons from toggling their parent <details>.
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    if (ev && ev.preventDefault) ev.preventDefault();
     const ok = await copyText(typeof getText === 'function' ? getText() : getText);
     toast(ok ? 'Copied to clipboard' : 'Clipboard unavailable', ok ? 'ok' : 'err');
-  }, 'sm');
+  }, cls);
 }
 
 function subtabs(items, initial, onChange) {
@@ -2190,8 +2193,7 @@ function buildDocuments(app) {
         badge(`${kfs.length} KEYFRAMES`, 'violet'),
         badge(`ASR ${asrEngine}`, 'accent'),
         badge(`${meta.latencyMs} ms submit`, 'accent'),
-        button('↓ Download keyframes ZIP', () => downloadBlob(zipBlob, `${jobId}-keyframes.zip`), 'sm primary'),
-        copyButton(() => md, 'Copy Markdown')
+        button('↓ Download keyframes ZIP', () => downloadBlob(zipBlob, `${jobId}-keyframes.zip`), 'sm primary')
       ),
       loading
     );
@@ -2279,9 +2281,13 @@ function buildDocuments(app) {
         ),
         result.transcript ? el('div', { class: 'st-kf-transcript-text', text: result.transcript }) : el('div', { class: 'st-hint', text: 'No transcript returned.' })
       ),
-      md ? el('div', { class: 'st-card' }, el('div', { class: 'st-card-title', text: 'Digest Markdown' }), markdown(md))
-        : el('div', { class: 'st-card' }, el('div', { class: 'st-hint', text: 'No markdown digest returned.' })),
-      el('details', { class: 'st-think' }, el('summary', { text: 'Raw Markdown' }), el('pre', { class: 'st-pre', text: md || 'No markdown digest returned.' }))
+      md ? el('details', { class: 'st-kf-raw-md' },
+          el('summary', {},
+            el('span', { class: 'st-kf-raw-md-label', text: 'Raw Digest Markdown' }),
+            copyButton(() => md, 'Copy Markdown', 'sm ghost st-kf-raw-md-copy')
+          ),
+          el('div', { class: 'st-kf-raw-md-body' }, markdown(md))
+        ) : null
     );
   }
 

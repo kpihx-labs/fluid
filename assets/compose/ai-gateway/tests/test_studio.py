@@ -3032,7 +3032,12 @@ class FakeNode {
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
   addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
   dispatch(t, ev = {}) {
-    for (const f of (this.listeners[t] || [])) f({ preventDefault() {}, target: this, ...ev });
+    const e = { preventDefault() {}, stopPropagation() { this._stopped = true; }, target: this, ...ev };
+    let node = this;
+    while (node && !e._stopped) {
+      for (const f of (node.listeners[t] || [])) f(e);
+      node = node.parentNode;
+    }
   }
   getContext() {
     return { clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
@@ -3069,7 +3074,7 @@ const document = {
     if (t === 'textarea') return new FakeTextArea(t);
     return new FakeNode(t);
   },
-  createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+  createTextNode(text) { return Object.assign(Object.create(FakeNode.prototype), { nodeType: 3, textContent: String(text) }); },
   getElementById() { return null; },
   querySelectorAll(sel) { return this._roots.flatMap((r) => r.querySelectorAll(sel)); },
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
@@ -3217,6 +3222,12 @@ const admin = {
   ocrTexts: docPane.querySelectorAll('.st-kf-card-ocr').map((n) => n.text),
   badges: docPane.querySelectorAll('.st-badge').map((n) => n.text),
   paneText: docPane.text,
+  rawMdDetails: docPane.querySelectorAll('.st-kf-raw-md').length,
+  rawMdOpen: docPane.querySelectorAll('.st-kf-raw-md').some((n) => 'open' in n.attributes),
+  rawMdSummary: docPane.querySelectorAll('.st-kf-raw-md').map((n) => n.querySelector('summary').text),
+  rawMdCopy: docPane.querySelectorAll('.st-kf-raw-md-copy').map((n) => n.text),
+  rawMdBody: docPane.querySelectorAll('.st-kf-raw-md-body').map((n) => n.text),
+  openDigestTitles: docPane.querySelectorAll('.st-card-title').filter((n) => n.text === 'Digest Markdown').length,
   createdUrls: adminCreated.length,
   trackedUrls: app.keyframeObjectUrls.length,
 };
@@ -3254,6 +3265,23 @@ const lightbox = {
   keydownBase,
   keydownAfterOpen,
   keydownAfterEscape: (docListeners.keydown || []).length,
+};
+
+// 2b) Clicking a keyframe card image or its expand affordance opens the lightbox.
+const kfImgs = docPane.querySelectorAll('.st-kf-img');
+const kfExpanders = docPane.querySelectorAll('.st-kf-expand');
+kfImgs[1].click();
+const imgLightboxCounter = (lightboxEl() && lightboxEl().querySelector('.st-kf-lb-counter') || {}).text || '';
+document.dispatch('keydown', { key: 'Escape' });
+kfExpanders[0].click();
+const expandLightboxCounter = (lightboxEl() && lightboxEl().querySelector('.st-kf-lb-counter') || {}).text || '';
+document.dispatch('keydown', { key: 'Escape' });
+const clickToLightbox = {
+  imgs: kfImgs.length,
+  expanders: kfExpanders.length,
+  imgLightboxCounter,
+  expandLightboxCounter,
+  closed: !lightboxEl() && app.keyframeLightboxClose === null,
 };
 
 // 3) Explicit revocation + revocation on capability switch.
@@ -3319,10 +3347,12 @@ const legacy = {
   archiveFetches: legacyCalls.filter((c) => (c.body.path || c.url).includes('/archive')).length,
   completedBadge: simPane.querySelectorAll('.st-badge').some((n) => n.text === 'COMPLETED'),
   zipButton: !!byText(simPane, '↓ Download keyframes ZIP'),
+  rawMdDetails: simPane.querySelectorAll('.st-kf-raw-md').length,
+  openMarkdownCards: simPane.querySelectorAll('.st-md').length,
 };
 
 console.log(JSON.stringify({
-  admin, afterSecond, afterFirst, lightbox, explicitRevoke, capSwitchRevoke, token, legacy,
+  admin, afterSecond, afterFirst, lightbox, clickToLightbox, explicitRevoke, capSwitchRevoke, token, legacy,
 }));
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -3362,8 +3392,16 @@ def test_studio_js_keyframe_viewer_admin_and_token_modes():
     assert "COMPLETED" in admin["badges"]
     assert "2 KEYFRAMES" in admin["badges"]
     assert "ASR hex" in admin["badges"]
-    for expected in ("↓ Download keyframes ZIP", "Hello world", "ASR transcript", "Raw Markdown"):
+    for expected in ("↓ Download keyframes ZIP", "Hello world", "ASR transcript", "Raw Digest Markdown", "Copy Markdown"):
         assert expected in admin["paneText"]
+
+    # Digest Markdown is collapsed by default behind Raw Digest Markdown + subtle copy button.
+    assert admin["rawMdDetails"] == 1
+    assert admin["rawMdOpen"] is False
+    assert admin["rawMdSummary"] == ["Raw Digest MarkdownCopy Markdown"]
+    assert admin["rawMdCopy"] == ["Copy Markdown"]
+    assert admin["rawMdBody"] == ["Digest"]
+    assert admin["openDigestTitles"] == 0
 
     # Object URLs created and tracked by the app.
     assert admin["createdUrls"] >= 2
@@ -3388,6 +3426,13 @@ def test_studio_js_keyframe_viewer_admin_and_token_modes():
     assert lb["closed"]
     assert lb["keydownAfterOpen"] == lb["keydownBase"] + 1
     assert lb["keydownAfterEscape"] == lb["keydownBase"]
+
+    # Both the card image and its expand button open the fullscreen Lightbox cleanly.
+    ctl = d["clickToLightbox"]
+    assert ctl["imgs"] == 2 and ctl["expanders"] == 2
+    assert ctl["imgLightboxCounter"] == "2 / 2"
+    assert ctl["expandLightboxCounter"] == "1 / 2"
+    assert ctl["closed"]
 
     # Explicit revocation + capability switch revocation.
     assert d["explicitRevoke"]["created"] >= 2
@@ -3416,6 +3461,8 @@ def test_studio_js_keyframe_viewer_admin_and_token_modes():
     assert legacy["archiveFetches"] == 1
     assert legacy["completedBadge"]
     assert legacy["zipButton"]
+    assert legacy["rawMdDetails"] == 0
+    assert legacy["openMarkdownCards"] == 1
 
 
 # ------------------------------- System-1 question type / preset regression (Node)

@@ -684,6 +684,24 @@ body {
 }
 .st-kf-transcript-text { max-height: 420px; }
 .st-kf-transcript { min-width: 0; max-width: 100%; }
+.st-kf-raw-md {
+  min-width: 0; max-width: 100%;
+  border: 1px dashed var(--st-border-strong); border-radius: var(--st-radius-sm);
+  background: rgba(167, 139, 250, .05); padding: 8px 12px;
+}
+.st-kf-raw-md summary {
+  display: flex; align-items: center; gap: 10px; cursor: pointer;
+  list-style: none; font-size: 11.5px; font-weight: 600; color: var(--st-violet);
+}
+.st-kf-raw-md summary::-webkit-details-marker { display: none; }
+.st-kf-raw-md summary::before { content: '▸'; font-size: 10px; color: var(--st-faint); }
+.st-kf-raw-md[open] summary::before { content: '▾'; }
+.st-kf-raw-md-label { flex: 1 1 auto; }
+.st-kf-raw-md .st-kf-raw-md-copy { min-height: 26px; padding: 2px 7px; font-size: 10.5px; }
+.st-kf-raw-md-body {
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--st-border);
+  overflow-wrap: anywhere; word-break: break-word;
+}
 
 /* Fullscreen keyframe lightbox — above drawers (70) and toasts (100) */
 .st-kf-lightbox {
