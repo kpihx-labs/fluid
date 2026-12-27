@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!config.yaml
+!app/
+!app/*.py
+!app/derp.json
+!www/
+!www/*.html
+!www/*.css
+!www/*.js

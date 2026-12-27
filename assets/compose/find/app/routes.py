@@ -1,0 +1,425 @@
+"""Device enrollment, scoped ingest, fleet views and wake-up command delivery."""
+
+import base64
+import binascii
+import json
+import secrets
+import time
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from fastapi import Depends, HTTPException, Query, Request, Response
+
+from app.auth import digest
+from app.db import event, row_json
+from app.geo import ble_fix, witness_fix
+from app.ingest import normalize, wire_data
+from app.models import Ack, Command, Connector, Device, Report, Token, TokenLabel
+
+COMMAND_TTL = 7 * 86400
+DELIVERY_LEASE = 180
+TOKEN_COLUMNS = "id, label, prefix, device_id, connector_id, created_at, revoked_at"
+DEVICE_SQL = """
+    SELECT d.*, r.ts AS last_seen, r.telemetry, f.ts AS fix_ts, f.lat, f.lon,
+           f.accuracy_m, f.source, f.attribution,
+           (SELECT count(*) FROM commands c
+            WHERE c.device_id=d.id AND c.status='pending' AND c.expires_at>?) AS pending_commands
+    FROM devices d
+    LEFT JOIN reports r ON r.id=(
+        SELECT id FROM reports WHERE device_id=d.id ORDER BY ts DESC, id DESC LIMIT 1
+    )
+    LEFT JOIN reports f ON f.id=(
+        SELECT id FROM reports WHERE device_id=d.id AND source IS NOT NULL ORDER BY ts DESC, id DESC LIMIT 1
+    )
+"""
+
+
+def device_json(row, now):
+    data = row_json(row, "telemetry", "attribution")
+    for field in ("last_seen", "fix_ts"):
+        age = max(0, now - data[field]) if data[field] is not None else None
+        name = "freshness" if field == "last_seen" else "fix_freshness"
+        data[name] = "unknown" if age is None else "fresh" if age < 1200 else "stale" if age < 7200 else "old"
+    data["battery_pct"] = (data["telemetry"] or {}).get("battery_pct")
+    return data
+
+
+def required(row, message="Resource not found"):
+    if row is None:
+        raise HTTPException(404, message)
+    return row
+
+
+def credentials(request, *, basic=False):
+    scheme, _, secret = request.headers.get("Authorization", "").partition(" ")
+    if basic and scheme.lower() == "basic":
+        try:
+            user, colon, secret = base64.b64decode(secret, validate=True).decode("ascii").partition(":")
+        except (ValueError, binascii.Error):
+            secret = ""
+        else:
+            if not (user and colon):
+                secret = ""
+    elif scheme.lower() != "bearer":
+        secret = ""
+    if not secret.startswith("find_") or len(secret) != 48:
+        raise HTTPException(401, "Device or connector token required", headers={"WWW-Authenticate": "Bearer"})
+    return digest(secret)
+
+
+def authorized(conn, hashed, channel, external=None):
+    token = conn.execute(
+        """SELECT t.device_id, c.device_id AS connector_device_id, c.protocol, c.external_id, c.enabled
+           FROM tokens t LEFT JOIN connectors c ON c.id=t.connector_id
+           WHERE t.digest=? AND t.revoked_at IS NULL""",
+        (hashed,),
+    ).fetchone()
+    if token is None:
+        raise HTTPException(401, "Invalid or revoked token", headers={"WWW-Authenticate": "Bearer"})
+    if token["device_id"] and channel in {"checkin", "commands", "owntracks", "osmand"}:
+        return token["device_id"]
+    if token["enabled"] and token["protocol"] == channel:
+        if token["external_id"] is None or token["external_id"] == external:
+            return token["connector_device_id"]
+    raise HTTPException(403, "Token scope does not permit this report")
+
+
+def fix_values(fix):
+    return (fix.lat, fix.lon, fix.accuracy_m, fix.source, json.dumps(fix.attribution)) if fix else (None,) * 5
+
+
+def save_report(conn, target, ts, now, channel, telemetry, fix):
+    return conn.execute(
+        """INSERT INTO reports
+           (device_id, ts, received_at, channel, telemetry, lat, lon, accuracy_m, source, attribution)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(device_id, ts, channel) DO NOTHING""",
+        (target, ts, now, channel, json.dumps(telemetry), *fix_values(fix)),
+    ).rowcount == 1
+
+
+def propagate_ble(conn, observer, ts, now, beacons, fix):
+    if not beacons:
+        return
+    strongest = {}
+    for beacon in beacons:
+        ident = beacon["id"].casefold()
+        strongest[ident] = max(beacon["rssi"], strongest.get(ident, -127))
+    tags = conn.execute(
+        """SELECT id, beacon_id FROM devices
+           WHERE category='ble_tag' AND id!=? AND beacon_id IN (SELECT value FROM json_each(?))""",
+        (observer["id"], json.dumps(list(strongest))),
+    )
+    channel = f"ble:{observer['id']}"
+    for tag in tags:
+        fix_for_tag = ble_fix(observer["id"], observer["name"], fix, strongest[tag["beacon_id"]])
+        inserted = save_report(conn, tag["id"], ts, now, channel, {}, fix_for_tag)
+        if not inserted:
+            conn.execute(
+                """UPDATE reports SET lat=?,lon=?,accuracy_m=?,source=?,attribution=?
+                   WHERE device_id=? AND ts=? AND channel=?""",
+                (*fix_values(fix_for_tag), tag["id"], ts, channel),
+            )
+
+
+def backfill_witnesses(conn, observer, ts, now, telemetry, fix):
+    if not (telemetry.get("bssids") or telemetry.get("ssid")):
+        return
+    phone = {
+        "device_id": observer["id"], "name": observer["name"], "ts": ts,
+        "lat": fix.lat, "lon": fix.lon, "accuracy_m": fix.accuracy_m, "telemetry": json.dumps(telemetry),
+    }
+    candidates = conn.execute(
+        """SELECT r.id, r.device_id, r.ts, r.telemetry, d.name
+           FROM reports r JOIN devices d ON d.id=r.device_id
+           WHERE r.device_id!=? AND r.channel='checkin' AND (r.source IS NULL OR r.source IN ('ip','derp'))
+           AND r.ts BETWEEN ? AND ?""", (observer["id"], ts - 600, ts + 600),
+    ).fetchall()
+    for candidate in candidates:
+        data = json.loads(candidate["telemetry"])
+        macs = {ap["mac"].casefold() for ap in data.get("bssids", [])}
+        if inherited := witness_fix(phone, macs, data.get("ssid"), data.get("network_type")):
+            conn.execute("UPDATE reports SET lat=?,lon=?,accuracy_m=?,source=?,attribution=? WHERE id=?",
+                         (*fix_values(inherited), candidate["id"]))
+            propagate_ble(
+                conn, {"id": candidate["device_id"], "name": candidate["name"]},
+                candidate["ts"], now, data.get("ble_beacons"), inherited,
+            )
+
+
+def apply_report(request, db, hashed, channel, report, external=None, extra=None):
+    with db.connect() as conn:
+        target = authorized(conn, hashed, channel, external)
+    if report is None:
+        with db.connect(write=True) as conn:
+            target = authorized(conn, hashed, channel, external)
+            event(conn, f"owntracks_{extra['kind']}", target)
+        return {}
+
+    if report.device_id and report.device_id != target:
+        raise HTTPException(403, "Token is scoped to a different device")
+    settings = request.app.state.settings
+    now = time.time()
+    ts = report.ts.timestamp() if report.ts is not None else now
+    if ts < now - settings.history_days * 86400:
+        raise HTTPException(422, "Report is older than the retention window")
+    telemetry = report.model_dump(
+        mode="json", exclude={"device_id", "ts", "lat", "lon", "accuracy_m"}, exclude_none=True,
+    )
+    telemetry.update(extra or {})
+    resolver = request.app.state.resolver
+    primary = resolver.primary(report, channel)
+    with db.connect(write=True) as conn:
+        # Revocations or connector changes during the lookup take effect before writes.
+        if authorized(conn, hashed, channel, external) != target:
+            raise HTTPException(403, "Connector routing changed")
+        fix = primary or resolver.witness(conn, target, ts, report) or resolver.coarse(report)
+        inserted = save_report(conn, target, ts, now, channel, telemetry, fix)
+        if inserted and fix:
+            observer = conn.execute("SELECT id,name,category FROM devices WHERE id=?", (target,)).fetchone()
+            propagate_ble(conn, observer, ts, now, telemetry.get("ble_beacons"), fix)
+            if channel == "checkin" and fix.source == "gps" and observer["category"] in {"phone", "tablet"}:
+                backfill_witnesses(conn, observer, ts, now, telemetry, fix)
+        if not inserted:
+            saved = conn.execute(
+                "SELECT source FROM reports WHERE device_id=? AND ts=? AND channel=?", (target, ts, channel)
+            ).fetchone()
+        source = (fix.source if fix else None) if inserted else saved["source"]
+    return {"device_id": target, "ts": ts, "source": source, "duplicate": not inserted}
+
+
+def register_routes(app, DB, Admin):
+    @app.get("/api/admin/devices")
+    def devices(admin: Admin, db: DB):
+        now = time.time()
+        with db.connect() as conn:
+            rows = conn.execute(DEVICE_SQL + " ORDER BY d.name COLLATE NOCASE, d.id", (now,)).fetchall()
+        return [device_json(row, now) for row in rows]
+
+    @app.post("/api/admin/devices", status_code=201)
+    @app.put("/api/admin/devices/{device_id}")
+    def write_device(data: Device, request: Request, admin: Admin, db: DB):
+        device_id = request.path_params.get("device_id")
+        values = (data.name, data.category, data.expected_interval_s, data.notes, data.beacon_id)
+        with db.connect(write=True) as conn:
+            if device_id is None:
+                device_id = uuid4().hex
+                conn.execute(
+                    "INSERT INTO devices(id,name,category,expected_interval_s,notes,beacon_id,created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)", (device_id, *values, time.time()),
+                )
+                event(conn, "device_created", device_id)
+            else:
+                changed = conn.execute(
+                    "UPDATE devices SET name=?,category=?,expected_interval_s=?,notes=?,beacon_id=? WHERE id=?",
+                    (*values, device_id),
+                ).rowcount
+                if not changed:
+                    raise HTTPException(404, "Device not found")
+                event(conn, "device_updated", device_id)
+        return {"id": device_id, **data.model_dump()}
+
+    @app.delete("/api/admin/devices/{device_id}", status_code=204)
+    def delete_device(device_id: str, admin: Admin, db: DB):
+        with db.connect(write=True) as conn:
+            if not conn.execute("DELETE FROM devices WHERE id=?", (device_id,)).rowcount:
+                raise HTTPException(404, "Device not found")
+            event(conn, "device_deleted", device_id)
+        return Response(status_code=204)
+
+    @app.get("/api/admin/devices/{device_id}/history")
+    def history(device_id: str, admin: Admin, db: DB, hours: Annotated[int, Query(ge=1, le=720)] = 24):
+        cutoff = time.time() - hours * 3600
+        with db.connect() as conn:
+            required(conn.execute("SELECT 1 FROM devices WHERE id=?", (device_id,)).fetchone())
+            # Uniformly sample very dense trails while keeping both endpoints.
+            rows = conn.execute(
+                """WITH points AS (
+                   SELECT id,ts,lat,lon,accuracy_m,source,attribution,
+                          row_number() OVER (ORDER BY ts,id) AS position, count(*) OVER () AS total
+                   FROM reports WHERE device_id=? AND ts>=? AND source IS NOT NULL
+                ) SELECT ts,lat,lon,accuracy_m,source,attribution FROM points
+                  WHERE (position-1) % max(1, (total+4998)/4999)=0 OR position=total
+                  ORDER BY ts,id""", (device_id, cutoff),
+            ).fetchall()
+        return [row_json(row, "attribution") for row in rows]
+
+    @app.get("/api/admin/connectors")
+    def connectors(admin: Admin, db: DB):
+        with db.connect() as conn:
+            rows = conn.execute("SELECT * FROM connectors ORDER BY name,id")
+            return [dict(row) for row in rows]
+
+    @app.post("/api/admin/connectors", status_code=201)
+    @app.put("/api/admin/connectors/{connector_id}")
+    def write_connector(data: Connector, request: Request, admin: Admin, db: DB):
+        connector_id = request.path_params.get("connector_id")
+        values = (data.name, data.protocol, data.device_id, data.external_id, data.enabled)
+        with db.connect(write=True) as conn:
+            if connector_id is None:
+                connector_id = uuid4().hex
+                conn.execute("INSERT INTO connectors VALUES (?, ?, ?, ?, ?, ?)", (connector_id, *values))
+                event(conn, "connector_created", connector_id)
+            else:
+                previous = required(conn.execute(
+                    "SELECT protocol, device_id, external_id FROM connectors WHERE id=?", (connector_id,)
+                ).fetchone())
+                conn.execute(
+                    "UPDATE connectors SET name=?,protocol=?,device_id=?,external_id=?,enabled=? WHERE id=?",
+                    (*values, connector_id),
+                )
+                if tuple(previous) != (data.protocol, data.device_id, data.external_id):
+                    conn.execute(
+                        "UPDATE tokens SET revoked_at=? WHERE connector_id=? AND revoked_at IS NULL",
+                        (time.time(), connector_id),
+                    )
+                event(conn, "connector_updated", connector_id)
+        return {"id": connector_id, **data.model_dump()}
+
+    @app.delete("/api/admin/connectors/{connector_id}", status_code=204)
+    def delete_connector(connector_id: str, admin: Admin, db: DB):
+        with db.connect(write=True) as conn:
+            if not conn.execute("DELETE FROM connectors WHERE id=?", (connector_id,)).rowcount:
+                raise HTTPException(404, "Connector not found")
+            event(conn, "connector_deleted", connector_id)
+        return Response(status_code=204)
+
+    @app.get("/api/admin/tokens")
+    def tokens(admin: Admin, db: DB):
+        with db.connect() as conn:
+            return [dict(row) for row in conn.execute(
+                f"SELECT {TOKEN_COLUMNS} FROM tokens ORDER BY created_at DESC"
+            )]
+
+    @app.post("/api/admin/tokens", status_code=201)
+    def create_token(data: Token, admin: Admin, db: DB):
+        ident, secret = uuid4().hex, "find_" + secrets.token_urlsafe(32)
+        with db.connect(write=True) as conn:
+            conn.execute(
+                """INSERT INTO tokens(id,label,digest,prefix,device_id,connector_id,created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (ident, data.label, digest(secret), secret[:12], data.device_id, data.connector_id, time.time()),
+            )
+            event(conn, "token_created", ident)
+        return {"id": ident, "token": secret, "prefix": secret[:12]}
+
+    @app.patch("/api/admin/tokens/{token_id}")
+    def rename_token(token_id: str, data: TokenLabel, admin: Admin, db: DB):
+        with db.connect(write=True) as conn:
+            if not conn.execute("UPDATE tokens SET label=? WHERE id=?", (data.label, token_id)).rowcount:
+                raise HTTPException(404, "Token not found")
+            event(conn, "token_renamed", token_id)
+        return {"id": token_id, "label": data.label}
+
+    @app.delete("/api/admin/tokens/{token_id}", status_code=204)
+    def revoke_token(token_id: str, admin: Admin, db: DB):
+        with db.connect(write=True) as conn:
+            required(conn.execute("SELECT 1 FROM tokens WHERE id=?", (token_id,)).fetchone())
+            if conn.execute(
+                "UPDATE tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL", (time.time(), token_id)
+            ).rowcount:
+                event(conn, "token_revoked", token_id)
+        return Response(status_code=204)
+
+    @app.get("/api/admin/events")
+    def events(admin: Admin, db: DB, limit: Annotated[int, Query(ge=1, le=500)] = 100):
+        with db.connect() as conn:
+            return [dict(row) for row in conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,))]
+
+    @app.post("/api/v1/checkin")
+    def checkin(data: Report, request: Request, db: DB):
+        return apply_report(request, db, credentials(request), "checkin", data)
+
+    @app.post("/ingest/{protocol}")
+    @app.get("/ingest/{protocol}")
+    def ingest(
+        protocol: Literal["owntracks", "osmand", "fmdn", "fmd"], request: Request,
+        db: DB, data: Annotated[dict, Depends(wire_data)],
+    ):
+        if request.method == "GET" and protocol != "osmand":
+            raise HTTPException(405, "Use POST", headers={"Allow": "POST"})
+        hashed = credentials(request, basic=protocol in ("owntracks", "osmand"))
+        if protocol == "owntracks" and "tid" not in data and request.headers.get("X-Limit-D"):
+            data["tid"] = request.headers["X-Limit-D"]
+        external, report, extra = normalize(protocol, data)
+        result = apply_report(request, db, hashed, protocol, report, external, extra)
+        return [] if protocol == "owntracks" else result
+
+    @app.get("/api/admin/devices/{device_id}/commands")
+    def command_history(device_id: str, admin: Admin, db: DB):
+        now = time.time()
+        with db.connect() as conn:
+            required(conn.execute("SELECT 1 FROM devices WHERE id=?", (device_id,)).fetchone())
+            rows = conn.execute(
+                "SELECT * FROM commands WHERE device_id=? ORDER BY created_at DESC, rowid DESC LIMIT 50", (device_id,)
+            ).fetchall()
+        result = []
+        for row in rows:
+            command = row_json(row, "payload")
+            if command["status"] == "pending" and command["expires_at"] <= now:
+                command["status"] = "expired"
+            result.append(command)
+        return result
+
+    @app.post("/api/admin/devices/{device_id}/command", status_code=201)
+    def send_command(device_id: str, data: Command, admin: Admin, db: DB):
+        ident, now = uuid4().hex, time.time()
+        payload = data.payload.model_dump(exclude_none=True)
+        allowed = {
+            "ring": {"duration_s"}, "locate_now": set(), "lost_mode": {"enabled", "message"},
+            "lock_notice": {"message"}, "cancel": set(),
+        }[data.type]
+        if payload.keys() - allowed:
+            raise HTTPException(422, "Unsupported payload for this command")
+        with db.connect(write=True) as conn:
+            required(conn.execute("SELECT 1 FROM devices WHERE id=?", (device_id,)).fetchone())
+            if data.type == "cancel":
+                conn.execute(
+                    "UPDATE commands SET status='cancelled',finished_at=? "
+                    "WHERE device_id=? AND status='pending' AND expires_at>?", (now, device_id, now),
+                )
+            if data.type == "lost_mode":
+                payload.setdefault("enabled", True)
+                conn.execute("UPDATE devices SET lost_mode=? WHERE id=?", (payload["enabled"], device_id))
+            conn.execute(
+                "INSERT INTO commands(id,device_id,type,payload,created_at,expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (ident, device_id, data.type, json.dumps(payload), now, now + COMMAND_TTL),
+            )
+            event(conn, "command_queued", device_id, data.type)
+        return {"id": ident, "status": "pending", "type": data.type, "payload": payload}
+
+    @app.get("/api/v1/commands/next")
+    def next_command(request: Request, db: DB):
+        hashed, now = credentials(request), time.time()
+        with db.connect(write=True) as conn:
+            target = authorized(conn, hashed, "commands")
+            row = conn.execute(
+                """SELECT * FROM commands WHERE device_id=? AND status='pending' AND expires_at>?
+                   ORDER BY created_at, rowid LIMIT 1""", (target, now),
+            ).fetchone()
+            if row is None or (row["delivery_until"] or 0) > now:
+                return Response(status_code=204)
+            conn.execute(
+                "UPDATE commands SET delivered_at=COALESCE(delivered_at,?), delivery_until=? WHERE id=?",
+                (now, now + DELIVERY_LEASE, row["id"]),
+            )
+        command = row_json(row, "payload")
+        return {key: command[key] for key in ("id", "type", "payload", "expires_at")}
+
+    @app.post("/api/v1/commands/{cmd_id}/ack")
+    def acknowledge(cmd_id: str, data: Ack, request: Request, db: DB):
+        hashed, now = credentials(request), time.time()
+        with db.connect(write=True) as conn:
+            target = authorized(conn, hashed, "commands")
+            row = required(conn.execute(
+                "SELECT * FROM commands WHERE id=? AND device_id=?", (cmd_id, target),
+            ).fetchone(), "Command not found")
+            if row["status"] == data.status and row["detail"] == data.detail:
+                return {"id": cmd_id, "status": data.status}
+            if row["status"] != "pending" or row["delivered_at"] is None:
+                raise HTTPException(409, "Command is already closed or has not been delivered")
+            conn.execute(
+                "UPDATE commands SET status=?,detail=?,finished_at=? WHERE id=?",
+                (data.status, data.detail, now, cmd_id),
+            )
+            event(conn, "command_" + data.status, target, row["type"])
+        return {"id": cmd_id, "status": data.status}

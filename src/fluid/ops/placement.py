@@ -452,7 +452,8 @@ def cmd_watch() -> int:
                 identity=infra,
                 lease=lease if isinstance(lease, dict) else None,
                 compose_up=True,
-                auto_adopt=bool((cfg.get("sync") or {}).get("auto_adopt", True)),
+                auto_adopt=bool((cfg.get("sync") or {}).get("auto_adopt", True))
+                and st.get("auto_adopt", True),
             ):
                 if should_abort_zombie_sweep(
                     stopped=len(stopped_stacks),
@@ -528,6 +529,8 @@ def cmd_watch() -> int:
         return 0
     for name, st in stacks.items():
         if name == "fluid" or str(st.get("placement") or "single-writer") != "single-writer":
+            continue
+        if not st.get("auto_adopt", True):
             continue
         carriers = list(st.get("carriers") or [])
         if infra not in carriers:

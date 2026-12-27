@@ -33,6 +33,7 @@ from fluid.core.paths import (
 from fluid.core.peer_url import peer_host_candidates
 from fluid.ops.p2p import api_token
 from fluid.ops.window import replication_of, successors_of
+from fluid.replication.sqlite_archive import write_sqlite_archive
 
 UPLOAD_PATH = "/api/v1/snapshot/upload"
 CHUNK_BYTES = 64 * 1024
@@ -267,20 +268,40 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
         return 0
 
     project = str(st.get("project_name") or f"fluid-{stack}")
+    backup_spec = st.get("backup_spec") or {}
+    sqlite_live_path = backup_spec.get("sqlite_live_path")
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     stack_dir = snap_root / stack / identity
     partial_dir = stack_dir / f"{ts}.partial"
     final_dir = stack_dir / ts
-    partial_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        partial_dir.mkdir(parents=True, mode=0o700, exist_ok=not sqlite_live_path)
+    except FileExistsError:
+        print(f"FAIL: {stack} snapshot already in progress for {ts}", file=sys.stderr)
+        return 1
 
     print(f"snapshot {stack}@{identity} → {dests} keep={keep} (HTTP {UPLOAD_PATH})")
     vols = _discover_volumes(project, st)
     ext = _snapshot_ext()
+    if sqlite_live_path:
+        expected = backup_spec["volume_names"]
+        if vols != expected:
+            print(f"FAIL: {stack} SQLite snapshot expected {expected}, found {vols}", file=sys.stderr)
+            shutil.rmtree(partial_dir, ignore_errors=True)
+            return 1
     for v in vols:
+        archive = partial_dir / f"{v}{ext}"
         if dry_run:
-            print(f"DRY tar volume {v} → {partial_dir / f'{v}{ext}'}")
+            print(f"DRY {'SQLite online backup' if sqlite_live_path else 'tar'} volume {v} → {archive}")
             continue
-        if not _tar_volume(v, partial_dir / f"{v}{ext}"):
+        if sqlite_live_path:
+            try:
+                write_sqlite_archive(st["health"]["container"], sqlite_live_path, archive, _compress_cmd(archive))
+            except RuntimeError as exc:
+                fluidlog.error("snapshot failed stack=%s: %s", stack, exc)
+                shutil.rmtree(partial_dir, ignore_errors=True)
+                return 1
+        elif not _tar_volume(v, archive):
             fluidlog.warning("snapshot volume skipped/failed stack=%s vol=%s", stack, v)
 
     if dry_run:

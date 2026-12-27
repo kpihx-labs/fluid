@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Find · Device recovery</title>
+  <link id="leaflet-css" media="print" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
+  <link rel="stylesheet" href="/static/style.css">
+  <script async src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <main id="login" class="login" hidden>
+    <form id="login-form" class="panel login-panel">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1>Find</h1>
+      <p class="muted">Sign in to your device fleet.</p>
+      <label>Username<input name="username" value="admin" placeholder="admin" autocomplete="username" required maxlength="128"></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+      <button class="primary" type="submit">Sign in</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </main>
+
+  <main id="workspace" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>Find</strong></div>
+      <div class="toolbar">
+        <button id="fleet-toggle" aria-controls="fleet" aria-expanded="true">Devices</button>
+        <button id="manage-open">Manage</button>
+        <button id="logout">Sign out</button>
+      </div>
+    </header>
+    <div id="map" aria-label="Device locations"></div>
+    <div id="offline" class="offline" aria-label="Offline world grid"></div>
+
+    <aside id="fleet" class="panel fleet" aria-label="Device fleet">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="heading"><h1>Devices</h1><span id="fleet-count" class="count"></span></div>
+      <div id="summary" class="summary" aria-label="Fleet freshness"></div>
+      <input id="search" type="search" placeholder="Search devices" aria-label="Search devices">
+      <div class="filters">
+        <select id="category" aria-label="Device category"></select>
+        <select id="source" aria-label="Location source"></select>
+      </div>
+      <ul id="device-list" class="device-list"></ul>
+    </aside>
+
+    <div class="map-tools">
+      <select id="layer" aria-label="Map style">
+        <option value="dark">Dark map</option>
+        <option value="street">OpenStreetMap</option>
+        <option value="satellite">Satellite</option>
+        <option value="offline">Offline grid</option>
+      </select>
+      <button id="fit" title="Fit all visible positions">Fit devices</button>
+      <span id="map-status" role="status" hidden></span>
+    </div>
+
+    <aside id="detail" class="panel detail" aria-label="Device details" hidden></aside>
+    <dialog id="manage" class="panel manage" aria-labelledby="manage-title">
+      <div class="heading"><h2 id="manage-title">Manage</h2><button id="manage-close" aria-label="Close management">×</button></div>
+      <nav id="tabs" aria-label="Management sections">
+        <button data-tab="devices">Devices &amp; tags</button>
+        <button data-tab="tokens">Tokens</button>
+        <button data-tab="connectors">Connectors</button>
+        <button data-tab="activity">Activity</button>
+      </nav>
+      <div id="management"></div>
+    </dialog>
+  </main>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

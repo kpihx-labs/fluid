@@ -289,6 +289,36 @@ def test_cmd_watch_no_abort_when_local_leases_not_running_fresh() -> None:
     assert {c.kwargs["severity"] for c in send.call_args_list} == {"warn"}
 
 
+def test_watch_keeps_manual_recovery_out_of_auto_adoption() -> None:
+    carrier = "node-a"
+    stacks = {"stacks": {
+        "manual": {"placement": "single-writer", "carriers": [carrier], "auto_adopt": False},
+        "automatic": {"placement": "single-writer", "carriers": [carrier]},
+    }}
+
+    def api(method, path, payload=None, timeout=5.0):
+        return 200, {"auto_enabled": True} if path == "/health" else {}
+
+    with (
+        mock.patch.object(placement, "current_infra", return_value=carrier),
+        mock.patch.object(placement, "load_fluid_config", return_value={"sync": {"auto_adopt": True}}),
+        mock.patch.object(placement, "load_all_stacks", return_value=stacks),
+        mock.patch.object(placement, "prune_external_stacks", return_value=[]),
+        mock.patch.object(placement, "running_compose_projects", return_value=set()),
+        mock.patch.object(placement, "compose_is_up", return_value=True),
+        mock.patch.object(placement, "_api_request", side_effect=api),
+        mock.patch.object(placement, "compose_down", return_value=0) as down,
+        mock.patch.object(placement, "cmd_place", return_value=0) as place,
+        mock.patch.object(placement, "_run_p2p", return_value=mock.Mock(returncode=0, stdout="take")),
+        mock.patch.object(fluid_notify, "send_event"),
+        mock.patch("fluid.ops.setup.snapshot_stacks", return_value=[]),
+        mock.patch("fluid.ops.setup.prune_stale_snapshot_units", return_value=[]),
+    ):
+        assert placement.cmd_watch() == 0
+    down.assert_called_once_with("manual")
+    place.assert_called_once_with("automatic", force=True, yes=True)
+
+
 def main() -> int:
     tests = [
         test_keep_when_we_are_holder,
@@ -305,6 +335,7 @@ def main() -> int:
         test_should_abort_zombie_sweep_guard,
         test_cmd_watch_aborts_mass_stop_with_one_error_alert,
         test_cmd_watch_no_abort_when_local_leases_not_running_fresh,
+        test_watch_keeps_manual_recovery_out_of_auto_adoption,
     ]
     for t in tests:
         t()

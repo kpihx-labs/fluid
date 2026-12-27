@@ -111,6 +111,8 @@ def main() -> int:
     for name, st in stacks["stacks"].items():
         assert st.get("placement") in ("single-writer", "replicated"), name
         assert st.get("carriers"), name
+        if "auto_adopt" in st:
+            assert isinstance(st["auto_adopt"], bool), f"{name}: auto_adopt must be boolean"
         assert "backup" in st and st["backup"] in (True, False), f"{name}: backup bool required"
         if st.get("backup") is True:
             spec = st.get("backup_spec") or {}
@@ -119,6 +121,11 @@ def main() -> int:
             if method == "sqlite-volume":
                 assert spec.get("volume_names"), f"{name}: volume_names required"
                 assert spec.get("sqlite_db"), f"{name}: sqlite_db required"
+                if source := spec.get("sqlite_live_path"):
+                    assert source.startswith("/") and pathlib.Path(source).name == spec["sqlite_db"], name
+                    assert len(spec["volume_names"]) == 1, f"{name}: live SQLite requires one volume"
+                    assert (st.get("health") or {}).get("container"), f"{name}: container required"
+                    assert spec.get("encrypt") is True, f"{name}: live SQLite backup requires encryption"
             elif method == "pg-dump":
                 assert spec.get("container"), f"{name}: container required"
             elif method == "docker-volume":

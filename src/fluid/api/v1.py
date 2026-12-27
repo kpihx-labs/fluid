@@ -25,6 +25,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -566,11 +567,14 @@ def handle_snapshot_upload(
     root = _snapshots_root(state)
     dest_dir = root / stack / source / snapshot_id
     dest = dest_dir / filename
-    partial = dest_dir / f"{filename}.partial"
+    partial = None
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
         remaining = length
-        with partial.open("wb") as out:
+        with tempfile.NamedTemporaryFile(
+            dir=dest_dir, prefix=f".{filename}.", suffix=".partial", delete=False,
+        ) as out:
+            partial = Path(out.name)
             while remaining > 0:
                 chunk = handler.rfile.read(min(SNAPSHOT_CHUNK_BYTES, remaining))
                 if not chunk:
@@ -582,7 +586,8 @@ def handle_snapshot_upload(
         os.replace(partial, dest)
     except OSError as exc:
         try:
-            partial.unlink(missing_ok=True)
+            if partial is not None:
+                partial.unlink(missing_ok=True)
         except OSError:
             pass
         handler._send(500, {"error": f"snapshot write failed: {exc}"})

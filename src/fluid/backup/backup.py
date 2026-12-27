@@ -17,6 +17,7 @@ from pathlib import Path
 
 from fluid.core import logging as fluidlog
 from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
+from fluid.replication.sqlite_archive import write_sqlite_archive
 
 
 def load_jsonc(path: Path) -> dict:
@@ -108,23 +109,26 @@ def maybe_encrypt(archive: Path, bcfg: dict) -> Path:
         )
     gpg_bin = bcfg.get("gpg_bin") or "gpg"
     out = Path(str(archive) + ".gpg")
-    # Passphrase only on argv to gpg — never pass that argv through fluidlog.
-    subprocess.run(
+    result = subprocess.run(
         [
             gpg_bin,
             "--batch",
             "--yes",
             "--pinentry-mode",
             "loopback",
-            "--passphrase",
-            passphrase,
+            "--passphrase-fd",
+            "0",
             "-c",
             "-o",
             str(out),
             str(archive),
         ],
-        check=True,
+        input=(passphrase + "\n").encode(),
+        check=False,
     )
+    if result.returncode:
+        out.unlink(missing_ok=True)
+        raise RuntimeError(f"Backup encryption failed (GPG exit {result.returncode})")
     archive.unlink(missing_ok=True)
     fluidlog.info("backup encrypt ok → %s", out.name)
     return out
@@ -170,6 +174,18 @@ def tar_docker_volume(vol: str, archive: Path) -> None:
 def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg: dict) -> Path:
     vol, mp = first_volume(list(spec.get("volume_names") or []))
     archive = dest / f"{name}_{stamp}.tar.gz"
+    if source := spec.get("sqlite_live_path"):
+        if not (spec.get("encrypt") and (bcfg.get("gpg") or {}).get("enabled")):
+            raise RuntimeError("Live SQLite backup requires Fluid backup encryption")
+        # Stage privately and only publish an encrypted, completed archive.
+        with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=dest) as work:
+            staged = Path(work) / archive.name
+            write_sqlite_archive(st["health"]["container"], source, staged, ["gzip", "-c"])
+            encrypted = maybe_encrypt(staged, bcfg)
+            target = dest / encrypted.name
+            encrypted.replace(target)
+        maybe_rclone(target, bcfg, spec.get("rclone_subdir") or name)
+        return target
     if not os.access(mp, os.R_OK | os.X_OK):
         tar_docker_volume(vol, archive)
     else:
