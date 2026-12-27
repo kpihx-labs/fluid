@@ -106,6 +106,8 @@ def test_studio_js_shell_sanity():
     assert "(data.options || 'approve, reject, escalate').join" not in js
     # Switching capability must not collapse the desktop Dev Inspector pane.
     assert "this.state.railOpen = false;\n              this.syncShellClasses();\n              this.renderRail();" in js
+    # el() must set the live value property after children so Raw Editor seeds correctly.
+    assert "node.value = String(attrs.value);" in js
 
 
 # --------------------------------------------------- /api/admin/studio/execute

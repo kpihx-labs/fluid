@@ -63,6 +63,11 @@ function el(tag, attrs = {}, ...children) {
     if (child === null || child === undefined || child === false) continue;
     node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   }
+  // Set the live value property AFTER children exist (<select> needs its <option>s first).
+  if (attrs && 'value' in attrs && attrs.value !== null && attrs.value !== undefined &&
+      (node instanceof HTMLInputElement || node instanceof HTMLSelectElement || node instanceof HTMLTextAreaElement)) {
+    node.value = String(attrs.value);
+  }
   return node;
 }
 
