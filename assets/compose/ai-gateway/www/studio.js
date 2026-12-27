@@ -172,11 +172,14 @@ function chipGroup(items, initial, onSelect, hintFn = null) {
   } };
 }
 
+// Auto-first default: with no explicit user selection, prefer a live 'auto'
+// option whenever the backend exposes one — never force CPU or an arbitrary pick.
 function setSelectOptions(sel, options, preferred = '') {
   const cur = preferred || sel.value || '';
   clear(sel);
   for (const [value, label] of options) sel.append(el('option', { value, text: label }));
   if (cur && options.some(([v]) => v === cur)) sel.value = cur;
+  else if (options.some(([v]) => v === 'auto')) sel.value = 'auto';
   else if (options.length) sel.value = options[0][0];
   return sel.value;
 }
@@ -968,9 +971,8 @@ function buildSystemOne(app) {
     const cur = modelSel.value;
     const b = backendSel.value || 'ollaya';
     const models = app.modelsFor(b);
-    const preferred = !cur && b === 'ollaya' ? (app.backend('ollaya').default_model || '') : cur;
     setSelectOptions(modelSel, toOptions(models, { empty: '', emptyLabel: 'auto / first live model',
-      labelFn: (m) => `${m.id}${m.description ? ' · ' + m.description.slice(0, 72) : ''}` }), preferred);
+      labelFn: (m) => `${m.id}${m.description ? ' · ' + m.description.slice(0, 72) : ''}` }), cur);
     const sel = modelSel.selectedOptions[0];
     modelHint.textContent = models.length
       ? (models.find((m) => m.id === modelSel.value)?.description || `${models.length} live decision models discovered`)
@@ -1082,7 +1084,7 @@ function buildSystemOne(app) {
       }
     }
     const b = backendSel.value || 'ollaya';
-    const model = modelSel.value || (app.modelsFor(b)[0]?.id || '');
+    const model = modelSel.value || app.backend(b).default_model || (app.modelsFor(b)[0]?.id || '');
     return { method: 'POST', path: `/${b}/v1/systemone`, body: { model, state: stateIn.value, questions } };
   };
 
@@ -1285,6 +1287,7 @@ function buildVoice(app) {
       return !!id;
     });
     clear(voiceSel);
+    voiceSel.append(el('option', { value: '', text: 'Auto / live default voice' }));
     const groups = new Map();
     const group = (name) => {
       if (!groups.has(name)) {
@@ -1309,27 +1312,29 @@ function buildVoice(app) {
       const loc = String(v.locale || id.split('-').slice(0, 2).join('-'));
       group(`Locale · ${loc}`).append(optFor(v));
     }
-    if (!filtered.length) voiceSel.append(el('option', { value: '', text: 'no live voices match' }));
-    voiceCount.textContent = `${filtered.length} / ${voices.length} live voices`;
-    const defaultVoice = schema.default_voice || '';
-    const wanted = cur || defaultVoice;
-    if (wanted && filtered.some((v) => String(v.id ?? v.value) === wanted)) voiceSel.value = wanted;
+    if (!filtered.length) voiceCount.textContent = `0 / ${voices.length} live voices`;
+    else voiceCount.textContent = `${filtered.length} / ${voices.length} live voices`;
+    // Auto-first: omit the voice field until the user explicitly picks one.
+    const wanted = cur;
+    voiceSel.value = wanted && filtered.some((v) => String(v.id ?? v.value) === wanted) ? wanted : '';
   }
 
   function refreshBackends() {
     const available = (app.backend('k-ais').tools?.tts) || {};
     const keys = Object.keys(available).filter((k) => available[k]?.available !== false);
-    setSelectOptions(ttsBackend, toOptions(['auto', ...keys], { empty: null }), ttsBackend.value);
+    setSelectOptions(ttsBackend, toOptions(['auto', ...keys], { empty: null }), ttsBackend.value || 'auto');
   }
 
   function refreshStt() {
     const s = sttSchema();
-    setSelectOptions(sttBackend, toOptions(s.engines || [], { empty: null }), sttBackend.value);
-    setSelectOptions(sttModel, toOptions(s.models || [], { empty: null,
-      labelFn: (m) => `${m.label || m.id}${m.installed ? '' : ' (not installed)'}` }), sttModel.value || s.default_model || '');
+    const engines = s.engines || [];
+    setSelectOptions(sttBackend, toOptions(engines.includes('auto') ? engines : ['auto', ...engines], { empty: null }), sttBackend.value || 'auto');
+    setSelectOptions(sttModel, toOptions(s.models || [], { empty: '', emptyLabel: 'auto / live default model',
+      labelFn: (m) => `${m.label || m.id}${m.installed ? '' : ' (not installed)'}` }), sttModel.value || '');
     const langs = s.languages || [];
-    setSelectOptions(sttLang, toOptions(langs, { empty: null,
-      labelFn: (l) => l === 'auto' ? 'auto (detect)' : l }), sttLang.value || (langs.includes('auto') ? 'auto' : langs[0] || ''));
+    const langItems = langs.includes('auto') ? langs : ['auto', ...langs];
+    setSelectOptions(sttLang, toOptions(langItems, { empty: null,
+      labelFn: (l) => l === 'auto' ? 'auto (detect)' : l }), sttLang.value || 'auto');
   }
 
   function refreshAll() {
@@ -1566,7 +1571,7 @@ function buildVision(app) {
 
   function refreshLiveOptions() {
     const is = imgSchema();
-    setSelectOptions(modelSel, toOptions(is.models || [], { empty: '', emptyLabel: 'Auto / live default' }), modelSel.value || is.default_model || '');
+    setSelectOptions(modelSel, toOptions(is.models || [], { empty: '', emptyLabel: 'Auto / live default' }), modelSel.value || '');
     const sizes = (is.sizes || []).map((s) => ({
       value: `${s.width}x${s.height}`,
       label: s.label || `${s.width}x${s.height}`,
@@ -1579,13 +1584,15 @@ function buildVision(app) {
     }
     const ns = nobgSchema();
     const nsDevices = ns.devices || [];
-    // 'auto' can pick an unavailable accelerator and crash the upstream CLI;
-    // prefer the live-discovered CPU device for a deterministic default.
-    const nsDefault = nsDevices.includes('cpu') ? 'cpu' : (ns.default_device || nsDevices[0] || '');
+    // Auto-first hardware acceleration: let the live backend pick the best
+    // available device (XPU/CUDA when present). Never force CPU by default.
+    const nsDefault = nsDevices.includes('auto') ? 'auto' : (ns.default_device || nsDevices[0] || '');
     setSelectOptions(nobgDevice, toOptions(nsDevices, { empty: null }), nobgDevice.value || nsDefault);
     const availableBackends = nobgBackends();
-    const defaultBackend = availableBackends.some((b) => b.id === ns.default_backend)
-      ? ns.default_backend : (availableBackends[0]?.id || 'auto');
+    const defaultBackend = availableBackends.some((b) => b.id === 'auto')
+      ? 'auto'
+      : (availableBackends.some((b) => b.id === ns.default_backend)
+        ? ns.default_backend : (availableBackends[0]?.id || 'auto'));
     setSelectOptions(nobgBackend, toOptions(availableBackends, {
       empty: null,
       labelFn: (b) => `${b.label || b.id}${b.speed_hint ? ` · ${b.speed_hint}` : ''}`,
@@ -1593,10 +1600,11 @@ function buildVision(app) {
     renderGuide();
     renderNobgControls();
     const os = ocrSchema();
-    setSelectOptions(ocrLang, toOptions([...(os.languages || []), ...(os.combos || [])], { empty: null }), ocrLang.value || os.default_lang || '');
+    const ocrLangs = [...(os.languages || []), ...(os.combos || [])];
+    setSelectOptions(ocrLang, toOptions(ocrLangs, { empty: null }), ocrLang.value || (ocrLangs.includes('auto') ? 'auto' : os.default_lang || ''));
     const ocrTools = (app.backend('k-ais').tools?.ocr) || {};
     const available = Object.keys(ocrTools).filter((k) => ocrTools[k]?.available !== false);
-    setSelectOptions(ocrBackend, toOptions(['auto', ...available], { empty: null }), ocrBackend.value);
+    setSelectOptions(ocrBackend, toOptions(['auto', ...available], { empty: null }), ocrBackend.value || 'auto');
     app.refreshInspector();
   }
 
@@ -1745,6 +1753,18 @@ function buildDocuments(app) {
   const ocrKeyframes = el('input', { type: 'checkbox', checked: true });
   const asrSel = select([]);
   const progressHost = el('div');
+  let activeJobId = null;
+  let cancelJobFn = null;
+  let pollCancelled = false;
+  let pollTimer = null;
+  let wakePoll = null;
+
+  function stopPolling() {
+    pollCancelled = true;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (wakePoll) { const wake = wakePoll; wakePoll = null; wake(); }
+  }
+  app.onCapabilityChange = () => { stopPolling(); };
 
   const pdfSchema = () => app.schemaFor('k-ais', 'pdf');
   const videoSchema = () => app.schemaFor('k-ais', 'video');
@@ -1779,7 +1799,9 @@ function buildDocuments(app) {
     if (!modes.includes(modeChips.value())) modeChips.select(modes[0] || '');
     modeHint.textContent = pdfSchema().pages_pattern ? `Pages pattern: ${pdfSchema().pages_pattern}` : '';
     const vs = videoSchema();
-    setSelectOptions(asrSel, toOptions(vs.asr_models || [], { empty: null }), asrSel.value || vs.default_asr_model || '');
+    const asrModels = vs.asr_models || [];
+    setSelectOptions(asrSel, toOptions(asrModels, { empty: null }),
+      asrSel.value || (asrModels.includes('auto') ? 'auto' : vs.default_asr_model || ''));
     setSelectOptions(samplingSel, toOptions(vs.sampling_modes || [], { empty: null }), samplingSel.value);
     ocrKeyframes.checked = vs.ocr_keyframes !== false;
     renderGuide();
@@ -1842,20 +1864,63 @@ function buildDocuments(app) {
 
   async function pollJob(jobId, resHost, meta) {
     const started = Date.now();
+    pollCancelled = false;
+    activeJobId = jobId;
     clear(progressHost);
     const statusEl = el('div', { class: 'st-inline', style: { 'margin-bottom': '8px' } }, badge('QUEUED', 'accent'), el('span', { class: 'st-mono st-muted', text: jobId }));
     const bar = el('div', { class: 'st-progress' }, el('div', { style: { width: '5%' } }));
-    progressHost.append(el('div', { class: 'st-card' }, el('div', { class: 'st-card-title', text: 'Async job progress' }), statusEl, bar));
-    while (Date.now() - started < 600000) {
-      await new Promise((r) => setTimeout(r, 1500));
+    const cancelBtn = button('⏹ Cancel Job', () => { cancelJob(); }, 'sm danger st-stop-job');
+    progressHost.append(el('div', { class: 'st-card' },
+      el('div', { class: 'st-card-head' },
+        el('div', { class: 'st-card-title', text: 'Async job progress' }),
+        cancelBtn
+      ),
+      statusEl, bar));
+
+    // Works in BOTH Admin Execute (CSRF envelope) and Bearer Token modes via rawFetch.
+    async function cancelJob() {
+      if (pollCancelled || !activeJobId) return;
+      stopPolling();
+      cancelBtn.disabled = true;
+      statusEl.replaceChildren(badge('CANCELLING…', 'warn'), el('span', { class: 'st-mono st-muted', text: jobId }));
+      try {
+        await app.rawFetch({ method: 'POST', path: `/k-ais/jobs/${encodeURIComponent(jobId)}/cancel` });
+      } catch (_) { /* job may already be gone; always stop cleanly */ }
+      activeJobId = null;
+      cancelJobFn = null;
+      app.clearActiveJob();
+      bar.firstChild.style.width = '0%';
+      statusEl.replaceChildren(badge('CANCELLED', 'warn'), el('span', { class: 'st-hint', text: `Job ${jobId} cancelled.` }));
+      if (app.renderCancelled) app.renderCancelled();
+    }
+    cancelJobFn = cancelJob;
+    app.registerActiveJob(jobId, cancelJob);
+
+    const wait = (ms) => new Promise((resolve) => {
+      wakePoll = resolve;
+      pollTimer = setTimeout(() => { pollTimer = null; wakePoll = null; resolve(); }, ms);
+    });
+    const finish = () => {
+      activeJobId = null;
+      cancelJobFn = null;
+      if (app.clearActiveJob) app.clearActiveJob();
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = 'CLOSED';
+    };
+
+    while (Date.now() - started < 600000 && !pollCancelled) {
+      await wait(1500);
+      if (pollCancelled) return;
       let job;
       try {
         const r = await app.rawFetch({ method: 'GET', path: `/k-ais/jobs/${encodeURIComponent(jobId)}` });
         job = r.json || {};
       } catch (err) {
+        if (pollCancelled) return;
         statusEl.replaceChildren(badge('POLL ERROR', 'err'), el('span', { class: 'st-muted', text: err.message }));
         continue;
       }
+      if (pollCancelled) return;
       const status = String(job.status || 'running');
       const pct = status === 'completed' ? 100 : status === 'failed' ? 100 : 25 + Math.min(65, Math.round(Number(job.elapsed_s || 0) * 2));
       bar.firstChild.style.width = `${pct}%`;
@@ -1864,6 +1929,7 @@ function buildDocuments(app) {
         el('span', { class: 'st-mono st-muted', text: `${job.progress || status} · ${Number(job.elapsed_s || 0).toFixed(1)}s` })
       );
       if (status === 'completed' || status === 'failed') {
+        finish();
         const result = job.result || {};
         if (result.error || status === 'failed') {
           clear(resHost);
@@ -1874,6 +1940,7 @@ function buildDocuments(app) {
         const rawZip = result.archive_url || `/jobs/${jobId}/archive`;
         const zipPath = rawZip.startsWith('/k-ais/') ? rawZip : `/k-ais${rawZip.startsWith('/') ? rawZip : '/' + rawZip}`;
         const zipRes = await app.rawFetch({ method: 'GET', path: zipPath, expectBinary: true });
+        if (pollCancelled) return;
         const zipBlob = zipRes.blob || new Blob([zipRes.buffer]);
         clear(resHost);
         resHost.append(
@@ -1889,6 +1956,8 @@ function buildDocuments(app) {
         return;
       }
     }
+    if (pollCancelled) return;
+    finish();
     statusEl.replaceChildren(badge('TIMEOUT', 'warn'), el('span', { class: 'st-muted', text: 'Polling stopped after 10 min' }));
   }
 
@@ -1965,7 +2034,9 @@ function buildDetectors(app) {
   function refreshAll() {
     const items = liveBackends();
     const current = chips.value();
-    const preferred = current || app.schemaFor('k-ais', 'detect').default_backend || items[0]?.id || '';
+    const ids = items.map((b) => (b.id ?? b));
+    const preferred = current || (ids.includes('auto') ? 'auto'
+      : (app.schemaFor('k-ais', 'detect').default_backend || items[0]?.id || ''));
     const rebuilt = chipGroup(items, preferred, () => { renderHint(); app.refreshInspector(); },
       (b) => typeof b === 'object' ? [b.description, b.latency_ms != null ? `~${b.latency_ms} ms` : ''].filter(Boolean).join(' · ') : '');
     chips.node.replaceWith(rebuilt.node);
@@ -2073,7 +2144,8 @@ function buildResearch(app) {
     const o = searchOpts();
     setSelectOptions(catSel, toOptions(o.categories || [], { empty: '', emptyLabel: 'All categories' }), catSel.value);
     setSelectOptions(langSel, toOptions(o.languages || [], { empty: '', emptyLabel: 'All languages (auto)' }), langSel.value);
-    setSelectOptions(timeSel, (o.time_ranges || []).map((t) => [t, t || 'Any time']), timeSel.value);
+    const timeRanges = (o.time_ranges || []).filter((t) => t !== '');
+    setSelectOptions(timeSel, [['', 'Any time (auto)'], ...timeRanges.map((t) => [t, t])], timeSel.value || '');
     if (!limitIn.value) limitIn.value = String(app.schemaFor('web', 'search').fields?.limit?.default ?? 10);
     if (!pagesIn.value) pagesIn.value = String(app.schemaFor('web', 'search').fields?.pages?.default ?? 1);
     const top = o.top_engines || [];
@@ -2562,8 +2634,14 @@ class StudioApp {
     };
     this.cleanups = [];
     this.onSchemaRefresh = null;
+    this.onCapabilityChange = null;
     this.instances = {};
     this.abort = null;
+    this.cancelled = false;
+    this.activeJobId = null;
+    this.cancelActiveJob = null;
+    this.stopBtn = null;
+    this.topStopBtn = null;
     this.raw = { method: 'POST', path: '/v1/chat/completions', body: '{}' };
     this.rawEditing = false;
     this.lastResponse = null;
@@ -2676,7 +2754,7 @@ class StudioApp {
   }
 
   destroy() {
-    if (this.abort) this.abort.abort();
+    this.abortActive();
     for (const fn of this.cleanups) { try { fn(); } catch (_) { /* ignore */ } }
     this.cleanups = [];
   }
@@ -2722,6 +2800,11 @@ class StudioApp {
       },
     }, '⌘ ', el('span', { class: 'label', text: 'Inspector' }));
 
+    this.topStopBtn = el('button', {
+      type: 'button', class: 'st-btn sm danger st-stop-btn', text: '⏹ Stop',
+      onclick: () => this.stop(),
+    });
+    this.topStopBtn.style.display = 'none';
 
     const top = el('header', { class: 'st-topbar' },
       button('☰', () => { this.state.railOpen = !this.state.railOpen; this.syncShellClasses(); }, 'sm icon st-drawer-toggle rail'),
@@ -2729,11 +2812,12 @@ class StudioApp {
         el('img', { src: '/static/logo.png', alt: '' }),
         el('div', {},
           el('div', { class: 'st-brand-title', text: 'Studio v4' }),
-          el('div', { class: 'st-brand-sub', text: 'LIVE DISCOVERY · SIMPLE BY DEFAULT' })
+          el('div', { class: 'st-brand-sub', text: 'LIVE DISCOVERY · AUTO-FIRST · SIMPLE BY DEFAULT' })
         )
       ),
       el('div', { class: 'st-topbar-spacer' }),
       el('div', { class: 'st-top-actions' },
+        this.topStopBtn,
         this.modePill,
         el('div', { class: 'st-token-wrap' },
           el('span', { class: 'st-hint', text: 'Bearer' }),
@@ -2747,6 +2831,7 @@ class StudioApp {
     );
     if (this.shell.firstChild) this.shell.replaceChild(top, this.shell.firstChild);
     else this.shell.append(top);
+    this.updateStopUI();
   }
 
   updateModePill() {
@@ -2776,6 +2861,7 @@ class StudioApp {
           scroll.append(el('button', {
             type: 'button', class: `st-cap ${active ? 'active' : ''}`.trim(),
             onclick: () => {
+              this.abortActive();
               this.state.capability = cap.id;
               this.state.railOpen = false;
               this.syncShellClasses();
@@ -2823,6 +2909,10 @@ class StudioApp {
   }
 
   renderHuman() {
+    if (this.onCapabilityChange) {
+      try { this.onCapabilityChange(); } catch (_) { /* ignore */ }
+    }
+    this.onCapabilityChange = null;
     const old = this.shell.querySelector('.st-human');
     const meta = this.currentMeta();
     this.resultHost = el('div', { class: 'st-result' });
@@ -2831,6 +2921,12 @@ class StudioApp {
     const runBtn = el('button', { type: 'button', class: 'st-btn primary', text: '▶ Execute' });
     runBtn.onclick = () => this.run();
     this.runBtn = runBtn;
+
+    this.stopBtn = el('button', {
+      type: 'button', class: 'st-btn danger st-stop-btn', text: '⏹ Stop',
+      onclick: () => this.stop(),
+    });
+    this.stopBtn.style.display = 'none';
 
     const hero = el('div', { class: 'st-hero' },
       el('div', {},
@@ -2841,7 +2937,7 @@ class StudioApp {
         el('h1', { text: meta.title }),
         el('p', { text: this.describe(meta.id) })
       ),
-      el('div', { class: 'st-hero-actions' }, runBtn)
+      el('div', { class: 'st-hero-actions' }, runBtn, this.stopBtn)
     );
 
     const gate = this.mode === 'standalone' && !this.token
@@ -2881,6 +2977,7 @@ class StudioApp {
     );
     if (old) this.shell.replaceChild(pane, old);
     else this.shell.append(pane);
+    this.updateStopUI();
     this.refreshInspector();
   }
 
@@ -3008,6 +3105,71 @@ class StudioApp {
     return { status: resp.status, statusText: resp.statusText, ok: resp.ok, headers, contentType: ct, text, json, blob, buffer, meta };
   }
 
+  // ---------------------------------------------------------- stop / cancel UX
+
+  updateStopUI() {
+    const active = !!(this.abort || this.activeJobId);
+    for (const btn of [this.stopBtn, this.topStopBtn]) {
+      if (!btn) continue;
+      btn.style.display = active ? '' : 'none';
+    }
+    if (this.runBtn) this.runBtn.disabled = !!this.abort;
+  }
+
+  renderCancelled() {
+    const host = this.resultHost;
+    if (host) {
+      clear(host);
+      host.append(el('div', { class: 'st-card' },
+        el('div', { class: 'st-inline' },
+          badge('CANCELLED', 'warn'),
+          el('span', { class: 'st-hint', text: 'Cancelled by user.' })
+        )
+      ));
+    }
+  }
+
+  registerActiveJob(jobId, cancelFn) {
+    this.activeJobId = jobId;
+    this.cancelActiveJob = cancelFn;
+    this.updateStopUI();
+  }
+
+  clearActiveJob() {
+    this.activeJobId = null;
+    this.cancelActiveJob = null;
+    this.updateStopUI();
+  }
+
+  stop() {
+    if (this.abort) {
+      this.cancelled = true;
+      try { this.abort.abort(); } catch (_) { /* ignore */ }
+      this.abort = null;
+      this.renderCancelled();
+      this.updateStopUI();
+      return;
+    }
+    if (this.cancelActiveJob) {
+      this.cancelled = true;
+      const cancel = this.cancelActiveJob;
+      try { cancel(); } catch (_) { /* ignore */ }
+      this.renderCancelled();
+    }
+  }
+
+  abortActive() {
+    if (this.abort) {
+      this.cancelled = true;
+      try { this.abort.abort(); } catch (_) { /* ignore */ }
+      this.abort = null;
+    }
+    if (this.cancelActiveJob) {
+      try { this.cancelActiveJob(); } catch (_) { /* ignore */ }
+    }
+    this.updateStopUI();
+  }
+
   async run(previewOverride = null) {
     const inst = this.instances[this.state.capability];
     const preview = previewOverride || this.currentPreview();
@@ -3021,8 +3183,11 @@ class StudioApp {
       }
     }
     if (this.abort) this.abort.abort();
-    this.abort = new AbortController();
+    const ctrl = new AbortController();
+    this.abort = ctrl;
+    this.cancelled = false;
     if (this.runBtn) this.runBtn.disabled = true;
+    this.updateStopUI();
     const t0 = performance.now();
     const host = this.resultHost;
     if (host) {
@@ -3035,21 +3200,24 @@ class StudioApp {
       if (inst && inst.onBeforeExecute) await inst.onBeforeExecute(preview, this);
       const res = await this.rawFetch(preview, inst && inst.onStreamChunk
         ? (acc, _r, _h) => inst.onStreamChunk(acc, acc, host, this, { latencyMs: Math.round(performance.now() - t0) })
-        : null, this.abort.signal);
+        : null, ctrl.signal);
       this.lastResponse = res;
       if (inst && inst.renderResult) await inst.renderResult(host, res, res.meta);
       else if (host) clear(host).append(el('pre', { class: 'st-pre st-pre-wrap', text: res.text || formatJSON(res.json) }));
       this.renderResponseInspector(res);
     } catch (err) {
-      if (err.name === 'AbortError') return;
+      if (err.name === 'AbortError' || this.cancelled) {
+        this.renderCancelled();
+        return;
+      }
       if (host) {
         clear(host);
         host.append(el('pre', { class: 'st-pre st-pre-wrap st-err', text: `Network error: ${err.message}` }));
       }
       toast(err.message, 'err');
     } finally {
-      if (this.runBtn) this.runBtn.disabled = false;
-      this.abort = null;
+      if (this.abort === ctrl) this.abort = null;
+      this.updateStopUI();
       this.refreshInspector();
     }
   }

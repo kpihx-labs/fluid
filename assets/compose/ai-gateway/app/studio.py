@@ -8,6 +8,8 @@ No domains, IPs, model names or secrets are hardcoded here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import json
 import re
 import time
@@ -116,6 +118,39 @@ def _clean_headers(candidate: Any, hop_by_hop: set[str] | frozenset[str]) -> dic
     return out
 
 
+async def _watch_disconnect(request: Request, on_disconnect) -> None:
+    """Poll ASGI receive for client disconnect, then cancel/close the upstream call."""
+    try:
+        while not await request.is_disconnected():
+            await asyncio.sleep(0.1)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # A closed receive channel means the client is already gone.
+        pass
+    result = on_disconnect()
+    if inspect.isawaitable(result):
+        await result
+
+
+async def _send_with_disconnect_watch(
+    client: httpx.AsyncClient,
+    req: httpx.Request,
+    request: Request,
+) -> httpx.Response:
+    """Cancel an in-flight upstream httpx request the instant the client disconnects."""
+    send_task = asyncio.create_task(client.send(req, stream=True))
+    watch_task = asyncio.create_task(_watch_disconnect(
+        request, lambda: send_task.cancel() if not send_task.done() else None,
+    ))
+    try:
+        return await send_task
+    finally:
+        watch_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watch_task
+
+
 def _target_for_backend(gw: GatewayState, backend: str, rest: str, query: str) -> str:
     cfg = gw.backend_config(backend)
     assert cfg is not None
@@ -205,6 +240,7 @@ async def resolve_target(
 
 
 async def forward_to_upstream(
+    request: Request,
     gw: GatewayState,
     backend: str,
     method: str,
@@ -260,12 +296,20 @@ async def forward_to_upstream(
         req = client.build_request(**kwargs)
         t_up = time.monotonic()
         try:
-            candidate = await client.send(req, stream=True)
+            candidate = await _send_with_disconnect_watch(client, req, request)
+        except asyncio.CancelledError:
+            # Client disconnected (or server cancelled): the upstream request is
+            # already aborted so k-ais/openvino/colibri sees EOF and kills its subprocess.
+            raise
         except httpx.TimeoutException as exc:
+            if await request.is_disconnected():
+                raise asyncio.CancelledError from exc
             gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
             status_code, error = 504, "Upstream timeout"
             continue
         except httpx.HTTPError as exc:
+            if await request.is_disconnected():
+                raise asyncio.CancelledError from exc
             gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
             status_code, error = 502, f"Upstream unreachable ({type(exc).__name__})"
             continue
@@ -273,6 +317,8 @@ async def forward_to_upstream(
         latency_ms = (time.monotonic() - t_up) * 1000
         if candidate.status_code in FAILOVER_STATUS_CODES:
             await candidate.aclose()
+            if await request.is_disconnected():
+                raise asyncio.CancelledError
             gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
             status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
             continue
@@ -312,11 +358,20 @@ async def forward_to_upstream(
     resp_headers["X-Studio-Upstream-Latency-Ms"] = str(round(latency_ms, 1))
 
     async def stream_body():
+        # Closing the httpx response on disconnect also unblocks a stalled
+        # aiter_bytes() read (SSE / long-running subprocess), killing upstream work.
+        watch_task = asyncio.create_task(_watch_disconnect(request, upstream_resp.aclose))
         try:
             async for chunk in upstream_resp.aiter_bytes():
+                if await request.is_disconnected():
+                    break
                 yield chunk
         finally:
-            await upstream_resp.aclose()
+            watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await watch_task
+            with contextlib.suppress(Exception):
+                await upstream_resp.aclose()
 
     return StreamingResponse(
         stream_body(),
@@ -422,6 +477,9 @@ async def execute_studio_request(
     if query and "?" not in raw_path:
         raw_path = f"{raw_path}?{query}"
 
+    if await request.is_disconnected():
+        raise asyncio.CancelledError
+
     resolved = await resolve_target(gw, raw_path, json_body, fetch_catalog=fetch_catalog, err=err)
     if isinstance(resolved, Response):
         resp = resolved
@@ -432,9 +490,11 @@ async def execute_studio_request(
         })
         return resp
     backend, target_path = resolved
+    if await request.is_disconnected():
+        raise asyncio.CancelledError
 
     return await forward_to_upstream(
-        gw, backend, method, target_path,
+        request, gw, backend, method, target_path,
         body_bytes=body_bytes, content_type=upstream_ct,
         files=files, data=data, extra_headers=extra_headers,
         hop_by_hop=hop_by_hop, err=err, t0=t0,

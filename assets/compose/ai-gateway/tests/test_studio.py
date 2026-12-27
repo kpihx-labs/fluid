@@ -673,12 +673,12 @@ def test_studio_js_nobg_multibackend_guidance_and_supports():
     assert ids == ["auto", "nobg", "bgone"]  # unavailable rembg filtered out
     assert "· ~0.2s CPU" in dict(auto["backendOptions"])["bgone"]
     assert "· ~8-15s XPU" in dict(auto["backendOptions"])["nobg"]
-    assert auto["backend"] == "auto" and auto["device"] == "cpu"
+    assert auto["backend"] == "auto" and auto["device"] == "auto"
     assert "Selects the highest-priority" in auto["guide"]["description"]
     assert "Default choice" in auto["guide"]["when"]
     assert "varies by host" in auto["guide"]["limitations"]
     assert "Depends on selected backend" in auto["guide"]["speed"]
-    assert auto["preview"]["formData"] == {"backend": "auto", "device": "cpu"}
+    assert auto["preview"]["formData"] == {"backend": "auto", "device": "auto"}
 
     bgone = _node_vision(schema, "bgone")
     # Guidance updates immediately on backend change and shows all live metadata.
@@ -1447,7 +1447,9 @@ const ctx = {
     calls.push(p);
     return { status: 200, ok: true, text: 'ok', headers: {}, meta: { status: 200, ok: true, latencyMs: 1 } };
   },
-  renderResponseInspector() {}, refreshInspector() {}, abort: null, runBtn: null, resultHost: null,
+  renderResponseInspector() {}, refreshInspector() {},
+  updateStopUI() {}, renderCancelled() {},
+  abort: null, cancelled: false, runBtn: null, resultHost: null,
 };
 const invoke = async (inst, override = null) => {
   calls.length = 0; toasts.length = 0;
@@ -1527,8 +1529,10 @@ def test_studio_execute_file_gates_and_ensure_file_regression():
     assert runner["rawEditorOnFileCap"] == {"calls": 1, "toasts": []}
     assert runner["legacyTrueSentinel"] == {"calls": 1, "toasts": []}
     assert runner["legacyNoRequiresFile"] == {"calls": 1, "toasts": []}
-    # Upstream rmbg CLI crashes with device=auto; prefer live-discovered CPU.
-    assert "nsDevices.includes('cpu')" in (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    # Auto-first hardware acceleration: never force CPU by default.
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    assert "nsDevices.includes('cpu')" not in js
+    assert "nsDevices.includes('auto') ? 'auto'" in js
 
 
 # ---------------- Self-documenting guidance across ALL 9 capabilities (Node)
@@ -1871,4 +1875,555 @@ def test_studio_js_guidance_all_9_capabilities_and_live_updates():
                       "ultra-compact quantized", "~100ms warm", "Ordered upstream failover",
                       "LIVE openvino summary", "Guide · QMD"):
         assert forbidden not in js, f"hardcoded guidance leaked into studio.js: {forbidden}"
+
+
+# -------------------------- Auto-first defaults + Stop/Cancel UX (Node)
+
+# Executes the REAL shipped StudioApp class and all 9 builders from www/studio.js
+# against a minimal DOM + fetch shim to verify auto-first defaults and that
+# Stop/Cancel actually aborts fetches, cancels async jobs and renders CANCELLED.
+_NODE_STOP_HARNESS = r"""
+const fs = require('fs');
+(async () => {
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag = 'div') {
+    this.tagName = String(tag).toUpperCase();
+    this.nodeType = 1;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.attributes = {};
+    this.listeners = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.placeholder = '';
+    this.checked = false;
+    this.disabled = false;
+    this.files = null;
+    this.style = { setProperty(k, v) { this[k] = v; } };
+    const classes = new Set();
+    this.classList = {
+      add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => {
+        const on = force === undefined ? !classes.has(c) : !!force;
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    };
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get selectedOptions() { return [{ title: '' }]; }
+  setAttribute(k, v) {
+    const s = String(v);
+    this.attributes[k] = s;
+    if (['value', 'placeholder', 'min', 'max', 'title', 'type', 'accept', 'src', 'rows'].includes(k)) this[k] = s;
+  }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  append(...items) {
+    for (const it of items.flat(Infinity)) {
+      if (it === null || it === undefined || it === false) continue;
+      const n = (it && typeof it === 'object' && it.nodeType)
+        ? it : { nodeType: 3, textContent: String(it), parentNode: this };
+      n.parentNode = this;
+      this.childNodes.push(n);
+    }
+  }
+  removeChild(n) {
+    const i = this.childNodes.indexOf(n);
+    if (i >= 0) this.childNodes.splice(i, 1);
+    n.parentNode = null;
+    return n;
+  }
+  replaceChild(n, old) {
+    const i = this.childNodes.indexOf(old);
+    if (i < 0) return this.append(n);
+    this.childNodes[i] = n; n.parentNode = this; old.parentNode = null;
+    return old;
+  }
+  replaceWith(n) { if (this.parentNode) this.parentNode.replaceChild(n, this); }
+  replaceChildren(...items) { this.childNodes = []; this.append(...items); }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
+  dispatch(t, ev = {}) {
+    for (const f of (this.listeners[t] || [])) f({ preventDefault() {}, target: this, ...ev });
+  }
+  getContext() {
+    return { clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+             getByteTimeDomainData(a) { a.fill(128); } };
+  }
+  click() { this.dispatch('click'); }
+  walk(out = []) { out.push(this); for (const c of this.childNodes) if (c && c.nodeType === 1) c.walk(out); return out; }
+  querySelector(sel) {
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    return this.walk().find((n) => n !== this && (
+      (cls && (n.className || '').split(/\s+/).includes(cls)) || n.tagName === sel.toUpperCase()
+    )) || null;
+  }
+  get text() {
+    return this.textContent || (this.childNodes || []).map(
+      (c) => c && c.nodeType === 1 ? c.text : String((c && c.textContent) || '')
+    ).join('');
+  }
+}
+class FakeInput extends FakeNode {}
+class FakeSelect extends FakeNode {}
+class FakeTextArea extends FakeNode {}
+
+const document = {
+  createElement(tag) {
+    const t = String(tag).toLowerCase();
+    if (t === 'input') return new FakeInput(t);
+    if (t === 'select') return new FakeSelect(t);
+    if (t === 'textarea') return new FakeTextArea(t);
+    return new FakeNode(t);
+  },
+  createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+  getElementById() { return null; },
+  addEventListener() {},
+};
+const window = { innerWidth: 1400, addEventListener() {} };
+const location = { origin: 'https://studio.test' };
+const navigator = {};
+const sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+const URLStub = { createObjectURL: () => 'blob:test', revokeObjectURL() {} };
+
+const clean = src.replace(/\nconst standaloneRoot = document\.getElementById\('studio-root'\);[\s\S]*$/, '\n')
+                .replace(/^export /gm, '');
+const mod = new Function(
+  'document', 'window', 'location', 'navigator', 'sessionStorage', 'URL',
+  'Node', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
+  'MediaRecorder', 'requestAnimationFrame', 'cancelAnimationFrame',
+  clean + '\nreturn { BUILDERS, CAP_META, StudioApp };',
+)(document, window, location, navigator, sessionStorage, URLStub,
+  FakeNode, FakeInput, FakeSelect, FakeTextArea, undefined, () => 1, () => {});
+
+const g = (tag) => ({ summary: `LIVE ${tag}`, when_to_use: 'w', limitations: 'l', speed_hint: 's', tips: ['t'] });
+const kSchema = Object.fromEntries(['stt', 'tts', 'ocr', 'image', 'detect', 'pdf', 'video', 'nobg']
+  .map((s) => [s, { guidance: g(s) }]));
+kSchema.stt = { ...kSchema.stt, engines: ['hex'], models: [{ id: 'orukeet', label: 'Orukeet' }],
+                default_model: 'orukeet', languages: ['auto', 'en', 'fr'] };
+kSchema.tts = { ...kSchema.tts, voices: [{ id: 'en-US-AriaNeural', label: 'Aria', locale: 'en-US' }],
+                popular_voices: ['en-US-AriaNeural'], locales: ['en-US'], default_voice: 'en-US-AriaNeural',
+                rate: { default: '+0%', format: '[+-]N%' }, pitch: { default: '+0Hz', format: '[+-]NHz' } };
+kSchema.ocr = { ...kSchema.ocr, languages: ['eng', 'fra'], combos: ['eng+fra'], default_lang: 'eng+fra' };
+kSchema.image = { ...kSchema.image, models: ['m.safetensors'], default_model: 'm.safetensors',
+                  sizes: [{ width: 512, height: 512 }], steps: { min: 1, max: 100, default: 20 } };
+kSchema.nobg = { ...kSchema.nobg, devices: ['auto', 'cpu', 'cuda', 'xpu'], default_device: 'auto',
+                 default_backend: 'auto',
+                 backends: [
+                   { id: 'auto', label: 'Auto', available: true, supports: { device: true } },
+                   { id: 'nobg', label: 'nobg', available: true, supports: { device: true } },
+                   { id: 'bgone', label: 'bgone', available: true, supports: {} },
+                 ] };
+kSchema.detect = { ...kSchema.detect, default_backend: 'auto',
+                   backends: [{ id: 'auto', label: 'Auto' }, { id: 'uncanny', label: 'Uncanny' }] };
+kSchema.pdf = { ...kSchema.pdf, extract_modes: ['fast', 'ocr', 'rich'] };
+kSchema.video = { ...kSchema.video, asr_models: ['whisper_turbo'], default_asr_model: 'whisper_turbo',
+                  sampling_modes: ['scene', 'fixed'], ocr_keyframes: true };
+
+const schema = {
+  backends: {
+    openvino: { enabled: true, status: 'up', models: [{ id: 'ov-chat-1' }], guidance: g('openvino') },
+    colibri: { enabled: true, status: 'up', models: [{ id: 'colibri-1' }], guidance: g('colibri') },
+    ollaya: { enabled: true, status: 'up', default_model: 'ollaya-1',
+              models: [{ id: 'ollaya-1' }], guidance: g('ollaya') },
+    'k-ais': { enabled: true, status: 'up', schema: kSchema, options: {},
+               tools: { tts: { 'edge-tts': { available: true } }, stt: { hex: { available: true } },
+                        ocr: { tesseract: { available: true } }, nobg: {}, detect: {}, image: {} } },
+    web: { enabled: true, status: 'up', schema: { search: { fields: { limit: { default: 10 }, pages: { default: 1 } } } },
+           options: {
+             search: { ...g('search'), categories: ['general'], languages: ['auto', 'en'],
+                       time_ranges: ['', 'day', 'week'], top_engines: ['ddg'] },
+             audio: { ...g('audio'), modes: [{ value: 'recording' }, { value: 'hum' }],
+                      defaults: { offset: 0, duration: 12 } },
+             map: { ...g('map'), actions: { search: { fields: ['query', 'limit'] } } },
+           } },
+    qmd: { enabled: true, status: 'up', collections: [], guidance: g('qmd') },
+  },
+};
+
+function walk(node, fn) {
+  if (!node || typeof node !== 'object') return;
+  fn(node);
+  for (const child of node.childNodes || []) walk(child, fn);
+}
+const hasClass = (n, c) => typeof n.className === 'string' && n.className.split(/\s+/).includes(c);
+const selects = (root) => { const out = []; walk(root, (n) => { if (n.tagName === 'SELECT') out.push(n); }); return out; };
+const buttons = (root) => { const out = []; walk(root, (n) => { if (n.tagName === 'BUTTON') out.push(n); }); return out; };
+const options = (sel) => (sel.childNodes || []).filter((o) => o.tagName === 'OPTION').map((o) => [o.attributes.value, o.text]);
+const byText = (root, t) => buttons(root).find((b) => b.text === t);
+const subButton = (root, t) => (root.walk().find((n) => hasClass(n, 'st-subtab') && n.text === t));
+
+function okResponse(payload, init = {}) {
+  const body = JSON.stringify(payload);
+  return Promise.resolve({
+    ok: true, status: 200, statusText: 'OK',
+    headers: { forEach(fn) { fn('application/json', 'content-type'); } },
+    text: async () => body, json: async () => payload,
+    ...init,
+  });
+}
+function sseResponse(text) {
+  return Promise.resolve({
+    ok: true, status: 200, statusText: 'OK',
+    headers: { forEach(fn) { fn('text/event-stream', 'content-type'); } },
+    text: async () => text,
+  });
+}
+const calls = [];
+let fetchHandler = async () => okResponse(schema);
+global.fetch = async (url, init = {}) => {
+  calls.push({ url, init });
+  return fetchHandler(url, init);
+};
+
+const root = new FakeNode('div');
+const app = new mod.StudioApp(root, { mode: 'admin', csrf: 'csrf-xyz' });
+app.state.schema = schema;
+app.mount();
+
+// 1) Auto-first defaults across ALL 9 capabilities.
+const defaults = {};
+for (const cap of mod.CAP_META) {
+  app.state.capability = cap.id;
+  app.renderHuman();
+  const pane = root.querySelector('.st-human');
+  defaults[cap.id] = {
+    selects: selects(pane).map((s) => [s.attributes['aria-label'] || (options(s)[0] || ['', ''])[1], s.value]),
+    preview: app.currentPreview(),
+    activeChips: pane.walk().filter((n) => n.tagName === 'BUTTON' && hasClass(n, 'st-chip') && hasClass(n, 'active')).map((n) => n.text),
+  };
+}
+// Vision nobg defaults specifically.
+app.state.capability = 'vision'; app.renderHuman();
+subButton(root.querySelector('.st-human'), 'Remove Background').click();
+const visionPane = root.querySelector('.st-human');
+const nobgSelects = selects(visionPane);
+defaults.visionNobg = {
+  backend: nobgSelects.find((s) => options(s).some(([v]) => v === 'bgone')).value,
+  device: nobgSelects.find((s) => options(s).some(([v]) => v === 'xpu')).value,
+  formData: app.currentPreview().formData,
+};
+subButton(visionPane, 'OCR').click();
+const ocrSel = selects(root.querySelector('.st-human')).find((s) => options(s).some(([v]) => v === 'tesseract'));
+defaults.visionOcr = { backend: ocrSel.value, formData: app.currentPreview().formData };
+// Voice STT defaults specifically.
+app.state.capability = 'voice'; app.renderHuman();
+subButton(root.querySelector('.st-human'), 'STT · Speech → Text').click();
+const voicePane = root.querySelector('.st-human');
+defaults.voiceStt = {
+  selects: selects(voicePane).map((s) => [options(s)[0][0], s.value]),
+  formData: app.currentPreview().formData,
+};
+
+// 2) Stop button + sync abort.
+app.state.capability = 'chat'; app.renderHuman();
+const initial = {
+  heroStopVisible: app.stopBtn.style.display !== 'none',
+  topStopVisible: app.topStopBtn.style.display !== 'none',
+  executeDisabled: app.runBtn.disabled,
+};
+let capturedSignal = null;
+fetchHandler = async (url, init) => {
+  capturedSignal = init.signal;
+  return new Promise((_resolve, reject) => {
+    if (init.signal) init.signal.addEventListener('abort', () => reject(new Error('Aborted')));
+  });
+};
+const runPromise = app.run();
+const during = {
+  heroStopVisible: app.stopBtn.style.display !== 'none',
+  topStopVisible: app.topStopBtn.style.display !== 'none',
+  executeDisabled: app.runBtn.disabled,
+  hasAbort: !!app.abort,
+};
+byText(root.querySelector('.st-topbar'), '⏹ Stop').click();
+await runPromise;
+const afterStop = {
+  heroStopVisible: app.stopBtn.style.display !== 'none',
+  topStopVisible: app.topStopBtn.style.display !== 'none',
+  executeDisabled: app.runBtn.disabled,
+  hasAbort: !!app.abort,
+  signalAborted: !!(capturedSignal && capturedSignal.aborted),
+  resultText: root.querySelector('.st-result').text,
+};
+
+// 3) Switching capability aborts an in-flight sync request.
+let switchSignal = null;
+fetchHandler = async (_url, init) => {
+  switchSignal = init.signal;
+  return new Promise((_r, reject) => init.signal.addEventListener('abort', () => reject(new Error('Aborted'))));
+};
+const switchRun = app.run();
+app.state.capability = 'detectors';
+app.renderRail();
+const capButton = root.querySelector('.st-rail').walk().find((n) => n.tagName === 'BUTTON' && hasClass(n, 'st-cap') && n.text.includes('AI Detectors'));
+capButton.click();
+await switchRun;
+const afterSwitch = { aborted: !!(switchSignal && switchSignal.aborted), hasAbort: !!app.abort };
+
+// 4) Async Video Digest Cancel Job (Admin Execute mode).
+const getBody = (init) => {
+  if (!init.body) return {};
+  if (typeof FormData !== 'undefined' && init.body instanceof FormData) return Object.fromEntries(init.body.entries());
+  return typeof init.body === 'string' ? JSON.parse(init.body) : {};
+};
+let pollGets = 0;
+let cancelCalls = 0;
+fetchHandler = async (url, init) => {
+  const body = getBody(init);
+  if (url === '/api/admin/studio/execute' && body.path === '/k-ais/video/digest') {
+    return okResponse({ job_id: 'job-123', status: 'queued' }, { status: 202 });
+  }
+  if (url === '/api/admin/studio/execute' && body.path === '/k-ais/jobs/job-123') {
+    pollGets++;
+    return okResponse({ job_id: 'job-123', status: 'running', progress: 'working', elapsed_s: 1 });
+  }
+  if (url === '/api/admin/studio/execute' && body.path === '/k-ais/jobs/job-123/cancel') {
+    cancelCalls++;
+    return okResponse({ cancelled: true });
+  }
+  return okResponse({});
+};
+app.state.capability = 'documents'; app.renderHuman();
+const docPane = root.querySelector('.st-human');
+subButton(docPane, 'Video Digest').click();
+// Attach a fake video via the hidden file input in the Video Digest dropzone.
+const videoInput = docPane.walk().find((n) => n.tagName === 'INPUT' && n.attributes.type === 'file' && (n.attributes.accept || '').includes('video'));
+videoInput.dispatch('change', { target: { files: [new File([new Uint8Array([1, 2, 3])], 'clip.mp4', { type: 'video/mp4' })] } });
+await app.run();
+const jobActive = {
+  activeJobId: app.activeJobId,
+  topStopVisible: app.topStopBtn.style.display !== 'none',
+  executeDisabled: app.runBtn.disabled,
+  cancelButton: !!byText(docPane, '⏹ Cancel Job'),
+};
+byText(docPane, '⏹ Cancel Job').click();
+await new Promise((r) => setTimeout(r, 50));
+const jobAfter = {
+  activeJobId: app.activeJobId,
+  topStopVisible: app.topStopBtn.style.display !== 'none',
+  cancelCalls,
+  cancelBody: calls.map((c) => getBody(c.init)).filter((b) => b.path === '/k-ais/jobs/job-123/cancel'),
+  cancelledBadge: docPane.walk().some((n) => n.text === 'CANCELLED'),
+};
+const getsAfterCancel = pollGets;
+await new Promise((r) => setTimeout(r, 1700));
+const pollStopped = pollGets === getsAfterCancel;
+
+// 5) Cancel Job wiring in Bearer Token simulation mode.
+app.state.simulation = true;
+app.token = 'sk-ai-test-token';
+cancelCalls = 0;
+fetchHandler = async (url, init) => {
+  if (url === '/k-ais/video/digest') return okResponse({ job_id: 'job-456', status: 'queued' }, { status: 202 });
+  if (url === '/k-ais/jobs/job-456') return okResponse({ job_id: 'job-456', status: 'running', elapsed_s: 1 });
+  if (url === '/k-ais/jobs/job-456/cancel') { cancelCalls++; return okResponse({ cancelled: true }); }
+  return okResponse({});
+};
+const simPane = root.querySelector('.st-human');
+await app.run();
+const simActive = { activeJobId: app.activeJobId, cancelButton: !!byText(simPane, '⏹ Cancel Job') };
+byText(root.querySelector('.st-topbar'), '⏹ Stop').click();
+await new Promise((r) => setTimeout(r, 50));
+const simAfter = {
+  activeJobId: app.activeJobId, cancelCalls,
+  cancelReq: calls.find((c) => c.url === '/k-ais/jobs/job-456/cancel'),
+};
+
+console.log(JSON.stringify({
+  defaults, initial, during, afterStop, afterSwitch,
+  jobActive, jobAfter, pollStopped, simActive, simAfter,
+}));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def test_studio_js_auto_first_defaults_and_stop_cancel():
+    """No forced CPU/default overrides; Stop aborts sync requests and cancels async jobs."""
+    out = subprocess.run(
+        ["node", "-e", _NODE_STOP_HARNESS, "--", str(ROOT / "www" / "studio.js")],
+        capture_output=True, text=True, check=True,
+    )
+    d = json.loads(out.stdout)
+    defaults = d["defaults"]
+
+    # Auto-first defaults across ALL 9 capabilities.
+    assert defaults["chat"]["preview"]["path"] == "/v1/chat/completions"
+    assert defaults["chat"]["selects"][0][1] == "v1"
+    assert defaults["chat"]["selects"][1][1] == ""
+    # System-1 model defaults to auto while preview still resolves the live default model.
+    assert defaults["systemone"]["selects"][1][1] == ""
+    assert defaults["systemone"]["preview"]["body"]["model"] == "ollaya-1"
+    assert defaults["audio-id"]["preview"]["formData"]["mode"] == "recording"
+    # Voice: TTS engine/voice auto, STT engine/model/language auto.
+    assert defaults["voice"]["preview"]["body"]["backend"] == "auto"
+    assert "voice" not in defaults["voice"]["preview"]["body"]
+    tts_selects = dict(defaults["voice"]["selects"])
+    assert tts_selects["auto"] == "auto"
+    assert tts_selects["All languages"] == ""
+    stt = defaults["voiceStt"]
+    assert [s for s in stt["selects"] if s[0] in ("auto", "")] == [["auto", "auto"], ["", ""], ["auto", "auto"]]
+    assert stt["formData"] == {"backend": "auto"}
+    # Vision: image checkpoint auto, nobg backend+device auto, OCR backend auto.
+    assert "model" not in defaults["vision"]["preview"]["body"]
+    assert defaults["visionNobg"]["backend"] == "auto"
+    assert defaults["visionNobg"]["device"] == "auto"
+    assert defaults["visionNobg"]["formData"] == {"backend": "auto", "device": "auto"}
+    assert defaults["visionOcr"]["backend"] == "auto"
+    assert defaults["visionOcr"]["formData"]["backend"] == "auto"
+    assert defaults["detectors"]["activeChips"] == ["Auto"]
+    research_body = defaults["research"]["preview"]["body"]
+    assert research_body["query"] == "open source local inference server"
+    assert research_body["limit"] == 10 and research_body["pages"] == 1
+    assert research_body.get("lang", "auto") == "auto"
+    assert "time_range" not in research_body and "categories" not in research_body
+    assert defaults["qmd"]["preview"]["body"]["params"]["name"] == "query"
+
+    # Stop button visibility + real abort + clean CANCELLED state.
+    assert d["initial"] == {"heroStopVisible": False, "topStopVisible": False, "executeDisabled": False}
+    assert d["during"] == {"heroStopVisible": True, "topStopVisible": True, "executeDisabled": True, "hasAbort": True}
+    assert d["afterStop"]["signalAborted"] is True
+    assert d["afterStop"]["hasAbort"] is False
+    assert d["afterStop"]["executeDisabled"] is False
+    assert d["afterStop"]["heroStopVisible"] is False and d["afterStop"]["topStopVisible"] is False
+    assert "CANCELLED" in d["afterStop"]["resultText"]
+    assert "Network error" not in d["afterStop"]["resultText"]
+    # Switching capability aborts the in-flight request.
+    assert d["afterSwitch"] == {"aborted": True, "hasAbort": False}
+
+    # Async Video Digest Cancel Job (Admin Execute + Bearer Token modes).
+    assert d["jobActive"]["activeJobId"] == "job-123"
+    assert d["jobActive"]["topStopVisible"] is True
+    assert d["jobActive"]["executeDisabled"] is False
+    assert d["jobActive"]["cancelButton"] is True
+    assert d["jobAfter"]["activeJobId"] is None
+    assert d["jobAfter"]["topStopVisible"] is False
+    assert d["jobAfter"]["cancelCalls"] == 1
+    assert d["jobAfter"]["cancelledBadge"] is True
+    assert any(body.get("method") == "POST" for body in d["jobAfter"]["cancelBody"])
+    assert d["pollStopped"] is True
+    assert d["simActive"] == {"activeJobId": "job-456", "cancelButton": True}
+    assert d["simAfter"]["activeJobId"] is None and d["simAfter"]["cancelCalls"] == 1
+    assert d["simAfter"]["cancelReq"]["url"] == "/k-ais/jobs/job-456/cancel"
+    assert d["simAfter"]["cancelReq"]["init"]["headers"]["Authorization"] == "Bearer sk-ai-test-token"
+
+
+# ---------------------------- Backend disconnect / cancel propagation
+
+def test_studio_execute_disconnect_cancels_upstream(monkeypatch):
+    """Client abort or is_disconnected() must immediately close the upstream httpx stream."""
+    import asyncio
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import httpx
+
+    started = threading.Event()
+    upstream_closed = threading.Event()
+
+    class HangHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            started.set()
+            self.connection.settimeout(5)
+            try:
+                if self.connection.recv(1) == b"":
+                    upstream_closed.set()
+            except OSError:
+                upstream_closed.set()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HangHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    echo = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        app = _isolated_app(
+            Path(tempfile.mkdtemp()), monkeypatch, echo,
+            db_name="studio-disconnect.db",
+            K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=echo,
+        )
+
+        with TestClient(app, base_url="https://testserver") as tc:
+            tokens = login(tc)
+            cookies = dict(tc.cookies)
+
+        # 1) Client cancels the ASGI request -> asyncio.CancelledError propagates
+        #    to _send_with_disconnect_watch and aborts the upstream httpx request.
+        async def cancelled_client():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="https://testserver", cookies=cookies) as c:
+                req = c.build_request(
+                    "POST", STUDIO_EXECUTE,
+                    json={"method": "POST", "path": "/k-ais/nobg"},
+                    headers=tokens,
+                )
+                task = asyncio.create_task(c.send(req))
+                await asyncio.to_thread(started.wait, 3)
+                assert started.is_set()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                await asyncio.to_thread(upstream_closed.wait, 3)
+                assert upstream_closed.is_set()
+
+        asyncio.run(cancelled_client())
+
+        # 2) Explicit request.is_disconnected() detection closes the upstream stream.
+        started.clear()
+        upstream_closed.clear()
+        from app.studio import forward_to_upstream
+        from app.main import HOP_BY_HOP_HEADERS
+
+        class DisconnectedRequest:
+            headers = {"content-type": "application/json"}
+            def __init__(self):
+                self._n = 0
+            async def is_disconnected(self):
+                self._n += 1
+                return self._n > 2
+
+        gw = app.state.gw
+        async def disconnected_call():
+            with pytest.raises(asyncio.CancelledError):
+                await forward_to_upstream(
+                    DisconnectedRequest(), gw, "k-ais", "POST", "/nobg",
+                    body_bytes=b"{}", content_type="application/json",
+                    hop_by_hop=HOP_BY_HOP_HEADERS, err=lambda *a, **kw: None, t0=time.monotonic(),
+                )
+            await asyncio.to_thread(upstream_closed.wait, 3)
+            assert upstream_closed.is_set()
+
+        asyncio.run(disconnected_call())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_studio_js_disconnect_and_stop_wiring_present():
+    """Guards the shipped frontend/backend Stop and disconnect code paths."""
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    py = (ROOT / "app" / "studio.py").read_text(encoding="utf-8")
+    css = (ROOT / "www" / "studio.css").read_text(encoding="utf-8")
+    assert "text: '⏹ Stop'" in js and "'⏹ Cancel Job'" in js
+    assert "this.abortActive();" in js and "this.abort.abort();" in js
+    assert "badge('CANCELLED', 'warn')" in js
+    assert "/k-ais/jobs/${encodeURIComponent(jobId)}/cancel" in js
+    assert "app.rawFetch({ method: 'POST', path: `/k-ais/jobs/" in js
+    assert ".st-btn.st-stop-btn" in css
+    assert "async def _watch_disconnect(request: Request, on_disconnect)" in py
+    assert "async def _send_with_disconnect_watch(" in py
+    assert "await request.is_disconnected()" in py
+    assert "except asyncio.CancelledError:" in py
+    assert "asyncio.create_task(_watch_disconnect(request, upstream_resp.aclose))" in py
 
