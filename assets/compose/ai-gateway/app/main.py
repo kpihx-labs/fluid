@@ -1,4 +1,4 @@
-"""AI Gateway v2 — FastAPI admin dashboard + authenticated streaming reverse proxy."""
+"""AI Gateway v2.2 — FastAPI admin dashboard + failover streaming reverse proxy."""
 
 from __future__ import annotations
 
@@ -105,6 +105,31 @@ def _bool(value: Any, default: bool = False) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _parse_upstreams(value: Any) -> list[str]:
+    """Normalize a YAML list or comma-separated env var into ordered unique URLs."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        parts = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        parts = [str(p) for p in value]
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        url = str(part or "").strip().rstrip("/")
+        if url and url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out
+
+
+BACKEND_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+FAILOVER_STATUS_CODES = {502, 503, 504}
+CATALOG_TTL_SEC = 15.0
+
+
 def _client_ip(request: Request) -> str:
     xff = request.headers.get("x-forwarded-for")
     if xff:
@@ -136,6 +161,92 @@ def _public_token(row: dict[str, Any]) -> dict[str, Any]:
 def _err(detail: str, status_code: int, retry_after: float | None = None) -> JSONResponse:
     headers = {"Retry-After": str(max(int(retry_after or 0), 1))} if retry_after else None
     return JSONResponse({"detail": detail}, status_code=status_code, headers=headers)
+
+
+def _extract_catalog_names(payload: Any, kind: str) -> list[str]:
+    """Extract model IDs from /v1/models or capability names from /capabilities."""
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        if isinstance(value, str):
+            text = value.strip()
+        elif isinstance(value, dict):
+            text = str(value.get("id") or value.get("name") or value.get("capability") or "").strip()
+        else:
+            return
+        if text and len(text) <= 256 and text not in seen:
+            seen.add(text)
+            names.append(text)
+
+    if isinstance(payload, list):
+        for item in payload:
+            add(item)
+    elif isinstance(payload, dict):
+        if kind == "capabilities":
+            container = payload.get("capabilities")
+            if isinstance(container, dict):
+                for key, val in container.items():
+                    add(key)
+                    if isinstance(val, list):
+                        for sub in val:
+                            add(sub)
+            elif isinstance(container, list):
+                for item in container:
+                    add(item)
+            for key in ("models", "data", "tools", "skills", "providers"):
+                candidate = payload.get(key)
+                if isinstance(candidate, list):
+                    for item in candidate:
+                        add(item)
+            if not names:
+                for key, val in payload.items():
+                    if key.lower() in {"status", "ok", "version", "name", "error", "healthy"}:
+                        continue
+                    add(key)
+                    if isinstance(val, list):
+                        for sub in val:
+                            add(sub)
+        else:
+            for key in ("data", "models", "items"):
+                candidate = payload.get(key)
+                if isinstance(candidate, list):
+                    for item in candidate:
+                        add(item)
+            if not names:
+                add(payload)
+    return names[:200]
+
+
+async def _fetch_catalog(cfg: dict[str, Any]) -> tuple[list[str], str]:
+    """Fetch discovery data from the first reachable upstream in priority order."""
+    path = cfg["discovery_path"]
+    kind = cfg["discovery_kind"]
+    last_err = "no upstreams"
+    headers = {}
+    if cfg["upstream_api_key"]:
+        headers["Authorization"] = f"Bearer {cfg['upstream_api_key']}"
+    for url in cfg["upstreams"]:
+        try:
+            async with httpx.AsyncClient(
+                base_url=url,
+                verify=cfg["verify_tls"],
+                timeout=httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0),
+                follow_redirects=False,
+            ) as client:
+                resp = await client.get(path, headers=headers)
+            if resp.status_code >= 400:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                last_err = "Invalid JSON"
+                continue
+            return _extract_catalog_names(payload, kind), ""
+        except Exception as exc:
+            last_err = type(exc).__name__
+    return [], last_err
 
 
 def _extract_model(body: bytes, content_type: str) -> str:
@@ -187,18 +298,33 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     limits_cfg = config.get("limits") or {}
     backends: dict[str, dict[str, Any]] = {}
     for name, bcfg in (config.get("backends") or {}).items():
-        if not isinstance(bcfg, dict) or not str(name).isidentifier():
+        name = str(name)
+        if not isinstance(bcfg, dict) or not BACKEND_NAME_PATTERN.fullmatch(name):
             continue
-        url = str(bcfg.get("upstream_url") or "").strip().rstrip("/")
-        enabled = _bool(bcfg.get("enabled"), False) and bool(url)
-        backends[str(name)] = {
+        # Priority order: upstream_url first, then any additional upstreams
+        # (comma-separated env string or YAML list). Deduplicate while preserving order.
+        urls = _parse_upstreams(bcfg.get("upstream_url")) + _parse_upstreams(bcfg.get("upstreams"))
+        unique_urls: list[str] = []
+        for u in urls:
+            if u not in unique_urls:
+                unique_urls.append(u)
+        discovery_path = str(bcfg.get("discovery_path") or "/v1/models").strip()
+        if not discovery_path.startswith("/"):
+            discovery_path = "/" + discovery_path
+        kind = "capabilities" if "capabilities" in discovery_path.lower() else "models"
+        enabled = _bool(bcfg.get("enabled"), False) and bool(unique_urls)
+        backends[name] = {
             "enabled": enabled,
-            "upstream_url": url,
+            "upstream_url": unique_urls[0] if unique_urls else "",
+            "upstreams": unique_urls,
             "verify_tls": _bool(bcfg.get("verify_tls"), True),
             "timeout_sec": float(bcfg.get("timeout_sec") or limits_cfg.get("stream_timeout_sec") or 600),
             "max_concurrency": int(bcfg.get("max_concurrency") or limits_cfg.get("max_concurrency_per_backend") or 8),
             "strip_prefix": _bool(bcfg.get("strip_prefix"), True),
             "upstream_api_key": str(bcfg.get("upstream_api_key") or "").strip(),
+            "discovery_path": discovery_path,
+            "discovery_kind": kind,
+            "test_path": str(bcfg.get("test_path") or "/v1/chat/completions").strip(),
         }
 
     initial_limits = dict(limits_cfg)
@@ -254,15 +380,14 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         for name, cfg in gw.backends.items():
-            if not cfg["upstream_url"]:
-                continue
-            read = max(cfg["timeout_sec"], float(gw.settings["stream_timeout_sec"]))
-            gw.http_clients[name] = httpx.AsyncClient(
-                base_url=cfg["upstream_url"],
-                verify=cfg["verify_tls"],
-                timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
-                follow_redirects=False,
-            )
+            for url in cfg["upstreams"]:
+                read = max(cfg["timeout_sec"], float(gw.settings["stream_timeout_sec"]))
+                gw.http_clients[(name, url)] = httpx.AsyncClient(
+                    base_url=url,
+                    verify=cfg["verify_tls"],
+                    timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
+                    follow_redirects=False,
+                )
         log.info(json.dumps({
             "event": "startup",
             "db": gw.db.path,
@@ -279,7 +404,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
     app = FastAPI(
         title="AI Gateway",
-        version="2.0",
+        version="2.2",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -340,7 +465,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     @app.get("/ready")
     async def ready() -> JSONResponse:
         admin_ok = bool(gw.session and gw.admin_password_hash)
-        configured = sum(1 for b in gw.backends.values() if b["upstream_url"])
+        configured = sum(1 for b in gw.backends.values() if b["upstreams"])
         return JSONResponse({
             "status": "ready" if admin_ok and configured else "degraded",
             "backends_configured": configured,
@@ -399,6 +524,57 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "inflight": gw.inflight_list(),
             "backends": await gw.probe_backends(),
             "recent": gw.db.list_logs(limit=8)["items"],
+            "server_time": utc_now(),
+        })
+
+    @app.get("/api/admin/catalog")
+    async def admin_catalog(refresh: bool = False, _: dict = Depends(admin_read)) -> JSONResponse:
+        """Live backend status + dynamically discovered models / capabilities (cached briefly)."""
+        now = time.monotonic()
+        probes = {b["name"]: b for b in await gw.probe_backends(force=refresh)}
+        used_cache = False
+
+        async def build(name: str, cfg: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_cache
+            probe = probes[name]
+            path = cfg["discovery_path"]
+            kind = cfg["discovery_kind"]
+            cached = gw.catalog_cache.get(name)
+            if not probe["enabled"] or not cfg["upstreams"]:
+                items = cached[1]["items"] if cached else []
+                err = ""
+                from_cache = bool(cached)
+            elif not refresh and cached and now - cached[0] < CATALOG_TTL_SEC:
+                items, err = cached[1]["items"], cached[1]["catalog_error"]
+                from_cache = True
+                used_cache = True
+            else:
+                items, err = await _fetch_catalog(cfg)
+                from_cache = False
+                gw.catalog_cache[name] = (now, {"items": items, "catalog_error": err})
+            return {
+                "name": name,
+                "enabled": probe["enabled"],
+                "status": probe["status"],
+                "latency_ms": probe["latency_ms"],
+                "error": probe["error"],
+                "upstreams": probe["upstreams"],
+                "discovery_path": path,
+                "kind": kind,
+                "test_path": cfg["test_path"],
+                "models": items if kind == "models" else [],
+                "capabilities": items if kind == "capabilities" else [],
+                "items": items,
+                "catalog_error": err,
+                "cached": from_cache,
+            }
+
+        backends = list(await asyncio.gather(*(build(n, c) for n, c in sorted(gw.backends.items()))))
+        return JSONResponse({
+            "backends": backends,
+            "scopes": [b["name"] for b in backends],
+            "cached": used_cache,
+            "refreshed": bool(refresh),
             "server_time": utc_now(),
         })
 
@@ -655,7 +831,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             audit.update(user_id=user["id"], user_name=user["name"], token_prefix=tok["prefix"])
 
             bcfg = gw.backend_config(backend)
-            if not bcfg or not bcfg["upstream_url"]:
+            if not bcfg or not bcfg["upstreams"]:
                 status_code, error = 404, f"Unknown backend '{backend}'"
                 return _err(error, status_code)
             if not bcfg["enabled"]:
@@ -741,17 +917,6 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             }
             gw.publish_event("inflight", {"inflight": gw.inflight_list(), "count": len(gw.inflight)})
 
-            client = gw.http_clients.get(backend)
-            if client is None:
-                read = max(bcfg["timeout_sec"], float(settings["stream_timeout_sec"]))
-                client = httpx.AsyncClient(
-                    base_url=bcfg["upstream_url"],
-                    verify=bcfg["verify_tls"],
-                    timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
-                    follow_redirects=False,
-                )
-                gw.http_clients[backend] = client
-
             fwd_headers = {
                 k: v for k, v in request.headers.items()
                 if k.lower() not in HOP_BY_HOP_HEADERS
@@ -763,13 +928,50 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             if request.url.query:
                 target_path = f"{target_path}?{request.url.query}"
 
-            req = client.build_request(
-                method=request.method,
-                url=target_path,
-                headers=fwd_headers,
-                content=body if body else None,
-            )
-            upstream_resp = await client.send(req, stream=True)
+            # Priority-ordered upstreams: fail over on connect error, timeout or 502/503/504.
+            urls = bcfg["upstreams"] or ([bcfg["upstream_url"]] if bcfg["upstream_url"] else [])
+            upstream_resp: httpx.Response | None = None
+            chosen_index = -1
+            failovers = 0
+            for idx, url in enumerate(urls):
+                client = await gw.get_upstream_client(backend, url)
+                req = client.build_request(
+                    method=request.method,
+                    url=target_path,
+                    headers=fwd_headers,
+                    content=body if body else None,
+                )
+                t_up = time.monotonic()
+                try:
+                    candidate = await client.send(req, stream=True)
+                except httpx.TimeoutException as exc:
+                    gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
+                    status_code, error = 504, "Upstream timeout"
+                except httpx.HTTPError as exc:
+                    gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
+                    status_code, error = 502, f"Upstream unreachable ({type(exc).__name__})"
+                else:
+                    latency_ms = (time.monotonic() - t_up) * 1000
+                    if candidate.status_code in FAILOVER_STATUS_CODES:
+                        await candidate.aclose()
+                        gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
+                        status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
+                    else:
+                        gw.record_upstream_outcome(backend, url, "up", latency_ms, "")
+                        upstream_resp = candidate
+                        chosen_index = idx
+                        failovers = idx
+                        break
+                log.warning(json.dumps({
+                    "event": "upstream_failover", "backend": backend,
+                    "upstream_index": idx, "status": status_code, "error": error,
+                }))
+
+            if upstream_resp is None:
+                if not urls:
+                    status_code, error = 502, "No upstreams configured"
+                return _err(error or "Upstream unreachable", status_code)
+
             status_code = upstream_resp.status_code
             gw.db.touch_token(tok["id"])
 
@@ -778,6 +980,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 if k.lower() not in HOP_BY_HOP_HEADERS
             }
             resp_headers["X-Accel-Buffering"] = "no"
+            resp_headers["X-Gateway-Upstream"] = str(chosen_index)
+            if failovers:
+                resp_headers["X-Gateway-Failover"] = str(failovers)
 
             done = False
 

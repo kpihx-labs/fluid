@@ -1,4 +1,4 @@
-# AI Gateway v2 configuration — 100% agnostic, all origins/secrets injected via .env
+# AI Gateway v2.2 configuration — 100% agnostic, all origins/secrets injected via .env
 # Auth / brute-force protection (disabled by default; toggle via env/config)
 auth:
   lockout_enabled: ${AI_GATEWAY_LOCKOUT_ENABLED:-false}
@@ -16,19 +16,24 @@ limits:
   max_concurrency_per_backend: ${AI_GATEWAY_MAX_CONCURRENCY:-8}
   stream_timeout_sec: ${AI_GATEWAY_STREAM_TIMEOUT_SEC:-600}
 
+# Each backend supports a primary upstream_url plus an ordered 'upstreams' list
+# (comma-separated env string or YAML list). Requests fail over to the next
+# upstream on connect error, timeout or HTTP 502/503/504.
 backends:
   # Exposed via an internal encrypted origin (e.g. Tailscale Serve HTTPS)
   openvino:
     enabled: ${OPENVINO_ENABLED:-true}
     upstream_url: ${OPENVINO_UPSTREAM_URL:-}
+    upstreams: ${OPENVINO_UPSTREAMS:-}
     verify_tls: ${OPENVINO_VERIFY_TLS:-true}
     max_concurrency: ${OPENVINO_MAX_CONCURRENCY:-4}
     timeout_sec: ${OPENVINO_TIMEOUT_SEC:-600}
 
-  # Additional backends (set <NAME>_UPSTREAM_URL in .env to activate)
+  # Additional backends (set <NAME>_UPSTREAM_URL or <NAME>_UPSTREAMS in .env to activate)
   colibri:
     enabled: ${COLIBRI_ENABLED:-false}
     upstream_url: ${COLIBRI_UPSTREAM_URL:-}
+    upstreams: ${COLIBRI_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 2
     timeout_sec: 600
@@ -36,6 +41,18 @@ backends:
   ollaya:
     enabled: ${OLLAYA_ENABLED:-false}
     upstream_url: ${OLLAYA_UPSTREAM_URL:-}
+    upstreams: ${OLLAYA_UPSTREAMS:-}
+    verify_tls: true
+    max_concurrency: 8
+    timeout_sec: 60
+
+  # k-ais exposes capabilities at /capabilities instead of /v1/models
+  k-ais:
+    enabled: ${K_AIS_ENABLED:-false}
+    upstream_url: ${K_AIS_UPSTREAM_URL:-}
+    upstreams: ${K_AIS_UPSTREAMS:-}
+    discovery_path: ${K_AIS_DISCOVERY_PATH:-/capabilities}
+    test_path: ${K_AIS_TEST_PATH:-/v1/chat/completions}
     verify_tls: true
     max_concurrency: 8
     timeout_sec: 60
@@ -43,6 +60,7 @@ backends:
   hex:
     enabled: ${HEX_ENABLED:-false}
     upstream_url: ${HEX_UPSTREAM_URL:-}
+    upstreams: ${HEX_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 4
     timeout_sec: 300
@@ -50,6 +68,7 @@ backends:
   qmd:
     enabled: ${QMD_ENABLED:-false}
     upstream_url: ${QMD_UPSTREAM_URL:-}
+    upstreams: ${QMD_UPSTREAMS:-}
     verify_tls: true
     max_concurrency: 8
     timeout_sec: 60

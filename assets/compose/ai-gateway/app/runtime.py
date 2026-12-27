@@ -1,4 +1,4 @@
-"""In-process rate limiters, live SSE broadcast hub and gateway runtime state."""
+"""In-process rate limiters, live SSE broadcast hub, multi-upstream health and gateway runtime state."""
 
 from __future__ import annotations
 
@@ -6,11 +6,24 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from app.auth import DEFAULT_ADMIN_USERNAME, LoginGuard, SessionManager
 from app.db import Database
+
+
+def safe_upstream_url(url: str) -> str:
+    """Return a display-safe upstream label (no credentials or query secrets)."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        return urlunsplit((parts.scheme, host, parts.path or "", "", ""))
+    except ValueError:
+        return "unknown"
 
 
 class TokenBucket:
@@ -92,8 +105,10 @@ class GatewayState:
     login_guard: LoginGuard = field(default_factory=LoginGuard)
     hub: EventHub = field(default_factory=EventHub)
     inflight: dict[str, dict[str, Any]] = field(default_factory=dict)
-    http_clients: dict[str, httpx.AsyncClient] = field(default_factory=dict)
+    http_clients: dict[tuple[str, str], httpx.AsyncClient] = field(default_factory=dict)
     probe_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
+    upstream_health: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    catalog_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
 
     def reload_settings(self) -> dict[str, Any]:
         self.settings = self.db.get_settings()
@@ -102,7 +117,7 @@ class GatewayState:
         self.user_limiters.clear()
         self.user_sems.clear()
         self.backend_sems.clear()
-        for name, client in self.http_clients.items():
+        for (name, _url), client in self.http_clients.items():
             cfg = self.backends.get(name)
             if cfg is not None:
                 read = max(cfg["timeout_sec"], float(self.settings["stream_timeout_sec"]))
@@ -123,6 +138,31 @@ class GatewayState:
             **self.backends[name],
             "enabled": self.backend_enabled(name),
         }
+
+    def backend_urls(self, name: str) -> list[str]:
+        cfg = self.backend_config(name)
+        if not cfg:
+            return []
+        return list(cfg.get("upstreams") or ([cfg["upstream_url"]] if cfg["upstream_url"] else []))
+
+    async def get_upstream_client(self, name: str, url: str) -> httpx.AsyncClient:
+        """Return (and lazily create) an HTTP client pinned to one upstream URL."""
+        key = (name, url)
+        client = self.http_clients.get(key)
+        if client is None:
+            cfg = self.backends.get(name)
+            read = max(
+                cfg["timeout_sec"] if cfg else 60.0,
+                float(self.settings["stream_timeout_sec"]),
+            )
+            client = httpx.AsyncClient(
+                base_url=url,
+                verify=cfg["verify_tls"] if cfg else True,
+                timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
+                follow_redirects=False,
+            )
+            self.http_clients[key] = client
+        return client
 
     async def get_backend_semaphore(self, name: str) -> asyncio.Semaphore:
         async with self.backend_limiter_lock:
@@ -172,39 +212,74 @@ class GatewayState:
                 self.user_limiters[user_id] = bucket
             return bucket
 
-    async def probe_backends(self, force: bool = False) -> list[dict[str, Any]]:
-        """Best-effort lightweight reachability probes (never exposes upstream URLs)."""
-        now = time.monotonic()
-        results: list[dict[str, Any]] = []
-        for name in sorted(self.backends):
-            cfg = self.backend_config(name)
-            assert cfg is not None
-            if not cfg["enabled"] or not cfg["upstream_url"]:
-                cached = self.probe_cache.get(name)
-                entry = {
-                    "name": name,
-                    "status": "disabled",
-                    "enabled": False,
-                    "latency_ms": None,
-                    "error": "",
-                }
-                self.probe_cache[name] = (now, entry)
-                results.append(entry)
-                continue
-            cached = self.probe_cache.get(name)
-            if not force and cached and now - cached[0] < 10.0:
-                results.append(cached[1])
-                continue
-            entry = await self._probe(name, cfg)
-            self.probe_cache[name] = (now, entry)
-            results.append(entry)
-        return results
+    # ------------------------------------------------------- upstream health
 
-    async def _probe(self, name: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _disabled_entry(name: str, urls: list[str]) -> dict[str, Any]:
+        return {
+            "name": name,
+            "status": "disabled",
+            "enabled": False,
+            "latency_ms": None,
+            "error": "",
+            "upstreams": [
+                {"url": safe_upstream_url(u), "status": "disabled", "latency_ms": None, "error": "backend disabled"}
+                for u in urls
+            ],
+            "healthy_upstreams": 0,
+            "upstreams_count": len(urls),
+            "degraded": False,
+        }
+
+    def _build_entry(self, name: str, cfg: dict[str, Any], urls: list[str]) -> dict[str, Any]:
+        ups = []
+        for url in urls:
+            cached = self.upstream_health.get((name, url))
+            if cached is None:
+                ups.append({"url": safe_upstream_url(url), "status": "unknown", "latency_ms": None, "error": ""})
+            else:
+                ups.append(dict(cached))
+        healthy = [u for u in ups if u["status"] == "up"]
+        latencies = [u["latency_ms"] for u in healthy if u["latency_ms"] is not None]
+        errors = [u["error"] for u in ups if u["status"] == "down" and u["error"]]
+        return {
+            "name": name,
+            "status": "up" if healthy else "down",
+            "enabled": True,
+            "latency_ms": min(latencies) if latencies else None,
+            "error": "" if healthy else "; ".join(errors[:3]),
+            "upstreams": ups,
+            "healthy_upstreams": len(healthy),
+            "upstreams_count": len(ups),
+            "degraded": bool(healthy) and len(healthy) < len(ups),
+        }
+
+    def record_upstream_outcome(
+        self,
+        name: str,
+        url: str,
+        status: str,
+        latency_ms: float,
+        error: str = "",
+    ) -> None:
+        """Record a proxy attempt's outcome so /overview reflects live upstream health."""
+        self.upstream_health[(name, url)] = {
+            "url": safe_upstream_url(url),
+            "status": status,
+            "latency_ms": round(latency_ms, 1),
+            "error": str(error or "")[:200],
+        }
+        cached = self.probe_cache.get(name)
+        if cached is not None:
+            cfg = self.backend_config(name)
+            if cfg is not None:
+                self.probe_cache[name] = (cached[0], self._build_entry(name, cfg, self.backend_urls(name)))
+
+    async def _probe_upstream(self, name: str, cfg: dict[str, Any], url: str) -> dict[str, Any]:
         t0 = time.monotonic()
         try:
             async with httpx.AsyncClient(
-                base_url=cfg["upstream_url"],
+                base_url=url,
                 verify=cfg["verify_tls"],
                 timeout=httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0),
                 follow_redirects=False,
@@ -213,15 +288,38 @@ class GatewayState:
             status = "up" if resp.status_code < 500 else "down"
             err = "" if status == "up" else f"HTTP {resp.status_code}"
         except Exception as exc:
-            status = "down"
-            err = type(exc).__name__
+            status, err = "down", type(exc).__name__
         return {
-            "name": name,
+            "url": safe_upstream_url(url),
             "status": status,
-            "enabled": True,
             "latency_ms": round((time.monotonic() - t0) * 1000, 1),
             "error": err,
         }
+
+    async def probe_backends(self, force: bool = False) -> list[dict[str, Any]]:
+        """Best-effort lightweight per-upstream reachability probes (URLs sanitized)."""
+        now = time.monotonic()
+        results: list[dict[str, Any]] = []
+        for name in sorted(self.backends):
+            cfg = self.backend_config(name)
+            assert cfg is not None
+            urls = self.backend_urls(name)
+            if not cfg["enabled"] or not urls:
+                entry = self._disabled_entry(name, urls)
+                self.probe_cache[name] = (now, entry)
+                results.append(entry)
+                continue
+            cached = self.probe_cache.get(name)
+            if not force and cached and now - cached[0] < 10.0:
+                results.append(cached[1])
+                continue
+            probes = await asyncio.gather(*(self._probe_upstream(name, cfg, u) for u in urls))
+            for url, probe in zip(urls, probes):
+                self.upstream_health[(name, url)] = probe
+            entry = self._build_entry(name, cfg, urls)
+            self.probe_cache[name] = (now, entry)
+            results.append(entry)
+        return results
 
     def inflight_list(self) -> list[dict[str, Any]]:
         return sorted(self.inflight.values(), key=lambda x: x.get("started_ts", ""))

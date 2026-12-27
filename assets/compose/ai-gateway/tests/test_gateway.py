@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,8 @@ SESSION_SECRET = "test-session-secret-with-at-least-32-chars"
 
 class UpstreamHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    MODELS = ["model-alpha", "model-beta"]
+    CAPABILITIES = ["chat", "vision"]
 
     def log_message(self, fmt, *args):
         pass
@@ -48,11 +51,25 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            # Client may have timed out / failed over while we were responding.
+            pass
 
     def do_GET(self):
         if self.path == "/health":
             self._send(200, b'{"status":"ok"}')
+        elif self.path == "/v1/models":
+            self._send(200, json.dumps({
+                "path": self.path, "method": "GET", "object": "list",
+                "data": [{"id": m, "object": "model"} for m in self.MODELS],
+            }).encode())
+        elif self.path == "/capabilities":
+            self._send(200, json.dumps({
+                "path": self.path, "method": "GET", "status": "ok",
+                "capabilities": list(self.CAPABILITIES),
+            }).encode())
         elif self.path.startswith("/sse"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -81,6 +98,27 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         }).encode())
 
 
+class ErrorUpstreamHandler(UpstreamHandler):
+    """Always returns 503 — exercises HTTP-status-driven failover."""
+
+    def do_GET(self):
+        self._send(503, b'{"detail":"temporarily unavailable"}')
+
+    def do_POST(self):
+        self._send(503, b'{"detail":"temporarily unavailable"}')
+
+
+class SlowUpstreamHandler(UpstreamHandler):
+    """Delays responses beyond a short configured read timeout."""
+
+    def do_GET(self):
+        time.sleep(1.8)
+        try:
+            super().do_GET()
+        except OSError:
+            pass
+
+
 @pytest.fixture(scope="session")
 def upstream():
     server = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
@@ -92,6 +130,43 @@ def upstream():
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.fixture(scope="session")
+def error_upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ErrorUpstreamHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.fixture(scope="session")
+def slow_upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowUpstreamHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.fixture
+def dead_upstream():
+    """An ephemeral port that is closed immediately (guaranteed connect error)."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    port = server.server_port
+    server.server_close()
+    with socket.socket() as probe:
+        assert probe.connect_ex(("127.0.0.1", port)) != 0
+    return f"http://127.0.0.1:{port}"
 
 
 ADMIN_USERNAME = "operator"
@@ -722,3 +797,178 @@ def test_admin_sse_stream_receives_live_request_event(gw):
                 break
         else:
             pytest.fail("No live request event received on admin SSE stream")
+
+
+# ------------------------------------------------ multi-upstream failover (v2.2)
+
+def test_multi_upstream_failover_from_down_primary(tmp_path, monkeypatch, upstream, dead_upstream):
+    app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="failover-connect.db",
+        OLLAYA_ENABLED="true",
+        OLLAYA_UPSTREAMS=f"{dead_upstream},{upstream}",
+    )
+    assert app.state.gw.backends["ollaya"]["upstreams"] == [dead_upstream, upstream]
+    assert app.state.gw.backends["ollaya"]["upstream_url"] == dead_upstream
+
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        user = create_user(client, headers, "failover-agent")
+        tok = create_token(client, headers, user["id"], scopes=["ollaya"])
+        r = client.get("/ollaya/v1/models", headers=auth_header(tok["token"]))
+        assert r.status_code == 200, r.text
+        assert r.json()["path"] == "/v1/models"
+        assert r.headers["x-gateway-upstream"] == "1"
+        assert r.headers["x-gateway-failover"] == "1"
+
+        # Per-upstream health & latency exposed in overview.
+        overview = client.get("/api/admin/overview", headers=headers).json()
+        ollaya = next(b for b in overview["backends"] if b["name"] == "ollaya")
+        assert ollaya["status"] == "up"
+        assert ollaya["upstreams_count"] == 2
+        assert ollaya["healthy_upstreams"] == 1
+        assert ollaya["upstreams"][0]["status"] == "down"
+        assert ollaya["upstreams"][1]["status"] == "up"
+        assert ollaya["upstreams"][1]["latency_ms"] is not None
+
+        logs = client.get("/api/admin/logs", headers=headers).json()
+        assert any(l["backend"] == "ollaya" and l["status"] == 200 for l in logs["items"])
+
+
+def test_multi_upstream_failover_on_503_and_all_down(tmp_path, monkeypatch, upstream, error_upstream, dead_upstream):
+    app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="failover-status.db",
+        QMD_ENABLED="true", QMD_UPSTREAMS=f"{error_upstream},{upstream}",
+        HEX_ENABLED="true", HEX_UPSTREAMS=f"{dead_upstream},{error_upstream}",
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        user = create_user(client, headers, "failover-status")
+        tok = create_token(client, headers, user["id"])
+
+        # Primary returns 503 -> gateway fails over to healthy secondary.
+        r = client.get("/qmd/v1/models", headers=auth_header(tok["token"]))
+        assert r.status_code == 200, r.text
+        assert r.headers["x-gateway-upstream"] == "1"
+        assert r.headers["x-gateway-failover"] == "1"
+
+        # All upstreams failing -> single audited error entry with last status.
+        failed = client.get("/hex/v1/models", headers=auth_header(tok["token"]))
+        assert failed.status_code == 503
+        logs = client.get("/api/admin/logs?backend=hex", headers=headers).json()
+        assert logs["total"] == 1
+        assert logs["items"][0]["status"] == 503
+
+
+def test_upstreams_yaml_list(tmp_path, monkeypatch, upstream, dead_upstream):
+    cfg = tmp_path / "upstreams.yaml"
+    cfg.write_text(
+        "limits:\n"
+        "  ip_rpm: 1000\n"
+        "  ip_burst: 1000\n"
+        "backends:\n"
+        "  ollaya:\n"
+        "    enabled: true\n"
+        "    upstreams:\n"
+        f"      - {dead_upstream}\n"
+        f"      - {upstream}\n",
+        encoding="utf-8",
+    )
+    app = _isolated_app(tmp_path, monkeypatch, upstream, config_path=cfg, db_name="failover-yaml.db")
+    assert app.state.gw.backends["ollaya"]["upstreams"] == [dead_upstream, upstream]
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        user = create_user(client, headers, "yaml-agent")
+        tok = create_token(client, headers, user["id"], scopes=["ollaya"])
+        r = client.get("/ollaya/v1/models", headers=auth_header(tok["token"]))
+        assert r.status_code == 200
+        assert r.headers["x-gateway-upstream"] == "1"
+
+
+# ---------------------------------------------------- dynamic catalog (v2.2)
+
+def test_multi_upstream_failover_on_timeout(tmp_path, monkeypatch, upstream, slow_upstream):
+    cfg = tmp_path / "timeout.yaml"
+    cfg.write_text(
+        "limits:\n"
+        "  ip_rpm: 1000\n"
+        "  ip_burst: 1000\n"
+        "  stream_timeout_sec: 1\n"
+        "backends:\n"
+        "  qmd:\n"
+        "    enabled: true\n"
+        "    upstreams:\n"
+        f"      - {slow_upstream}\n"
+        f"      - {upstream}\n"
+        "    timeout_sec: 1\n",
+        encoding="utf-8",
+    )
+    app = _isolated_app(tmp_path, monkeypatch, upstream, config_path=cfg, db_name="failover-timeout.db")
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        user = create_user(client, headers, "timeout-agent")
+        tok = create_token(client, headers, user["id"], scopes=["qmd"])
+        r = client.get("/qmd/v1/models", headers=auth_header(tok["token"]))
+        assert r.status_code == 200, r.text
+        assert r.headers["x-gateway-upstream"] == "1"
+        assert r.headers["x-gateway-failover"] == "1"
+
+
+def test_admin_catalog_and_refresh(tmp_path, monkeypatch, upstream):
+    app = _isolated_app(
+        tmp_path, monkeypatch, upstream, db_name="catalog.db",
+        COLIBRI_ENABLED="true", COLIBRI_UPSTREAMS=upstream,
+        OLLAYA_ENABLED="true", OLLAYA_UPSTREAMS=upstream,
+        K_AIS_ENABLED="true", K_AIS_UPSTREAMS=upstream,
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        assert client.get("/api/admin/catalog").status_code == 401
+        headers = login(client)
+        data = client.get("/api/admin/catalog", headers=headers)
+        assert data.status_code == 200, data.text
+        payload = data.json()
+        by_name = {b["name"]: b for b in payload["backends"]}
+        assert set(payload["scopes"]) == set(by_name)
+        assert "k-ais" in by_name
+        assert by_name["openvino"]["status"] == "up"
+        assert by_name["openvino"]["kind"] == "models"
+        assert by_name["openvino"]["models"] == ["model-alpha", "model-beta"]
+        assert by_name["colibri"]["items"] == ["model-alpha", "model-beta"]
+        assert by_name["k-ais"]["discovery_path"] == "/capabilities"
+        assert by_name["k-ais"]["kind"] == "capabilities"
+        assert by_name["k-ais"]["capabilities"] == ["chat", "vision"]
+        assert by_name["k-ais"]["items"] == ["chat", "vision"]
+
+        # Brief cache: ?refresh=1 bypasses it and picks up newly advertised models.
+        original = UpstreamHandler.MODELS
+        try:
+            UpstreamHandler.MODELS = ["model-gamma"]
+            cached = client.get("/api/admin/catalog", headers=headers).json()
+            assert cached["cached"] is True
+            assert cached["refreshed"] is False
+            assert next(b for b in cached["backends"] if b["name"] == "openvino")["models"] == original
+
+            refreshed = client.get("/api/admin/catalog?refresh=1", headers=headers).json()
+            assert refreshed["refreshed"] is True
+            assert refreshed["cached"] is False
+            assert next(b for b in refreshed["backends"] if b["name"] == "openvino")["models"] == ["model-gamma"]
+        finally:
+            UpstreamHandler.MODELS = original
+
+        # Hyphenated backend name (k-ais) survives live settings toggles.
+        toggled = client.put("/api/admin/settings", json={"backends_enabled": {"k-ais": False}}, headers=headers)
+        assert toggled.status_code == 200
+        assert toggled.json()["settings"]["backends_enabled"]["k-ais"] is False
+        k_ais = next(b for b in client.get("/api/admin/catalog", headers=headers).json()["backends"] if b["name"] == "k-ais")
+        assert k_ais["status"] == "disabled" and k_ais["enabled"] is False
+
+
+def test_v22_ui_wiring():
+    js = (ROOT / "www" / "app.js").read_text(encoding="utf-8")
+    css = (ROOT / "www" / "style.css").read_text(encoding="utf-8")
+    html = (ROOT / "www" / "index.html").read_text(encoding="utf-8")
+    assert "/api/admin/catalog" in js and "?refresh=1" in js
+    assert "quickTestModal" in js
+    assert "All (*)" in js and "Any model (*)" in js
+    assert ".chip-group" in css and ".badge-ok" in css and ".upstream-row" in css
+    assert "v2.2" in html
+

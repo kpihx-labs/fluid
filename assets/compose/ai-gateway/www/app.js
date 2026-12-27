@@ -1,4 +1,4 @@
-/* AI Gateway v2 Control Plane — zero-build ES module, DOM-only rendering (XSS-safe). */
+/* AI Gateway v2.2 Control Plane — zero-build ES module, DOM-only rendering (XSS-safe). */
 
 const TABS = [
   { id: 'overview', label: 'Overview' },
@@ -19,6 +19,7 @@ const state = {
   settings: {},
   logs: { items: [], total: 0, limit: 100, offset: 0 },
   logFilters: { user: '', backend: '', status: '', search: '' },
+  catalog: null,
   feed: [],
   stream: null,
   streamConnected: false,
@@ -101,6 +102,16 @@ function st(text, kind = 'muted') {
   return el('span', { class: `st st-${kind}` }, glyph + ' ' + String(text));
 }
 
+function badge(text, kind = 'muted') {
+  return el('span', { class: `badge badge-${kind}`, text: String(text) });
+}
+
+function statusBadge(status) {
+  if (status === 'up') return badge('UP', 'ok');
+  if (status === 'down') return badge('DOWN', 'err');
+  return badge('DISABLED', 'muted');
+}
+
 async function api(path, { method = 'GET', body } = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -127,11 +138,11 @@ async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
-function modal(title, buildBody, buildFoot) {
+function modal(title, buildBody, buildFoot, wide = false) {
   const close = () => { modalRoot().replaceChildren(); document.removeEventListener('keydown', onKey); };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
-  const box = el('div', { class: 'modal' },
+  const box = el('div', { class: wide ? 'modal modal-wide' : 'modal' },
     el('div', { class: 'modal-head' },
       el('span', { text: title }),
       el('button', { class: 'btn btn-xs', type: 'button', onclick: close, text: 'ESC ×' })
@@ -164,6 +175,12 @@ function submitForm(handler) {
     event.preventDefault();
     Promise.resolve(handler(event)).catch((err) => toast(err.message, 'err'));
   };
+}
+
+async function loadCatalog(refresh = false) {
+  const data = await api('/api/admin/catalog' + (refresh ? '?refresh=1' : ''));
+  state.catalog = data;
+  return data;
 }
 
 // -------------------------------------------------------------------- login
@@ -253,6 +270,10 @@ function renderShell() {
         el('div', { class: 'topbar-right' },
           liveGlyph,
           clock,
+          el('button', {
+            class: 'btn btn-xs btn-accent', type: 'button', text: '⚡ Quick Test',
+            onclick: () => quickTestModal().catch((e) => toast(e.message, 'err')),
+          }),
           el('button', {
             class: 'btn btn-xs', type: 'button', text: 'Sign out',
             onclick: async () => {
@@ -390,13 +411,34 @@ function renderHealth() {
     host.append(el('div', { class: 'mono faint', text: 'No backends configured.' }));
     return;
   }
-  host.append(el('div', { class: 'health-grid' }, state.backends.map((b) =>
-    el('div', { class: 'health-card' },
+  host.append(el('div', { class: 'health-grid' }, state.backends.map((b) => {
+    const ups = Array.isArray(b.upstreams) ? b.upstreams : [];
+    const total = b.upstreams_count || ups.length;
+    const healthy = b.healthy_upstreams || 0;
+    const head = el('div', { class: 'health-head' },
       el('div', { class: 'health-name', text: b.name }),
-      b.status === 'up' ? st('UP', 'ok') : b.status === 'down' ? st('DOWN', 'err') : st('DISABLED', 'muted'),
-      el('div', { class: 'health-meta', text: b.latency_ms != null ? `${b.latency_ms} ms · /health` : (b.error || 'not enabled') })
-    )
-  )));
+      total > 1
+        ? badge(`${healthy}/${total} UP`, b.degraded ? 'warn' : b.status === 'up' ? 'ok' : 'err')
+        : statusBadge(b.status)
+    );
+    const rows = ups.length
+      ? el('div', { class: 'upstream-list' }, ups.map((u) =>
+          el('div', { class: 'upstream-row', title: u.url || '' },
+            el('span', { class: `dot dot-${u.status || 'unknown'}` }),
+            el('span', { class: 'mono truncate', text: u.url || 'upstream' }),
+            el('span', { class: 'mono faint', text: u.latency_ms != null ? `${u.latency_ms} ms` : (u.error || '—') })
+          )
+        ))
+      : el('div', { class: 'health-meta', text: 'no upstream configured' });
+    return el('div', { class: `health-card ${b.degraded ? 'health-degraded' : ''}` },
+      head,
+      el('div', { class: 'health-row' },
+        b.status === 'up' ? st('UP', 'ok') : b.status === 'down' ? st('DOWN', 'err') : st('DISABLED', 'muted'),
+        b.latency_ms != null ? el('span', { class: 'mono faint', text: `${b.latency_ms} ms · /health` }) : null
+      ),
+      rows
+    );
+  })));
 }
 
 function renderFeed() {
@@ -587,20 +629,138 @@ function userModal() {
   ));
 }
 
-function tokenModal() {
+async function tokenModal() {
   if (!state.users.length) {
     toast('Create a user before issuing tokens', 'warn');
     return;
   }
+  try { await loadCatalog(); } catch (e) { toast('Catalog unavailable: ' + e.message, 'warn'); }
+
   const userSel = el('select', {}, state.users.map((u) =>
     el('option', { value: String(u.id), text: `${u.name} (#${u.id})${u.status !== 'active' ? ' — ' + u.status : ''}` })
   ));
   const label = input({ placeholder: 'e.g. local-agent', required: true });
-  const scopes = input({ value: '*', placeholder: '* or openvino,colibri' });
-  const models = input({ placeholder: 'empty = any model, or gpt-4o,llama3' });
   const rpm = input({ type: 'number', min: '0', placeholder: 'default' });
   const burst = input({ type: 'number', min: '0', placeholder: 'default' });
   const expires = input({ type: 'datetime-local' });
+
+  const selectedScopes = new Set();
+  let allScopes = true;
+  const selectedModels = new Set();
+  let anyModel = true;
+
+  const search = input({ placeholder: 'Filter backends or models…' });
+  const scopeHost = el('div', { class: 'chip-groups' });
+  const modelHost = el('div', { class: 'chip-groups' });
+  const catalogMeta = el('div', { class: 'field-hint' });
+
+  function chip(text, cb, extraClass = '') {
+    return el('label', { class: `chip ${cb.checked ? 'is-selected' : ''} ${extraClass}`.trim() },
+      cb, el('span', { class: 'mono truncate', text: String(text) })
+    );
+  }
+
+  function backends() {
+    return (state.catalog && state.catalog.backends) || [];
+  }
+
+  function renderScopes() {
+    clear(scopeHost);
+    const q = search.value.trim().toLowerCase();
+    const allCb = el('input', { type: 'checkbox', checked: allScopes, onchange: () => {
+      allScopes = allCb.checked;
+      if (allScopes) selectedScopes.clear();
+      renderScopes();
+    }});
+    scopeHost.append(el('div', { class: 'chip-all' }, chip('All (*)', allCb)));
+
+    const list = backends().filter((b) => !q || b.name.toLowerCase().includes(q));
+    if (!list.length) {
+      scopeHost.append(el('div', { class: 'chip-empty', text: q ? 'No matching backends.' : 'No backends in catalog.' }));
+      return;
+    }
+    scopeHost.append(el('div', { class: 'chip-group-list' }, list.map((b) => {
+      const checked = selectedScopes.has(b.name);
+      const cb = el('input', { type: 'checkbox', checked, onchange: () => {
+        if (cb.checked) { selectedScopes.add(b.name); allScopes = false; }
+        else selectedScopes.delete(b.name);
+        if (!selectedScopes.size) allScopes = true;
+        renderScopes();
+      }});
+      return el('div', { class: 'chip-group' },
+        el('div', { class: 'chip-group-head' },
+          chip(b.name, cb),
+          statusBadge(b.status),
+          (b.upstreams && b.upstreams.length > 1) ? badge(`${b.upstreams.length} NODES`, 'accent') : null
+        )
+      );
+    })));
+  }
+
+  function renderModels() {
+    clear(modelHost);
+    const q = search.value.trim().toLowerCase();
+    const anyCb = el('input', { type: 'checkbox', checked: anyModel, onchange: () => {
+      anyModel = anyCb.checked;
+      if (anyModel) selectedModels.clear();
+      renderModels();
+    }});
+    modelHost.append(el('div', { class: 'chip-all' }, chip('Any model (*)', anyCb)));
+
+    let shown = 0;
+    for (const b of backends()) {
+      const items = (b.items || []).filter((it) =>
+        !q || String(it).toLowerCase().includes(q) || b.name.toLowerCase().includes(q)
+      );
+      if (!items.length) continue;
+      shown += items.length;
+      modelHost.append(el('div', { class: 'chip-group' },
+        el('div', { class: 'chip-group-head' },
+          el('span', { class: 'mono', text: b.name }),
+          badge(`${b.kind === 'capabilities' ? 'CAPABILITIES' : 'MODELS'} · ${items.length}`, 'muted'),
+          b.catalog_error ? badge('DISCOVERY ERROR', 'warn') : null
+        ),
+        el('div', { class: 'chip-list' }, items.map((it) => {
+          const cb = el('input', { type: 'checkbox', checked: selectedModels.has(it), onchange: () => {
+            if (cb.checked) { selectedModels.add(it); anyModel = false; }
+            else selectedModels.delete(it);
+            if (!selectedModels.size) anyModel = true;
+            renderModels();
+          }});
+          return chip(it, cb);
+        }))
+      ));
+    }
+    if (!shown) {
+      modelHost.append(el('div', { class: 'chip-empty',
+        text: q ? 'No matching models or capabilities.' : 'No models discovered — click Refresh catalog.'
+      }));
+    }
+  }
+
+  function updateMeta() {
+    const b = backends();
+    const nItems = b.reduce((acc, x) => acc + (x.items || []).length, 0);
+    catalogMeta.textContent = `${b.length} backends · ${nItems} discovered models/capabilities · cached=${state.catalog ? state.catalog.cached : false}`;
+  }
+
+  const refreshBtn = el('button', {
+    class: 'btn btn-xs', type: 'button', text: '↻ Refresh catalog',
+    onclick: async () => {
+      refreshBtn.disabled = true;
+      try {
+        await loadCatalog(true);
+        renderScopes(); renderModels(); updateMeta();
+        toast('Catalog refreshed');
+      } catch (e) { toast(e.message, 'err'); }
+      finally { refreshBtn.disabled = false; }
+    },
+  });
+  search.addEventListener('input', () => { renderScopes(); renderModels(); });
+  renderScopes();
+  renderModels();
+  updateMeta();
+
   const formId = 'token-form';
   const submitBtn = el('button', {
     class: 'btn btn-primary btn-xs', type: 'submit', form: formId, text: 'Generate token',
@@ -617,8 +777,8 @@ function tokenModal() {
           body: {
             user_id: Number(userSel.value),
             label: label.value.trim(),
-            scopes: scopes.value.split(',').map((s) => s.trim()).filter(Boolean),
-            allowed_models: models.value.split(',').map((s) => s.trim()).filter(Boolean),
+            scopes: allScopes ? ['*'] : Array.from(selectedScopes),
+            allowed_models: anyModel ? [] : Array.from(selectedModels),
             rpm_override: rpm.value || null,
             burst_override: burst.value || null,
             expires_at: expVal,
@@ -631,12 +791,17 @@ function tokenModal() {
     }),
   },
     el('div', { class: 'form-grid' }, field('User', userSel), field('Label', label)),
-    field('Backend scopes', scopes, 'Use * for all backends, or a comma-separated list of backend names.'),
-    field('Allowed models', models, 'Optional comma-separated model allowlist; empty allows any model.'),
+    el('div', { class: 'catalog-toolbar' },
+      el('div', { class: 'catalog-search' }, search),
+      refreshBtn
+    ),
+    catalogMeta,
+    field('Backend scopes', scopeHost, 'Pick backends from the live catalog, or toggle All (*).'),
+    field('Allowed models / capabilities', modelHost, 'Pick discovered model IDs or capabilities, or toggle Any model (*).'),
     el('div', { class: 'form-grid' },
       field('RPM override', rpm), field('Burst override', burst), field('Expires at (local)', expires)
     )
-  ), () => el('div', { class: 'btn-row' }, submitBtn));
+  ), () => el('div', { class: 'btn-row' }, submitBtn), true);
 }
 
 function revealToken(token, label) {
@@ -654,6 +819,117 @@ function revealToken(token, label) {
   ), (close) => el('div', { class: 'btn-row' }, copy,
     el('button', { class: 'btn btn-xs', type: 'button', text: 'Done', onclick: close })
   ));
+}
+
+// ------------------------------------------------------------- quick test
+
+function renderQuickResult(code, latency, preview, upstreamIndex = null, failovers = null) {
+  const host = document.getElementById('quick-result');
+  if (!host) return;
+  clear(host);
+  const meta = el('div', { class: 'quick-meta' },
+    statusGlyph(code || 0),
+    el('span', { class: 'mono muted', text: `${latency} ms` }),
+    upstreamIndex != null ? badge(`UPSTREAM #${upstreamIndex}`, 'accent') : null,
+    failovers != null ? badge(`FAILOVER ${failovers}`, 'warn') : null
+  );
+  host.append(meta, el('pre', { class: 'term quick-pre', text: preview || '(empty response)' }));
+}
+
+async function quickTestModal() {
+  try { await loadCatalog(); } catch (e) { toast('Catalog unavailable: ' + e.message, 'warn'); }
+  let backends = (state.catalog && state.catalog.backends) || [];
+  const backendSel = el('select', {}, backends.map((b) =>
+    el('option', { value: b.name, text: `${b.name} · ${String(b.status).toUpperCase()}` })
+  ));
+  const modelSel = el('select', {});
+  const tokenIn = input({ type: 'password', placeholder: 'sk-ai-… (paste token)', autocomplete: 'off' });
+  const promptIn = el('textarea', { rows: '3' });
+  promptIn.value = 'Reply with the single word: pong';
+  const runBtn = el('button', { class: 'btn btn-primary btn-xs', type: 'submit', text: '▶ Send test request' });
+  const refreshBtn = el('button', {
+    class: 'btn btn-xs', type: 'button', text: '↻ Refresh catalog',
+    onclick: async () => {
+      refreshBtn.disabled = true;
+      try {
+        await loadCatalog(true);
+        const current = backendSel.value;
+        backends = (state.catalog && state.catalog.backends) || [];
+        clear(backendSel);
+        for (const b of backends) {
+          backendSel.append(el('option', { value: b.name, text: `${b.name} · ${String(b.status).toUpperCase()}` }));
+        }
+        if (current && backends.some((b) => b.name === current)) backendSel.value = current;
+        renderModels();
+        toast('Catalog refreshed');
+      } catch (e) { toast(e.message, 'err'); }
+      finally { refreshBtn.disabled = false; }
+    },
+  });
+
+  function selectedBackend() {
+    return backends.find((b) => b.name === backendSel.value) || null;
+  }
+
+  function renderModels() {
+    const b = selectedBackend();
+    const items = (b && b.items) || [];
+    clear(modelSel);
+    modelSel.append(el('option', { value: '', text: items.length ? 'auto (first available)' : 'no model / omit' }));
+    for (const it of items) modelSel.append(el('option', { value: it, text: it }));
+  }
+  backendSel.addEventListener('change', renderModels);
+  renderModels();
+
+  const form = el('form', {
+    onsubmit: submitForm(async () => {
+      const b = selectedBackend();
+      if (!b) throw new Error('Select a backend');
+      const raw = tokenIn.value.trim();
+      if (!raw) throw new Error('Paste an API token to test');
+      const items = b.items || [];
+      const model = modelSel.value || (items[0] || '');
+      const path = '/' + b.name + (b.test_path || '/v1/chat/completions');
+      const body = {
+        messages: [{ role: 'user', content: promptIn.value.trim() || 'ping' }],
+        stream: false,
+      };
+      if (model) body.model = model;
+      runBtn.disabled = true;
+      const host = document.getElementById('quick-result');
+      if (host) {
+        clear(host);
+        host.append(el('div', { class: 'mono faint', text: `POST ${path} …` }));
+      }
+      const t0 = performance.now();
+      try {
+        const resp = await fetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + raw },
+          credentials: 'same-origin',
+          body: JSON.stringify(body),
+        });
+        const latency = (performance.now() - t0).toFixed(1);
+        const preview = (await resp.text()).slice(0, 4000);
+        renderQuickResult(resp.status, latency, preview,
+          resp.headers.get('x-gateway-upstream'), resp.headers.get('x-gateway-failover'));
+      } catch (err) {
+        renderQuickResult(0, (performance.now() - t0).toFixed(1), 'Network error: ' + err.message);
+      } finally { runBtn.disabled = false; }
+    }),
+  },
+    el('div', { class: 'form-grid' }, field('Backend', backendSel), field('Model / capability', modelSel)),
+    field('API token', tokenIn, 'Paste a token created in Users & Tokens; it is used only for this request.'),
+    field('Test prompt', promptIn),
+    el('div', { class: 'btn-row' }, runBtn),
+    el('div', { id: 'quick-result', class: 'quick-result' })
+  );
+
+  modal('Quick Test', () => el('div', {},
+    el('div', { class: 'alert', text: 'Sends a live authenticated request through the gateway to verify scopes, model IDs and upstream failover.' }),
+    el('div', { class: 'catalog-toolbar' }, refreshBtn),
+    form
+  ), null, true);
 }
 
 // ------------------------------------------------------ backends & settings
@@ -687,10 +963,12 @@ function renderBackendToggles() {
     const cb = el('input', { type: 'checkbox', checked: !!b.enabled });
     checks[b.name] = cb;
     return el('div', { class: 'toggle-row' },
-      el('div', {},
+      el('div', { class: 'btn-row' },
         el('span', { class: 'mono', text: b.name }),
-        ' ',
-        b.upstream_url ? st('CONFIGURED', 'ok') : st('NO UPSTREAM', 'muted')
+        b.upstream_url ? st('CONFIGURED', 'ok') : st('NO UPSTREAM', 'muted'),
+        (b.upstreams && b.upstreams.length > 1)
+          ? badge(`${b.upstreams.length} UPSTREAMS`, 'accent')
+          : null
       ),
       cb
     );

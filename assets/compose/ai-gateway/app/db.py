@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -208,7 +209,7 @@ class Database:
                 clean = {
                     str(k): bool(v)
                     for k, v in val.items()
-                    if str(k).isidentifier() and len(str(k)) <= 64
+                    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", str(k))
                 }
                 updates[key] = json.dumps(clean, separators=(",", ":"))
             else:
