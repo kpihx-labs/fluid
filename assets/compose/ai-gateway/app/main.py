@@ -37,6 +37,7 @@ from app.auth import (
 )
 from app.db import Database, utc_now
 from app.runtime import GatewayState
+from app.studio import STUDIO_CAPABILITIES, execute_studio_request
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(message)s")
 log = logging.getLogger("ai-gateway")
@@ -522,6 +523,31 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Dashboard UI not installed")
         return FileResponse(index, media_type="text/html; charset=utf-8")
 
+    @app.get("/studio", include_in_schema=False)
+    async def ui_studio(request: Request) -> Response:
+        """Standalone agnostic Studio — any active Bearer token may enter.
+
+        A supplied Authorization / X-API-Key is strictly validated; browsers may
+        load the shell and supply their Bearer token in sessionStorage (never
+        localStorage) for Token Simulation Mode.
+        """
+        has_header = bool(request.headers.get("authorization") or request.headers.get("x-api-key"))
+        if has_header:
+            _tok, _user, err, code = _authenticate_token(request, gw)
+            if code != 200:
+                return _err(err, code)
+        index = www_path / "studio.html"
+        if not index.is_file():
+            raise HTTPException(status_code=404, detail="Studio UI not installed")
+        resp = FileResponse(index, media_type="text/html; charset=utf-8")
+        resp.headers["X-Studio-Mode"] = "bearer" if has_header else "token-gate"
+        return resp
+
+    @app.get("/studio/capabilities", include_in_schema=False)
+    async def studio_capabilities() -> JSONResponse:
+        """Agnostic capability map (no admin state or credentials)."""
+        return JSONResponse({"capabilities": STUDIO_CAPABILITIES})
+
     if www_path.is_dir():
         app.mount("/static", StaticFiles(directory=str(www_path)), name="static")
 
@@ -584,6 +610,18 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "csrf": payload["csrf"],
             "expires_at": payload["exp"],
         })
+
+    # ------------------------------------------------------------ admin studio
+
+    @app.post("/api/admin/studio/execute")
+    async def studio_execute(request: Request, _: dict = Depends(admin_write)) -> Response:
+        """Admin-authenticated Studio execution: JSON, multipart and SSE passthrough."""
+        return await execute_studio_request(
+            request, gw,
+            hop_by_hop=HOP_BY_HOP_HEADERS,
+            fetch_catalog=_fetch_catalog,
+            err=_err,
+        )
 
     @app.get("/api/admin/overview")
     async def admin_overview(_: dict = Depends(admin_read)) -> JSONResponse:

@@ -11,7 +11,8 @@ RUN pip install --no-cache-dir \
     fastapi==0.115.12 \
     "uvicorn[standard]==0.34.2" \
     httpx==0.28.1 \
-    pyyaml==6.0.2
+    pyyaml==6.0.2 \
+    python-multipart==0.0.20
 
 WORKDIR /app
 COPY app/ /app/app/

@@ -2,6 +2,7 @@
 
 const TABS = [
   { id: 'overview', label: 'Overview' },
+  { id: 'studio', label: 'Studio' },
   { id: 'access', label: 'Users & Tokens' },
   { id: 'backends', label: 'Backends & Settings' },
   { id: 'logs', label: 'Audit Logs' },
@@ -340,10 +341,37 @@ function makeTable(headers, rows, emptyText = 'NO DATA') {
 
 function renderTab() {
   if (!state.authenticated) return;
+  if (state.studioApp && state.tab !== 'studio') {
+    state.studioApp.destroy();
+    state.studioApp = null;
+  }
+  const m = main();
+  if (m) m.style.padding = state.tab === 'studio' ? '0' : '';
   if (state.tab === 'overview') renderOverview();
+  else if (state.tab === 'studio') renderStudio();
   else if (state.tab === 'access') renderAccess();
   else if (state.tab === 'backends') renderBackends();
   else if (state.tab === 'logs') renderLogs();
+}
+
+// ------------------------------------------------------------------- studio tab
+
+async function renderStudio() {
+  const m = main();
+  clear(m);
+  const host = el('div', { id: 'admin-studio-mount' },
+    el('div', { class: 'mono muted', style: 'padding:24px', text: 'Loading Studio…' }));
+  m.append(host);
+  try {
+    const mod = await import('/static/studio.js');
+    if (state.tab !== 'studio') return;
+    const target = document.getElementById('admin-studio-mount');
+    if (!target) return;
+    clear(target);
+    state.studioApp = mod.mountStudio(target, { mode: 'admin', csrf: state.csrf });
+  } catch (err) {
+    toast('Studio failed to load: ' + err.message, 'err');
+  }
 }
 
 function kpiGrid(m = state.metrics) {

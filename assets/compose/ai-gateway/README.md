@@ -1,6 +1,6 @@
-# AI Gateway v2.4 (`fluid` stack)
+# AI Gateway v2.5 (`fluid` stack)
 
-Agnostic, security-hardened AI gateway with a SQLite-backed **Admin Control Plane**, an authenticated zero-buffering streaming reverse proxy (`/openvino/...`, `/colibri/...`, `/ollaya/...`, `/k-ais/...`, `/hex/...`, `/qmd/...`, `/web/...`, or any backend named in `config.yaml`), and a unified OpenAI-compatible `/v1/*` router.
+Agnostic, security-hardened AI gateway with a SQLite-backed **Admin Control Plane**, a flagship interactive **Studio** (`/studio` and the Admin Dashboard's *Studio* tab), an authenticated zero-buffering streaming reverse proxy (`/openvino/...`, `/colibri/...`, `/ollaya/...`, `/k-ais/...`, `/hex/...`, `/qmd/...`, `/web/...`, or any backend named in `config.yaml`), and a unified OpenAI-compatible `/v1/*` router.
 
 All state lives in `/data/ai_gateway.db` (SQLite WAL on named volume `ai_gateway_data`). **Zero default usage tokens**: the gateway boots with no API credentials until an administrator creates users and tokens in the dashboard.
 
@@ -59,6 +59,12 @@ fluid place ai-gateway
 6. **Backends & Settings** toggles live backend enablement and global limits (IP RPM/burst, default token RPM/burst, `max_body_bytes`, per-backend concurrency, stream timeout).
 7. **Audit Logs** / **Overview** show live requests, status codes, latency, models and errors.
 
+### 4b. Interactive Studio ("Doc par l'expérience")
+- **Admin Dashboard → Studio tab**: uses the Admin session cookie + `X-CSRF-Token` via `POST /api/admin/studio/execute`, supporting JSON, multipart uploads and zero-buffering SSE passthrough (`X-Studio-Upstream`, `X-Studio-Latency-Ms`, upstream status & headers).
+- **Standalone `/studio`**: any active Bearer token may enter (or paste an `sk-ai-…` token in the top bar). The token is stored **only in sessionStorage** — never localStorage — for Token Simulation Mode, sending requests directly to `/<backend>/...` with `Authorization: Bearer <token>` to test real scopes, `allowed_models` and rate limits. No Admin Users/Tokens/Audit tabs are exposed.
+- Capability rail: Chat & Reasoning, System-1 Decisions, Shazam Audio ID (live mic / tab audio / upload with Canvas waveform), Voice TTS & STT, Images & Vision, PDF & Video (async job polling), AI Detectors, Web Research and Knowledge Base QMD.
+- Synced Dev Inspector: live request preview, 4 copyable snippets (`with-env curls -p k-ai`, `curl`, Python httpx, JS fetch), bidirectional Raw Editor (Ctrl+Enter) and Live Response Inspector.
+
 ### 5. Backup & replication
 `stacks.jsonc` configures snapshot replication (300 s, keep 3) plus encrypted `sqlite-volume` backup of `fluid-ai-gateway_ai_gateway_data` / `ai_gateway.db` (matching the Vaultwarden pattern). SQLite WAL is checkpointed by `sqlite3` backup APIs in the Fluid backup harness.
 
@@ -66,6 +72,9 @@ fluid place ai-gateway
 - `GET /health` — liveness (`{"status":"ok"}`)
 - `GET /ready` — readiness (admin configured + backends configured)
 - `GET /services` — authenticated list of backends allowed for the presented token
+- `GET /studio` — standalone Studio UI (any active Bearer token; token-gated in browser via sessionStorage)
+- `GET /studio/capabilities` — agnostic capability map (9 capabilities)
+- `POST /api/admin/studio/execute` — Admin session + CSRF protected Studio execution (JSON, multipart, SSE)
 - `GET /v1/models` — aggregated OpenAI model catalog across enabled, in-scope OpenAI-compatible backends (`openvino`, `colibri`, `ollaya`), filtered by token scopes and `allowed_models`- `GET /v1/model/info` — aggregated LiteLLM `/v1/model/info` from backends exposing it, filtered by token permissions
 - `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` — auto-route by the `model` field to the enabled backend owning that model
 - `<backend>/...` — explicit per-backend proxy routes remain intact
