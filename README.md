@@ -48,6 +48,8 @@ Fluid stack `ai-gateway` (`assets/compose/ai-gateway/`, **single-writer**, `flui
 
 `hex` and `qmd` backends are declared in `config.yaml` but disabled. Discovery: `/v1/models` for `openvino`/`colibri`/`ollaya`, `/capabilities` for `k-ais`. Live defaults: `ip_rpm=30`, `token_rpm=60`, `max_body_bytes=10 MiB`, concurrency 8, stream timeout 600 s.
 
+**Studio v3 — interactive agnostic UI (`/studio` + Dashboard → Studio tab):** zero-build ES module (`www/studio.js`, `www/studio.css`), 9 capabilities across 6 groups — Chat & Reasoning, System-1 Decisions, Shazam Audio ID (mic / tab / upload), Voice TTS & STT, Images & Vision (generate / nobg / OCR), PDF & Video (async job polling), AI Detectors, Web Research, Knowledge Base QMD. Bidirectional **Human ↔ Dev Inspector** sync: every form input live-updates Preview, 4 copy-ready snippets (`with-env curls`, `curl`, `Python (httpx)`, `JS (fetch)`, `$K_AI_API_KEY` via env), and Raw Editor; Raw edits feed back into Human controls and execute via `/api/admin/studio/execute` (admin session + CSRF) or direct Bearer calls (Token Simulation). Response Inspector shows HTTP status, latency, upstream node, headers and JSON/binary/SSE. Standalone `/studio` is a Bearer token-gate shell with **zero Admin tabs**; responsive drawers on tablet/mobile.
+
 **Repos:** `kpihx-labs/fluid` · `kpihx-labs/k-ais` · `KpihX/colibri` · `kpihx-labs/openvino` · `kpihx-labs/confyui` (GitHub + GitLab dual remotes).
 
 ## AI Gateway — Dynamic Map

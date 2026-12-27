@@ -1681,10 +1681,13 @@ class StudioApp {
     this.modePill = el('span', { class: 'st-mode-pill' });
     this.updateModePill();
 
-    this.inspToggle = button('⌘ <span class="label">Inspector</span>', () => {
-      this.state.inspectorOpen = !this.state.inspectorOpen;
-      this.syncShellClasses();
-    }, 'sm');
+    this.inspToggle = el('button', {
+      type: 'button', class: 'st-btn sm st-drawer-toggle insp',
+      onclick: () => {
+        this.state.inspectorOpen = !this.state.inspectorOpen;
+        this.syncShellClasses();
+      },
+    }, '⌘ ', el('span', { class: 'label', text: 'Inspector' }));
 
 
     const top = el('header', { class: 'st-topbar' },
@@ -1726,7 +1729,7 @@ class StudioApp {
     const scroll = el('div', { class: 'st-rail-scroll' });
     const count = el('span', {}, '');
 
-    function renderList(filter = '') {
+    const renderList = (filter = '') => {
       clear(scroll);
       for (const group of GROUPS) {
         const caps = CAP_META.filter((c) => c.group === group.id &&
@@ -1754,7 +1757,7 @@ class StudioApp {
           ));
         }
       }
-    }
+    };
     const node = el('aside', { class: 'st-rail' },
       el('div', { class: 'st-rail-head' },
         el('div', { class: 'st-rail-title', text: 'CAPABILITIES' }),
@@ -1782,6 +1785,7 @@ class StudioApp {
     const old = this.shell.querySelector('.st-human');
     const meta = this.currentMeta();
     this.resultHost = el('div', { class: 'st-result' });
+    this.onCatalogRefresh = null;
 
     const runBtn = el('button', { type: 'button', class: 'st-btn primary', text: '▶ Execute' });
     runBtn.onclick = () => this.run();
@@ -1809,6 +1813,10 @@ class StudioApp {
 
     const instance = (BUILDERS[meta.id] || buildChat)(this);
     this.instances[meta.id] = instance;
+    // Real-time Human → Dev Inspector sync for every input/select/checkbox in every capability.
+    const syncInspector = () => this.refreshInspector();
+    instance.node.addEventListener('input', syncInspector);
+    instance.node.addEventListener('change', syncInspector);
     const pane = el('main', { class: 'st-human' },
       el('div', { class: 'st-human-inner' },
         hero, gate,

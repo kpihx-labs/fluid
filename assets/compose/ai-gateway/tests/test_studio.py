@@ -85,6 +85,24 @@ def test_studio_admin_dashboard_tab_wiring():
     assert ".st-shell" in (ROOT / "www" / "studio.css").read_text(encoding="utf-8")
 
 
+def test_studio_js_shell_sanity():
+    """Guard against ES-module `this` loss, escaped markup and missing live sync."""
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    css = (ROOT / "www" / "studio.css").read_text(encoding="utf-8")
+    # renderList is an arrow closure: a plain function loses `this` in strict ES modules.
+    assert "const renderList = (filter = '') => {" in js
+    assert "function renderList(" not in js
+    # Inspector toggle renders real markup, not escaped HTML text.
+    assert "'⌘ <span class=\"label\">Inspector</span>'" not in js
+    assert "el('span', { class: 'label', text: 'Inspector' })" in js
+    # Responsive drawer toggle class must match studio.css media queries.
+    assert "st-btn sm st-drawer-toggle insp" in js
+    assert ".st-drawer-toggle.insp" in css
+    # Delegated Human → Dev Inspector real-time sync on every builder input.
+    assert "instance.node.addEventListener('input', syncInspector)" in js
+    assert "instance.node.addEventListener('change', syncInspector)" in js
+
+
 # --------------------------------------------------- /api/admin/studio/execute
 
 def test_studio_execute_auth_and_csrf(gw):
