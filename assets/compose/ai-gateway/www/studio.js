@@ -1295,7 +1295,11 @@ function buildSystemOne(app) {
 
   function addRow(data = {}) {
     const name = input({ value: data.name || `q${rows.length + 1}`, placeholder: 'question key' });
-    const type = select([['noul', 'noul (yes/no probability)'], ['bool', 'bool (true/false)'], ['enum', 'choice (enum)']], {});
+    const type = select([
+      ['noul', 'noul (yes/no probability)'],
+      ['score', 'score (numeric score)'],
+      ['choice', 'choice (criteria)'],
+    ], {});
     if (data.type) type.value = data.type;
     const instructions = input({ value: data.instructions || '', placeholder: 'Short literal instruction…' });
     const initialOptions = Array.isArray(data.options)
@@ -1304,7 +1308,7 @@ function buildSystemOne(app) {
     const options = input({ value: initialOptions.join(', '), placeholder: 'comma-separated options' });
     const row = el('div', { class: 'st-card', style: { padding: '10px' } });
     const optWrap = field('Options (choice only)', options);
-    const syncOpts = () => { optWrap.style.display = type.value === 'enum' ? '' : 'none'; };
+    const syncOpts = () => { optWrap.style.display = type.value === 'choice' ? '' : 'none'; };
     type.addEventListener('change', syncOpts);
     const remove = button('×', () => { rows = rows.filter((r) => r !== row); row.remove(); app.refreshInspector(); }, 'sm danger');
     row.append(
@@ -1329,14 +1333,14 @@ function buildSystemOne(app) {
     { label: 'Refund Triage', state: 'Customer says: I was charged twice and want a refund.', questions: [
       { name: 'wants_refund', type: 'noul', instructions: 'Does the customer ask for their money back?' },
       { name: 'duplicate_charge', type: 'noul', instructions: 'Does the customer report being charged more than once?' },
-      { name: 'route', type: 'enum', instructions: 'Which handling route fits best?', options: ['refund', 'review', 'escalate'] },
+      { name: 'route', type: 'choice', instructions: 'Which handling route fits best?', options: ['refund', 'review', 'escalate'] },
     ] },
     { label: 'Urgency / Spam', state: 'Inbound message awaiting prioritization.', questions: [
       { name: 'urgent', type: 'noul', instructions: 'Does this require immediate attention?' },
-      { name: 'spam', type: 'bool', instructions: 'Is this unsolicited promotional content?' },
+      { name: 'spam', type: 'noul', instructions: 'Is this unsolicited promotional content?' },
     ] },
     { label: 'Intent', state: 'Classify the primary intent of this message.', questions: [
-      { name: 'intent', type: 'enum', instructions: 'What is the primary intent?', options: ['question', 'complaint', 'purchase', 'other'] },
+      { name: 'intent', type: 'choice', instructions: 'What is the primary intent?', options: ['question', 'complaint', 'purchase', 'other'] },
     ] },
   ];
   const presetBar = el('div', { class: 'st-btn-row' },
@@ -1374,8 +1378,9 @@ function buildSystemOne(app) {
     const questions = {};
     for (const row of rows) {
       const q = row._get();
-      const isChoice = q.type === 'enum' || q.type === 'choice';
-      if (isChoice) {
+      // Ollaya /v1/systemone accepts only noul, score and choice (never bool).
+      const type = ['noul', 'score', 'choice'].includes(q.type) ? q.type : 'noul';
+      if (type === 'choice') {
         const opts = q.options.length ? q.options : ['approve', 'review', 'reject'];
         const criteria = {};
         for (const opt of opts) {
@@ -1383,7 +1388,7 @@ function buildSystemOne(app) {
         }
         questions[q.key] = { type: 'choice', criteria };
       } else {
-        questions[q.key] = { type: q.type, instructions: q.instructions };
+        questions[q.key] = { type, instructions: q.instructions };
       }
     }
     const b = backendSel.value || 'ollaya';
@@ -1448,7 +1453,7 @@ function buildSystemOne(app) {
       for (const [key, q] of Object.entries(p.questions)) {
         const opts = Array.isArray(q.options) ? q.options : (q.criteria && typeof q.criteria === 'object' ? Object.keys(q.criteria) : []);
         const instr = typeof q.instructions === 'string' ? q.instructions : (typeof q.criteria === 'string' ? q.criteria : '');
-        addRow({ name: key, type: q.type === 'choice' ? 'enum' : q.type, instructions: instr, options: opts });
+        addRow({ name: key, type: q.type === 'enum' ? 'choice' : q.type, instructions: instr, options: opts });
       }
     }
   } };
@@ -3744,7 +3749,7 @@ class StudioApp {
   describe(id) {
     const d = {
       chat: 'Streaming chat with collapsible reasoning, system prompt and live tok/s telemetry.',
-      systemone: 'One-shot typed decisions: author noul, bool and enum questions and read calibrated probability gauges.',
+      systemone: 'One-shot typed decisions: author noul, score and choice questions and read calibrated probability gauges.',
       'audio-id': 'Identify music from a live mic, shared tab audio or an uploaded clip — with a rich track card.',
       voice: 'Text-to-speech with inline playback and voice selection, plus speech-to-text from 3 capture modes.',
       vision: 'Generate images into a gallery, remove backgrounds with an interactive before/after slider, and OCR.',

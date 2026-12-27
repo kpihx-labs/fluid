@@ -109,6 +109,9 @@ def test_studio_js_shell_sanity():
     # System-1 default enum options must be normalized before .join().
     assert "const initialOptions = Array.isArray(data.options)" in js
     assert "(data.options || 'approve, reject, escalate').join" not in js
+    # Ollaya /v1/systemone rejects 'bool' with HTTP 422 INVALID_REQUEST.
+    assert "'bool', 'bool (true/false)'" not in js
+    assert "type: 'bool'" not in js
     # Switching capability must not collapse the desktop Dev Inspector pane.
     assert "this.state.railOpen = false;\n              this.syncShellClasses();\n              this.renderRail();" in js
     # el() must set the live value property after children so Raw Editor seeds correctly.
@@ -3413,4 +3416,155 @@ def test_studio_js_keyframe_viewer_admin_and_token_modes():
     assert legacy["archiveFetches"] == 1
     assert legacy["completedBadge"]
     assert legacy["zipButton"]
+
+
+# ------------------------------- System-1 question type / preset regression (Node)
+
+# Executes the real buildSystemOne() from www/studio.js against the shared DOM
+# shim, so every dropdown option, quick-intent preset and emitted Ollaya
+# /v1/systemone payload is verified from the shipped JavaScript.
+_NODE_SYSTEMONE_HARNESS = (
+    "const fs = require('fs');\n"
+    "const src = fs.readFileSync(process.argv[1], 'utf8');\n"
+    "function slice(startMarker, endMarker) {\n"
+    "  const a = src.indexOf(startMarker);\n"
+    "  const b = src.indexOf(endMarker, a + 1);\n"
+    "  if (a < 0 || b < 0) throw new Error('Marker not found: ' + startMarker + ' / ' + endMarker);\n"
+    "  return src.slice(a, b);\n"
+    "}\n"
+    "const helpers = slice('const ADMIN_CONTROL_FIELDS', 'function parseSSE(');\n"
+    "const systemone = slice('function buildSystemOne(app) {', 'function buildAudioId(app) {');\n"
+    + "class FakeText {"
+    + _NODE_VISION_HARNESS.split("class FakeText {", 1)[1].split(
+        "const app = JSON.parse(process.argv[2]);", 1
+    )[0]
+    + r"""
+Object.defineProperty(FakeNode.prototype, 'selectedOptions', { get() { return [{ title: '' }]; } });
+const ALLOWED = ['noul', 'score', 'choice'];
+const app = {
+  schema: { backends: {
+    ollaya: { default_model: 'largha:latest', guidance: { summary: 'System-1 guidance' } },
+    colibri: { default_model: 'bonsai-4b' },
+  } },
+};
+app.modelsFor = (name) => (name === 'ollaya' ? [{ id: 'largha:latest' }] : [{ id: 'bonsai-4b' }]);
+app.backend = (name) => app.schema.backends[name] || {};
+app.refreshInspector = () => {};
+const factory = new Function('app', helpers + '\n' + systemone + '\nreturn buildSystemOne(app);');
+const inst = factory(app);
+const all = () => inst.node.all();
+const byText = (label) => all().find((n) => n.tagName === 'BUTTON' && n.text === label);
+const options = (sel) => sel.all().filter((n) => n.tagName === 'OPTION').map((o) => [o.attrs.value, o.text]);
+const typeSelects = () => all().filter((n) => n.tagName === 'SELECT' && options(n).some(([v]) => ALLOWED.includes(v)));
+const validate = (preview) => {
+  if (preview.method !== 'POST' || preview.path !== '/ollaya/v1/systemone') {
+    throw new Error('Unexpected System-1 request: ' + JSON.stringify(preview));
+  }
+  const questions = preview.body.questions;
+  if (!questions || !Object.keys(questions).length) throw new Error('Empty questions');
+  for (const [key, q] of Object.entries(questions)) {
+    if (!ALLOWED.includes(q.type)) {
+      throw new Error('Invalid Ollaya question type for ' + key + ': ' + JSON.stringify(q));
+    }
+    if (q.type === 'choice') {
+      if (!q.criteria || typeof q.criteria !== 'object' || Array.isArray(q.criteria) || !Object.keys(q.criteria).length) {
+        throw new Error('choice requires a non-empty criteria object for ' + key + ': ' + JSON.stringify(q));
+      }
+      for (const [opt, desc] of Object.entries(q.criteria)) {
+        if (!opt.trim() || typeof desc !== 'string' || !desc.trim()) {
+          throw new Error('Invalid criteria for ' + key + ': ' + JSON.stringify(q));
+        }
+      }
+      if ('instructions' in q) throw new Error('choice must not send instructions for ' + key);
+    } else {
+      if (typeof q.instructions !== 'string' || !q.instructions.trim()) {
+        throw new Error(q.type + ' requires instructions for ' + key + ': ' + JSON.stringify(q));
+      }
+      if ('criteria' in q) throw new Error(q.type + ' must not send criteria for ' + key);
+    }
+  }
+  return { path: preview.path, model: preview.body.model, state: preview.body.state, questions };
+};
+
+const out = {
+  typeOptions: options(typeSelects()[0]),
+  defaultPayload: validate(inst.preview()),
+  presets: {},
+};
+for (const label of ['Refund Triage', 'Urgency / Spam', 'Intent']) {
+  byText(label).emit('click');
+  out.presets[label] = validate(inst.preview());
+}
+// Manual score row via the Type dropdown (third option).
+byText('+ Add question').emit('click');
+const selects = typeSelects();
+const scoreSel = selects[selects.length - 1];
+scoreSel.value = 'score';
+scoreSel.emit('change');
+const inputs = all().filter((n) => n.tagName === 'INPUT');
+inputs[inputs.length - 3].value = 'urgency_score';
+inputs[inputs.length - 2].value = 'How urgent is this message on a 0-1 scale?';
+out.scorePayload = validate(inst.preview());
+// Raw Editor legacy payloads must normalize to accepted Ollaya question types.
+inst.applyRaw({
+  state: 'Legacy raw payload',
+  questions: {
+    legacy_bool: { type: 'bool', instructions: 'Is this spam?' },
+    legacy_enum: { type: 'enum', instructions: 'Which route?', criteria: { a: 'desc a', b: 'desc b' } },
+    fresh_score: { type: 'score', instructions: 'Rate confidence' },
+  },
+});
+out.rawNormalized = validate(inst.preview());
+console.log(JSON.stringify(out));
+"""
+)
+
+
+def test_studio_js_systemone_question_types_and_presets():
+    """System-1 builder emits only Ollaya-valid noul/score/choice payloads (never bool)."""
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    assert "type: 'bool'" not in js
+    out = subprocess.run(
+        ["node", "-e", _NODE_SYSTEMONE_HARNESS, "--", str(ROOT / "www" / "studio.js")],
+        capture_output=True, text=True, check=True,
+    )
+    d = json.loads(out.stdout)
+
+    assert [v for v, _ in d["typeOptions"]] == ["noul", "score", "choice"]
+    assert d["defaultPayload"]["path"] == "/ollaya/v1/systemone"
+    assert d["defaultPayload"]["model"] == "largha:latest"
+    assert d["defaultPayload"]["questions"]["wants_refund"] == {
+        "type": "noul", "instructions": "Does the customer ask for their money back?",
+    }
+
+    presets = d["presets"]
+    assert set(presets) == {"Refund Triage", "Urgency / Spam", "Intent"}
+    assert presets["Refund Triage"]["questions"] == {
+        "wants_refund": {"type": "noul", "instructions": "Does the customer ask for their money back?"},
+        "duplicate_charge": {"type": "noul", "instructions": "Does the customer report being charged more than once?"},
+        "route": {"type": "choice", "criteria": {
+            "refund": "Which handling route fits best? (refund)",
+            "review": "Which handling route fits best? (review)",
+            "escalate": "Which handling route fits best? (escalate)",
+        }},
+    }
+    assert presets["Urgency / Spam"]["questions"] == {
+        "urgent": {"type": "noul", "instructions": "Does this require immediate attention?"},
+        "spam": {"type": "noul", "instructions": "Is this unsolicited promotional content?"},
+    }
+    assert presets["Intent"]["questions"] == {
+        "intent": {"type": "choice", "criteria": {
+            "question": "What is the primary intent? (question)",
+            "complaint": "What is the primary intent? (complaint)",
+            "purchase": "What is the primary intent? (purchase)",
+            "other": "What is the primary intent? (other)",
+        }},
+    }
+    assert d["scorePayload"]["questions"]["urgency_score"] == {
+        "type": "score", "instructions": "How urgent is this message on a 0-1 scale?",
+    }
+    assert d["rawNormalized"]["questions"]["legacy_bool"]["type"] == "noul"
+    assert d["rawNormalized"]["questions"]["legacy_enum"]["type"] == "choice"
+    assert set(d["rawNormalized"]["questions"]["legacy_enum"]["criteria"]) == {"a", "b"}
+    assert d["rawNormalized"]["questions"]["fresh_score"]["type"] == "score"
 
