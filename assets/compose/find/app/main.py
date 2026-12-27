@@ -32,7 +32,7 @@ CSP = (
     "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
     "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
     "img-src 'self' data: https://cdn.jsdelivr.net https://*.basemaps.cartocdn.com "
-    "https://tile.openstreetmap.org https://server.arcgisonline.com; "
+    "https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://server.arcgisonline.com; "
     "connect-src 'self' wss:; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'; object-src 'none'"
 )
 
@@ -49,11 +49,13 @@ class Boundaries:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers["Cache-Control"] = "no-store"
-                if scope.get("path", "").startswith("/vnc/"):
+                req_path = scope.get("path", "")
+                if req_path.startswith("/vnc/") or req_path.startswith("/api/admin/bridges/fmdn"):
                     headers["Content-Security-Policy"] = (
                         "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-                        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-                        "connect-src 'self' wss:; frame-ancestors 'self'"
+                        "style-src 'self' 'unsafe-inline'; "
+                        "img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://server.arcgisonline.com; "
+                        "connect-src 'self' wss:; frame-src 'self'; frame-ancestors 'self'"
                     )
                 else:
                     headers["Content-Security-Policy"] = CSP

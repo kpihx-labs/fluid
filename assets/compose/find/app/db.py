@@ -65,8 +65,9 @@ class Database:
 
     @contextmanager
     def connect(self, *, write=False):
-        with closing(sqlite3.connect(self.path, timeout=5)) as conn:
+        with closing(sqlite3.connect(self.path, timeout=15)) as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 15000")
             conn.execute("PRAGMA foreign_keys = ON")
             with conn:
                 if write:
