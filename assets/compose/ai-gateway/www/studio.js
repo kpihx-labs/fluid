@@ -1699,7 +1699,7 @@ class StudioApp {
 
 
     const top = el('header', { class: 'st-topbar' },
-      button('☰', () => { this.state.railOpen = !this.state.railOpen; this.syncShellClasses(); }, 'sm icon drawer-toggle rail'),
+      button('☰', () => { this.state.railOpen = !this.state.railOpen; this.syncShellClasses(); }, 'sm icon st-drawer-toggle rail'),
       el('div', { class: 'st-brand' },
         el('img', { src: '/static/logo.png', alt: '' }),
         el('div', {},

@@ -108,6 +108,9 @@ def test_studio_js_shell_sanity():
     assert "this.state.railOpen = false;\n              this.syncShellClasses();\n              this.renderRail();" in js
     # el() must set the live value property after children so Raw Editor seeds correctly.
     assert "node.value = String(attrs.value);" in js
+    # Mobile rail toggle must match .st-drawer-toggle.rail and topbar stays above backdrop.
+    assert "'sm icon st-drawer-toggle rail'" in js
+    assert "z-index: 45;" in css
 
 
 # --------------------------------------------------- /api/admin/studio/execute
