@@ -91,6 +91,16 @@ def current_infra() -> str:
         matched = _match_name(candidate)
         if matched:
             return matched
+
+    if os.environ.get("TERMUX_VERSION") or Path("/data/data/com.termux/files/usr").is_dir():
+        android_nodes = [
+            name
+            for name, meta in infras.items()
+            if isinstance(meta, dict) and (meta.get("os") or "").lower() == "android"
+        ]
+        if len(android_nodes) == 1:
+            return android_nodes[0]
+
     return _fail(hn.split(".")[0])
 
 
