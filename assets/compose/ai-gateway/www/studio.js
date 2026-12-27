@@ -982,10 +982,16 @@ function buildSystemOne(app) {
     for (const row of rows) {
       const q = row._get();
       const isChoice = q.type === 'enum' || q.type === 'choice';
-      const entry = isChoice
-        ? { type: 'choice', criteria: q.instructions, ...(q.options.length ? { options: q.options } : {}) }
-        : { type: q.type, instructions: q.instructions };
-      questions[q.key] = entry;
+      if (isChoice) {
+        const opts = q.options.length ? q.options : ['approve', 'review', 'reject'];
+        const criteria = {};
+        for (const opt of opts) {
+          criteria[opt] = q.instructions ? `${q.instructions} (${opt})` : `Select when ${opt} applies`;
+        }
+        questions[q.key] = { type: 'choice', criteria };
+      } else {
+        questions[q.key] = { type: q.type, instructions: q.instructions };
+      }
     }
     const b = backendSel.value || 'ollaya';
     const model = modelSel.value || (app.modelsFor(b)[0]?.id || '');
@@ -1047,7 +1053,9 @@ function buildSystemOne(app) {
       clear(questionsHost);
       rows = [];
       for (const [key, q] of Object.entries(p.questions)) {
-        addRow({ name: key, type: q.type === 'choice' ? 'enum' : q.type, instructions: q.criteria || q.instructions, options: q.options });
+        const opts = Array.isArray(q.options) ? q.options : (q.criteria && typeof q.criteria === 'object' ? Object.keys(q.criteria) : []);
+        const instr = typeof q.instructions === 'string' ? q.instructions : (typeof q.criteria === 'string' ? q.criteria : '');
+        addRow({ name: key, type: q.type === 'choice' ? 'enum' : q.type, instructions: instr, options: opts });
       }
     }
   } };
