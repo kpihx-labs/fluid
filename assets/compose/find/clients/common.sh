@@ -95,7 +95,7 @@ find_process_commands() {
                 fi
                 ;;
             locate_now)
-                if ! find_checkin; then status=failed detail='Check-in failed';
+                if ! FIND_LIGHTWEIGHT=0 find_checkin; then status=failed detail='Check-in failed';
                 elif ! jq -e '.source != null' "$FIND_RESPONSE" >/dev/null; then
                     status=failed detail='Check-in succeeded without a location fix'
                 fi

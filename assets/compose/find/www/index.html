@@ -62,7 +62,10 @@
 
     <aside id="detail" class="panel detail" aria-label="Device details" hidden></aside>
     <dialog id="manage" class="panel manage" aria-labelledby="manage-title">
-      <div class="heading"><h2 id="manage-title">Manage</h2><button id="manage-close" aria-label="Close management">×</button></div>
+      <div class="heading">
+        <div><h2 id="manage-title">Manage</h2><small id="carrier-host" class="muted"></small></div>
+        <button id="manage-close" aria-label="Close management">×</button>
+      </div>
       <nav id="tabs" aria-label="Management sections">
         <button data-tab="devices">Devices &amp; tags</button>
         <button data-tab="anchors">Locations</button>

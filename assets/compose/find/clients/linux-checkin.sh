@@ -4,10 +4,10 @@ set -uo pipefail
 # shellcheck source=common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
-collect() {
+collect() (
     local battery='' charging='' capacity state total=0 count=0 ssid='' bssids='[]'
     local beacons='[]' derp='' lid='' uptime='' network='' scan ip=${FIND_PUBLIC_IP:-} gw_mac=''
-    local power
+    local power gateway='' gw_ip='' cache cache_tmp full_interval now wifi
     for power in /sys/class/power_supply/*; do
         [[ $(cat "$power/type" 2>/dev/null) == Battery ]] || continue
         read -r capacity <"$power/capacity" || continue
@@ -23,20 +23,8 @@ collect() {
     if command -v nmcli >/dev/null; then
         ssid=$(timeout 5 nmcli -t --escape no -f ACTIVE,SSID device wifi list --rescan no 2>/dev/null |
             sed -n 's/^yes://p' | head -n1)
-        bssids=$(timeout 6 nmcli -t --escape no -f BSSID,SIGNAL device wifi list --rescan auto 2>/dev/null |
-            jq -Rsc '[split("\n")[] | capture("^(?<mac>([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}):(?<signal>[0-9]+)$") |
-                {mac:.mac,rssi:((.signal|tonumber)/2-100|floor)}][:64]')
         network=$(timeout 4 nmcli -t -f TYPE,STATE device status 2>/dev/null |
             awk -F: '$2=="connected" && $1~/^(wifi|ethernet|gsm)$/ {print $1; exit}')
-    fi
-    if [[ -n ${FIND_BLE_SCAN_COMMAND:-} && -x $FIND_BLE_SCAN_COMMAND ]]; then
-        scan=$(timeout 8 "$FIND_BLE_SCAN_COMMAND")
-        beacons=$(jq -ce 'select(type=="array")[:64]' <<<"$scan" 2>/dev/null) || beacons='[]'
-    elif [[ ${FIND_BLE_SCAN:-false} == true ]] && command -v bluetoothctl >/dev/null; then
-        scan=$(timeout 7 bluetoothctl --timeout 5 scan on 2>/dev/null)
-        beacons=$(jq -Rsc '[split("\n")[] |
-            capture("Device (?<id>([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}) RSSI: (?:0x[[:xdigit:]]+ \\()?(?<rssi>-[0-9]+)") |
-            {id,rssi:(.rssi|tonumber)} | select(.rssi>=-127)][:64]' <<<"$scan")
     fi
     if command -v tailscale >/dev/null; then
         derp=$(timeout 4 tailscale status --json 2>/dev/null | jq -r '.Self.Relay // empty' 2>/dev/null)
@@ -45,8 +33,8 @@ collect() {
         ip=$(timeout 3 curl -fsS https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n1)
     fi
     if command -v ip >/dev/null; then
-        local gw_ip
-        gw_ip=$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')
+        gateway=$(ip route show default 2>/dev/null | head -n1)
+        gw_ip=$(awk '$2=="via" {print $3}' <<<"$gateway")
         if [[ -n $gw_ip ]]; then
             gw_mac=$(ip neigh show "$gw_ip" 2>/dev/null | awk '/lladdr/ {print tolower($5); exit}')
             [[ $gw_mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || gw_mac=''
@@ -55,6 +43,38 @@ collect() {
     lid=$(awk 'tolower($2) ~ /^(open|closed)$/ {print tolower($2); exit}' /proc/acpi/button/lid/*/state 2>/dev/null)
     read -r uptime _ </proc/uptime || uptime=''
     uptime=${uptime%%.*}
+    now=$(date +%s)
+    full_interval=${FIND_FULL_CHECKIN_S:-600}
+    [[ $full_interval =~ ^[1-9][0-9]*$ ]] || full_interval=600
+    if [[ ${FIND_LIGHTWEIGHT:-0} == 1 ]] && cache=$(jq -ce --arg ssid "$ssid" --arg gateway "$gateway" \
+            --arg mac "$gw_mac" --argjson now "$now" --argjson interval "$full_interval" '
+            select(.ssid==$ssid and .gateway==$gateway and .mac==$mac and
+                   .ts<=$now and $now-.ts<$interval) | .bssids' "$FIND_STATE/wifi.json" 2>/dev/null); then
+        bssids=$cache
+    else
+        if command -v nmcli >/dev/null; then
+            wifi=$(timeout 6 nmcli -t --escape no -f BSSID,SIGNAL device wifi list --rescan yes 2>/dev/null) ||
+                wifi=$(timeout 4 nmcli -t --escape no -f BSSID,SIGNAL device wifi list --rescan no 2>/dev/null)
+            bssids=$(jq -Rsc '[split("\n")[] | capture("^(?<mac>([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}):(?<signal>[0-9]+)$") |
+                {mac:.mac,rssi:((.signal|tonumber)/2-100|floor)}][:64]' <<<"$wifi")
+        fi
+        if [[ -n ${FIND_BLE_SCAN_COMMAND:-} && -x $FIND_BLE_SCAN_COMMAND ]]; then
+            scan=$(timeout 8 "$FIND_BLE_SCAN_COMMAND")
+            beacons=$(jq -ce 'select(type=="array")[:64]' <<<"$scan" 2>/dev/null) || beacons='[]'
+        elif [[ ${FIND_BLE_SCAN:-false} == true ]] && command -v bluetoothctl >/dev/null; then
+            scan=$(timeout 7 bluetoothctl --timeout 5 scan on 2>/dev/null)
+            beacons=$(jq -Rsc '[split("\n")[] |
+                capture("Device (?<id>([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}) RSSI: (?:0x[[:xdigit:]]+ \\()?(?<rssi>-[0-9]+)") |
+                {id,rssi:(.rssi|tonumber)} | select(.rssi>=-127)][:64]' <<<"$scan")
+        fi
+        if cache_tmp=$(mktemp "$FIND_STATE/wifi.XXXXXXXX"); then
+            trap 'rm -f -- "$cache_tmp"' EXIT
+            jq -nc --arg ssid "$ssid" --arg gateway "$gateway" --arg mac "$gw_mac" \
+                --argjson ts "$now" --argjson bssids "${bssids:-[]}" \
+                '{ssid:$ssid,gateway:$gateway,mac:$mac,ts:$ts,bssids:$bssids}' >"$cache_tmp" &&
+                mv -f -- "$cache_tmp" "$FIND_STATE/wifi.json"
+        fi
+    fi
     jq -nc --arg battery "$battery" --arg charging "$charging" --arg ssid "$ssid" \
         --argjson bssids "${bssids:-[]}" --argjson beacons "${beacons:-[]}" --arg derp "$derp" \
         --arg lid "$lid" --arg uptime "$uptime" --arg network "${FIND_NETWORK_TYPE:-$network}" --arg ip "$ip" --arg gw_mac "$gw_mac" '
@@ -66,7 +86,7 @@ collect() {
         + (if $network!="" then {network_type:$network} else {} end)
         + (if $gw_mac!="" then {gateway_mac:$gw_mac} else {} end)
         + (if $ip!="" then {public_ip:$ip} else {} end)'
-}
+)
 
 ring() (
     local seconds=$1 until=${SECONDS} restore='' muted='' tone=${FIND_RING_FILE:-/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga}
@@ -114,4 +134,8 @@ recovery_notice() {
     timeout 5 notify-send -u critical -- 'Find' "${message:-This device has been marked lost.}"
 }
 
-find_main
+if [[ ${1:-} == --wake ]]; then
+    find_init && find_process_commands
+else
+    find_main
+fi

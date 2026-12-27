@@ -31,7 +31,7 @@ Fields are optional. Send both coordinates together. Additional fields include `
 
 ### Location sources and privacy
 
-- Native GPS or network coordinates take priority. `FIND_BEACONDB_ENABLED=true` opts into sending Wi-Fi MACs and signal strengths to the configurable `FIND_BEACONDB_URL`. Its default is BeaconDB. [BeaconDB privacy notice](https://beacondb.net/privacy/)
+- Native GPS or network coordinates take priority. Find can send nearby Wi-Fi MACs and signal strengths to BeaconDB when it needs a Wi-Fi fix. Set `FIND_BEACONDB_ENABLED=false` to disable these requests or set `FIND_BEACONDB_URL` to use another compatible endpoint. [BeaconDB privacy notice](https://beacondb.net/privacy/)
 - A phone or tablet with a native fix can act as a witness within ten minutes on either side of the report. The two devices must share at least two distinct BSSIDs, or share an SSID with `network_type=hotspot` on one report. A newly arriving witness can update a recent unresolved or coarse report. The dashboard records the witness and match method.
 - An enrolled BLE tag inherits its observer's fix with explicit attribution. RSSI distance is an approximate signal-strength hint. An observer's coarse position produces a coarse tag position.
 - An optional City MMDB supplies local geolocation for a reported public IP. Mount the database read-only and set `FIND_MMDB_PATH` to its path inside the container. `FIND_DERP_ENABLED` controls the final relay-region estimate. DERP coordinates are relay regions with a 500 km display radius. [Tailscale DERP regions](https://tailscale.com/docs/reference/derp-servers)
@@ -75,6 +75,8 @@ For recovery without mobile data, configure SMS access in FMD Android before you
 
 ## Collectors and command delivery
 
+The dashboard uses `FIND_FRESH_MAX_SECONDS` and `FIND_STALE_MAX_SECONDS` for report and location age. The Manage header displays `FIND_CARRIER_HOST`, which falls back to the app's hostname when empty.
+
 Place both the platform script and `common.sh` in the same private bin directory. The scripts need Bash, curl, jq, timeout and flock. Set the following in a mode-600 `~/.config/find/client.env`, or point `FIND_CLIENT_ENV` to a private file.
 
 ```sh
@@ -86,6 +88,8 @@ FIND_TOKEN='<device token from Manage>'
 
 **Linux.** Run `linux-checkin.sh` as the user with access to the desktop audio session. It reads the battery and lid state when available and uses NetworkManager and Tailscale if installed. Set `FIND_BLE_SCAN=true` for a short Bluetooth scan when BlueZ is available. If your observer has another BLE decoder, set `FIND_BLE_SCAN_COMMAND` to its executable path. It must output a JSON array containing beacon IDs and RSSI.
 
+For real-time delivery, install `find-agent.py` next to the collector and run it with Python 3.9 or later under the same desktop user. For a systemd user service, set `ExecStart=%h/bin/find-agent.py` and `Restart=on-failure`. The agent listens for commands, reports every three minutes, and runs a full scan every ten minutes. Set `FIND_HEARTBEAT_S` and `FIND_FULL_CHECKIN_S` in the same client env file to change those intervals. A network change or a Locate Now command also triggers a full scan.
+
 For a systemd user timer, set the service's `ExecStart=%h/bin/linux-checkin.sh` with `Type=oneshot`. Set `OnCalendar=*:0/15` and `Persistent=true` in the timer. A timer that wakes the machine needs RTC wake support and the system manager's `WakeSystem=true` permission. Run its service under the collector's user and provide access to the audio session. Command delivery resumes when the network is up.
 
 **Termux.** Install Termux:API from the same source as Termux, then install `termux-api`, `curl`, `jq`, `coreutils`, and `util-linux` inside Termux. Grant precise/background location, Wi-Fi scanning and notifications as supported by Android. Set `FIND_RING_FILE` for a local alarm track and test playback and vibration on the device. Use the Android app's battery controls if the OS defers background jobs.
@@ -94,7 +98,7 @@ For a systemd user timer, set the service's `ExecStart=%h/bin/linux-checkin.sh` 
 termux-job-scheduler --script "$HOME/bin/termux-checkin.sh" --period-ms 900000 --persisted true --battery-not-low false
 ```
 
-**Commands.** Collectors poll after check-in using `GET /api/v1/commands/next` and acknowledge with `POST /api/v1/commands/{id}/ack` and `{"status":"executed","detail":"…"}` or `"failed"`. HTTP 204 means no command is currently available. Claims are re-deliverable after three minutes and unclaimed commands expire after seven days. The supplied collectors persist an acknowledgement before moving on. If a collector stops mid-action, its next run reports the interruption. **Cancel pending** cancels queued actions and cannot undo actions already running. A lost-mode or lock-notice action displays a client notification. The dashboard records the desired lost-mode state and shows the separate execution result. These commands apply to devices running a Find collector. For third-party trackers, use their native ring/recovery channel.
+**Commands.** Collectors claim commands using `GET /api/v1/commands/next` and acknowledge with `POST /api/v1/commands/{id}/ack` and `{"status":"executed","detail":"…"}` or `"failed"`. The Linux agent polls on a Bearer-authenticated `/api/device/stream` event as well as at check-in. HTTP 204 means no command is currently available. Claims are re-deliverable after three minutes and unclaimed commands expire after seven days. The supplied collectors persist an acknowledgement before moving on. If a collector stops mid-action, its next run reports the interruption. **Cancel pending** cancels queued actions and cannot undo actions already running. A lost-mode or lock-notice action displays a client notification. The dashboard records the desired lost-mode state and shows the separate execution result. These commands apply to devices running a Find collector. For third-party trackers, use their native ring/recovery channel.
 
 ## Data recovery across carriers
 

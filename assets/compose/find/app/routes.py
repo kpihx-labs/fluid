@@ -1,7 +1,9 @@
 """Device enrollment, scoped ingest, fleet views and wake-up command delivery."""
 
+import asyncio
 import base64
 import binascii
+from contextlib import aclosing
 import json
 import secrets
 import time
@@ -9,7 +11,9 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 import httpx
+from starlette.concurrency import run_in_threadpool
 
 from app.auth import digest
 from app.db import event, row_json
@@ -19,6 +23,7 @@ from app.models import Ack, Anchor, Command, Connector, Device, Report, Token, T
 
 COMMAND_TTL = 7 * 86400
 DELIVERY_LEASE = 180
+STREAM_KEEPALIVE = 25
 TOKEN_COLUMNS = "id, label, prefix, device_id, connector_id, created_at, revoked_at"
 DEVICE_SQL = """
     SELECT d.*, r.ts AS last_seen, r.telemetry, f.ts AS fix_ts, f.lat, f.lon,
@@ -35,12 +40,35 @@ DEVICE_SQL = """
 """
 
 
-def device_json(row, now):
+class DeviceEventStream(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        async with aclosing(self.body_iterator):
+            await super().__call__(scope, receive, send)
+
+
+def device_capabilities(category, fmd_upstream, live_connected):
+    recovery = ["lost_mode", "lock_notice"]
+    if category in {"phone", "tablet"} and fmd_upstream:
+        return ["ring_fmd", "locate_fmd", *recovery, *(["ring_native"] if live_connected else [])]
+    if category in {"laptop", "desktop", "workstation", "phone", "tablet"}:
+        return ["ring_native", "locate", *recovery]
+    if category in {"server", "router", "iot", "other"}:
+        return ["locate", *recovery]
+    return ["locate"]
+
+
+def device_json(row, now, settings, bus):
     data = row_json(row, "telemetry", "attribution")
     for field in ("last_seen", "fix_ts"):
         age = max(0, now - data[field]) if data[field] is not None else None
         name = "freshness" if field == "last_seen" else "fix_freshness"
-        data[name] = "unknown" if age is None else "fresh" if age < 1200 else "stale" if age < 7200 else "old"
+        data[name] = (
+            "unknown" if age is None else "fresh" if age < settings.fresh_max_seconds
+            else "stale" if age < settings.stale_max_seconds else "old"
+        )
+    live = bus.is_connected(data["id"])
+    data["live_connected"] = live
+    data["capabilities"] = device_capabilities(data["category"], settings.fmd_upstream, live)
     data["battery_pct"] = (data["telemetry"] or {}).get("battery_pct")
     return data
 
@@ -226,12 +254,35 @@ def apply_report(request, db, hashed, channel, report, external=None, extra=None
 
 
 def register_routes(app, DB, Admin):
-    @app.get("/api/admin/devices")
-    def devices(admin: Admin, db: DB):
-        now = time.time()
+    def device_rows(db, now, device_id=None):
         with db.connect() as conn:
-            rows = conn.execute(DEVICE_SQL + " ORDER BY d.name COLLATE NOCASE, d.id", (now,)).fetchall()
-        return [device_json(row, now) for row in rows]
+            if device_id is not None:
+                return [required(conn.execute(DEVICE_SQL + " WHERE d.id=?", (now, device_id)).fetchone())]
+            return conn.execute(DEVICE_SQL + " ORDER BY d.name COLLATE NOCASE, d.id", (now,)).fetchall()
+
+    async def device_views(db, device_id=None):
+        now = time.time()
+        rows = await run_in_threadpool(device_rows, db, now, device_id)
+        return [device_json(row, now, app.state.settings, app.state.command_bus) for row in rows]
+
+    @app.get("/api/admin/meta")
+    def meta(admin: Admin):
+        settings = app.state.settings
+        return {
+            "freshness_thresholds": {
+                "fresh_max_seconds": settings.fresh_max_seconds,
+                "stale_max_seconds": settings.stale_max_seconds,
+            },
+            "carrier_host": app.state.carrier_host,
+        }
+
+    @app.get("/api/admin/devices")
+    async def devices(admin: Admin, db: DB):
+        return await device_views(db)
+
+    @app.get("/api/admin/devices/{device_id}")
+    async def device_detail(device_id: str, admin: Admin, db: DB):
+        return (await device_views(db, device_id))[0]
 
     @app.post("/api/admin/devices", status_code=201)
     @app.put("/api/admin/devices/{device_id}")
@@ -367,6 +418,61 @@ def register_routes(app, DB, Admin):
     def checkin(data: Report, request: Request, db: DB):
         return apply_report(request, db, credentials(request), "checkin", data)
 
+    def stream_target(db, hashed):
+        with db.connect() as conn:
+            return authorized(conn, hashed, "commands")
+
+    def stream_backlog(db, hashed):
+        with db.connect() as conn:
+            target = authorized(conn, hashed, "commands")
+            rows = conn.execute(
+                """SELECT id, type, status, payload FROM commands
+                   WHERE device_id=? AND status='pending' AND expires_at>?
+                   ORDER BY created_at, rowid""", (target, time.time()),
+            ).fetchall()
+        return [row_json(row, "payload") for row in rows]
+
+    @app.get("/api/device/stream")
+    async def device_stream(request: Request, db: DB):
+        hashed = credentials(request)
+        target = await run_in_threadpool(stream_target, db, hashed)
+
+        async def events():
+            with app.state.command_bus.subscribe(target) as queue:
+                try:
+                    backlog = await run_in_threadpool(stream_backlog, db, hashed)
+                except HTTPException:
+                    return
+                replayed = {command["id"] for command in backlog}
+                if not backlog:
+                    yield ": connected\n\n"
+                for command in backlog:
+                    yield f"event: command\ndata: {json.dumps(command)}\n\n"
+                while True:
+                    try:
+                        command = await asyncio.wait_for(queue.get(), STREAM_KEEPALIVE)
+                    except TimeoutError:
+                        command = None
+                        keepalive = True
+                    else:
+                        keepalive = False
+                        if command is None:
+                            return
+                    try:
+                        await run_in_threadpool(stream_target, db, hashed)
+                    except HTTPException:
+                        return
+                    if keepalive:
+                        yield ": keepalive\n\n"
+                    elif command["id"] in replayed:
+                        replayed.discard(command["id"])
+                    else:
+                        yield f"event: command\ndata: {json.dumps(command)}\n\n"
+
+        return DeviceEventStream(
+            events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"},
+        )
+
     @app.post("/ingest/{protocol}")
     @app.get("/ingest/{protocol}")
     def ingest(
@@ -398,8 +504,7 @@ def register_routes(app, DB, Admin):
             result.append(command)
         return result
 
-    @app.post("/api/admin/devices/{device_id}/command", status_code=201)
-    def send_command(device_id: str, data: Command, admin: Admin, db: DB):
+    def store_command(device_id, data, db):
         ident, now = uuid4().hex, time.time()
         payload = data.payload.model_dump(exclude_none=True)
         allowed = {
@@ -424,6 +529,12 @@ def register_routes(app, DB, Admin):
             )
             event(conn, "command_queued", device_id, data.type)
         return {"id": ident, "status": "pending", "type": data.type, "payload": payload}
+
+    @app.post("/api/admin/devices/{device_id}/command", status_code=201)
+    async def send_command(device_id: str, data: Command, admin: Admin, db: DB):
+        command = await run_in_threadpool(store_command, device_id, data, db)
+        app.state.command_bus.publish(device_id, command)
+        return command
 
     @app.get("/api/v1/commands/next")
     def next_command(request: Request, db: DB):

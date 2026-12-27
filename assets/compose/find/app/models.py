@@ -4,7 +4,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-Category = Literal["phone", "laptop", "tablet", "server", "ble_tag", "fmdn_tag", "vehicle", "other"]
+Category = Literal[
+    "phone", "tablet", "laptop", "desktop", "workstation", "server", "router", "iot",
+    "tracker", "tag", "ble_tag", "fmdn_tag", "vehicle", "other",
+]
 Protocol = Literal["owntracks", "osmand", "fmdn", "fmd"]
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9._:-]+$")]
 SSID = Annotated[str, Field(min_length=1, max_length=64)]

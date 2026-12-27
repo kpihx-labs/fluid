@@ -1,7 +1,9 @@
 const $ = (id) => document.getElementById(id);
 const categories = {
   phone: ['Phone', '▯'], laptop: ['Laptop', '▱'], tablet: ['Tablet', '▭'],
+  desktop: ['Desktop', '▣'], workstation: ['Workstation', '▣'],
   server: ['Server', '▤'], ble_tag: ['BLE tag', '◇'], fmdn_tag: ['Find Hub tag', '◈'],
+  router: ['Router', '▤'], iot: ['IoT device', '▤'], tracker: ['Tracker', '◇'], tag: ['Tag', '◇'],
   vehicle: ['Vehicle', '▰'], other: ['Other', '＋'],
 };
 const sources = {
@@ -15,6 +17,7 @@ let csrf, fleet = [], selected, poll, noticeTimer, refreshing = false, sessionVe
 let map, markers, trail, tiles, mapAttempt, tileCount = 0;
 let history = [], pointIndex = 0, selectionVersion = 0;
 let managementTab = 'devices', managementVersion = 0;
+let freshnessThresholds;
 
 function element(tag, value = '', className = '') {
   const node = document.createElement(tag);
@@ -69,6 +72,8 @@ function signedOut() {
   clearTimeout(noticeTimer);
   $('notice').hidden = true;
   fleet = [];
+  freshnessThresholds = undefined;
+  $('carrier-host').textContent = '';
   if ($('manage').open) $('manage').close();
   $('management').replaceChildren();
   $('device-list').replaceChildren();
@@ -108,10 +113,13 @@ function date(ts) {
   return new Date(ts * 1000).toLocaleString();
 }
 
-function freshness(ts) {
-  if (ts == null) return 'unknown';
-  const seconds = Date.now() / 1000 - ts;
-  return seconds < 1200 ? 'fresh' : seconds < 7200 ? 'stale' : 'old';
+function durationLabel(seconds) {
+  const units = [[3600, 'h'], [60, 'm'], [1, 's']];
+  return units.flatMap(([size, unit]) => {
+    const count = Math.floor(seconds / size);
+    seconds %= size;
+    return count ? [`${count}${unit}`] : [];
+  }).join(' ');
 }
 
 function visibleDevices() {
@@ -129,15 +137,20 @@ function icon(device, pin = false) {
 }
 
 function renderFleet() {
-  for (const device of fleet) {
-    device.freshness = freshness(device.last_seen);
-    device.fix_freshness = freshness(device.fix_ts);
-  }
   $('fleet-count').textContent = fleet.length;
+  const fresh = durationLabel(freshnessThresholds?.fresh_max_seconds ?? 0);
+  const stale = durationLabel(freshnessThresholds?.stale_max_seconds ?? 0);
+  const titles = {
+    fresh: `Fresh: < ${fresh}`, stale: `Stale: ${fresh} to < ${stale}`,
+    old: `Old: ≥ ${stale}`, unknown: 'Unseen: No report received',
+  };
   $('summary').replaceChildren(...[
     ['fresh', 'Fresh'], ['stale', 'Stale'], ['old', 'Old'], ['unknown', 'Unseen'],
-  ].map(([value, label]) => element('span',
-    `${fleet.filter((device) => device.freshness === value).length} ${label}`, value)));
+  ].map(([value, label]) => {
+    const counter = element('span', `${fleet.filter((device) => device.freshness === value).length} ${label}`, value);
+    if (freshnessThresholds || value === 'unknown') counter.title = titles[value];
+    return counter;
+  }));
   const list = $('device-list');
   const focused = document.activeElement?.dataset.device;
   const rows = visibleDevices().map((device) => {
@@ -163,9 +176,11 @@ async function refresh() {
   refreshing = true;
   const version = sessionVersion;
   try {
-    const result = await api('devices');
+    const [result, meta] = await Promise.all([api('devices'), api('meta')]);
     if (!csrf || version !== sessionVersion) return;
     fleet = result;
+    freshnessThresholds = meta.freshness_thresholds;
+    $('carrier-host').textContent = `Carrier: ${meta.carrier_host}`;
     renderFleet();
     if (selected && !fleet.some((device) => device.id === selected)) closeDetail();
     if (selected) {
@@ -329,8 +344,7 @@ function renderTelemetry() {
   if (witness) values.push(['Attribution', witness]);
   facts($('telemetry'), values);
   $('device-notes').textContent = device.notes;
-  $('lost-mode').textContent = device.lost_mode ? 'End lost mode' : 'Lost mode';
-  $('lost-mode').setAttribute('aria-pressed', String(Boolean(device.lost_mode)));
+  renderDeviceActions(device);
   const links = $('directions');
   links.replaceChildren();
   if (device.lat != null) {
@@ -346,6 +360,23 @@ function renderTelemetry() {
       links.append(link);
     }
   }
+}
+
+function renderDeviceActions(device) {
+  const has = (capability) => device.capabilities.includes(capability);
+  const nativeRing = has('ring_native');
+  const canRing = nativeRing || has('ring_fmd');
+  $('live-sse').hidden = !device.live_connected;
+  $('ring-device').hidden = !canRing;
+  $('ring-duration').hidden = !nativeRing;
+  $('locate-device').hidden = !has('locate') && !has('locate_fmd');
+  $('locate-device').classList.toggle('primary', !canRing);
+  $('lost-mode').hidden = !has('lost_mode');
+  $('lost-mode').textContent = device.lost_mode ? 'End lost mode' : 'Lost mode';
+  $('lost-mode').setAttribute('aria-pressed', String(Boolean(device.lost_mode)));
+  $('lock-notice').hidden = !has('lock_notice');
+  $('recovery-message').hidden = !has('lost_mode') && !has('lock_notice');
+  $('cancel-pending').hidden = !device.pending_commands;
 }
 
 async function queue(type, payload = {}) {
@@ -392,7 +423,11 @@ function selectDevice(id) {
   const close = button('×', closeDetail);
   close.setAttribute('aria-label', 'Close device details');
   const header = element('div', '', 'heading');
-  header.append(title, close);
+  const live = element('small', 'Live SSE', 'badge status fresh');
+  live.id = 'live-sse';
+  const headerControls = element('div', '', 'actions');
+  headerControls.append(live, close);
+  header.append(title, headerControls);
   const telemetry = element('dl');
   telemetry.id = 'telemetry';
   const notes = element('p', '', 'notes muted');
@@ -401,9 +436,11 @@ function selectDevice(id) {
   directions.id = 'directions';
   const actions = element('div', '', 'actions');
   const duration = element('select');
+  duration.id = 'ring-duration';
   duration.setAttribute('aria-label', 'Ring duration');
   options(duration, [10, 20, 30, 60, 120].map((value) => [value, `${value}s`]));
   const message = element('input');
+  message.id = 'recovery-message';
   message.placeholder = 'Recovery message';
   message.maxLength = 500;
   message.setAttribute('aria-label', 'Recovery message');
@@ -412,12 +449,23 @@ function selectDevice(id) {
     if (current) queue('lost_mode', {enabled: !current.lost_mode, message: message.value});
   });
   lost.id = 'lost-mode';
-  actions.append(button('Ring Device', () => queue('ring', {duration_s: Number(duration.value)}), 'primary'),
-    duration,
-    ...(device.category === 'phone' ? [button('Ring via FMD', () => openBridge('FMD · Ring & Locate', '/fmd/'))] : []),
-    button('Locate Now', () => queue('locate_now')), lost, message,
-    button('Lock notice', () => queue('lock_notice', {message: message.value})),
-    button('Cancel pending', () => queue('cancel')));
+  const openFmd = () => openBridge('FMD · Ring & Locate', '/fmd/');
+  const currentCapabilities = () => fleet.find((item) => item.id === selected)?.capabilities || [];
+  const ring = button('Ring Device', () => {
+    if (currentCapabilities().includes('ring_native')) queue('ring', {duration_s: Number(duration.value)});
+    else if (currentCapabilities().includes('ring_fmd')) openFmd();
+  }, 'primary');
+  ring.id = 'ring-device';
+  const locate = button('Locate Now', () => {
+    if (currentCapabilities().includes('locate_fmd')) openFmd();
+    else if (currentCapabilities().includes('locate')) queue('locate_now');
+  });
+  locate.id = 'locate-device';
+  const lock = button('Lock notice', () => queue('lock_notice', {message: message.value}));
+  lock.id = 'lock-notice';
+  const cancel = button('Cancel pending', () => queue('cancel'));
+  cancel.id = 'cancel-pending';
+  actions.append(ring, duration, locate, lost, message, lock, cancel);
   const commands = element('ul', '', 'command-list');
   commands.id = 'commands';
   const historyControls = element('div', '', 'actions');

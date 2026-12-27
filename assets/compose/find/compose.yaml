@@ -22,6 +22,7 @@ services:
     environment:
       FIND_CONFIG: /app/config.yaml
       FIND_DB_PATH: /data/find.db
+      FIND_CARRIER_HOST: ${FIND_CARRIER_HOST:-}
       FIND_FMD_UPSTREAM: http://find-fmd:8080
       FIND_FMDN_UPSTREAM: http://find-fmdn-bridge:4321
       TZ: ${TZ:-UTC}
@@ -50,7 +51,7 @@ services:
       - "traefik.http.middlewares.find-headers.headers.forceSTSHeader=true"
       - "traefik.http.middlewares.find-headers.headers.stsPreload=true"
       - "traefik.http.middlewares.find-headers.headers.contentTypeNosniff=true"
-      - "traefik.http.middlewares.find-headers.headers.customFrameOptionsValue=DENY"
+      - "traefik.http.middlewares.find-headers.headers.customFrameOptionsValue=SAMEORIGIN"
       - "traefik.http.middlewares.find-ratelimit.ratelimit.average=60"
       - "traefik.http.middlewares.find-ratelimit.ratelimit.burst=30"
       - "com.centurylinklabs.watchtower.enable=false"

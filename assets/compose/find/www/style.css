@@ -99,6 +99,8 @@ h3 { font-size: 1rem; }
   overflow: auto; overscroll-behavior: contain; padding: 16px;
 }
 .detail .heading h2 { overflow-wrap: anywhere; }
+#carrier-host { overflow-wrap: anywhere; }
+#live-sse { white-space: nowrap; }
 .detail > * + * { margin-top: 12px; }
 .actions { flex-wrap: wrap; }
 .detail dl { display: grid; grid-template-columns: 1fr 1.65fr; gap: 7px 10px; margin: 0; }

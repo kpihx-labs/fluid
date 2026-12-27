@@ -1,7 +1,7 @@
 from pathlib import Path
 import os
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, model_validator
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +23,15 @@ class Settings(BaseModel):
     history_days: int = Field(ge=30, le=3650)
     fmd_upstream: str = ""
     fmdn_upstream: str = ""
+    fresh_max_seconds: int = Field(default=1200, gt=0)
+    stale_max_seconds: int = Field(default=7200, gt=0)
+    carrier_host: str = ""
+
+    @model_validator(mode="after")
+    def freshness_order(self):
+        if self.stale_max_seconds <= self.fresh_max_seconds:
+            raise ValueError("stale_max_seconds must exceed fresh_max_seconds")
+        return self
 
     @classmethod
     def load(cls):

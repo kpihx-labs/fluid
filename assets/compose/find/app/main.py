@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -18,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 
 from app.auth import COOKIE, digest, password_parts, verify_password
+from app.command_bus import CommandBus
 from app.db import Database, event
 from app.geo import Resolver
 from app.models import Login
@@ -111,6 +113,8 @@ def create_app(settings=None, *, transport=None, ip_lookup=None):
             ) as http:
                 app.state.db = db
                 app.state.settings = config
+                app.state.carrier_host = config.carrier_host.strip() or socket.gethostname()
+                app.state.command_bus = CommandBus()
                 app.state.resolver = Resolver(config, http, lookup)
                 app.state.credential_version = digest(f"{config.admin_username}\0{config.admin_password_hash}")
                 app.state.login_slot = threading.Lock()

@@ -2,10 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, closing
+import asyncio
 import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -22,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parents[2] / "src"))
 
 from app.auth import COOKIE, digest, hash_password  # noqa: E402
+from app.command_bus import CommandBus  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.settings import Settings  # noqa: E402
 from fluid.replication.sqlite_archive import COPY_AND_TAR  # noqa: E402
@@ -47,6 +50,7 @@ def factory(tmp_path, password_hash):
             "admin_username": USER if configured else "",
             "admin_password_hash": password_hash if configured else "",
             "lockout_attempts": 2,
+            "beacondb_enabled": False,
             **options,
         })
         app = create_app(settings, transport=transport, ip_lookup=ip_lookup)
@@ -193,6 +197,158 @@ def test_native_history_dedup_validation_and_fix_age(factory):
         assert state["lat"] == FIX["lat"] and state["battery_pct"] == 71
         result = admin.call("GET", f"devices/{device}/history?hours=24")
         assert [row["lat"] for row in result] == [8, FIX["lat"]]
+
+
+def test_configurable_freshness_and_carrier(factory, monkeypatch):
+    monkeypatch.setenv("FIND_FRESH_MAX_SECONDS", "60")
+    monkeypatch.setenv("FIND_STALE_MAX_SECONDS", "200")
+    monkeypatch.setenv("FIND_CARRIER_HOST", "test-carrier")
+    with factory() as client:
+        admin = Admin(client)
+        assert admin.call("GET", "meta") == {
+            "freshness_thresholds": {"fresh_max_seconds": 60, "stale_max_seconds": 200},
+            "carrier_host": "test-carrier",
+        }
+        device, token = admin.enroll()
+        path = f"devices/{device}"
+        assert admin.call("GET", path)["freshness"] == "unknown"
+        now = time.time()
+        checkin(client, token, FIX | {"ts": now - 240})
+        checkin(client, token, {"ts": now - 120})
+        state = admin.call("GET", path)
+        assert (state["freshness"], state["fix_freshness"]) == ("stale", "old")
+        checkin(client, token, FIX | {"ts": now - 10})
+        state = admin.state(device)
+        assert (state["freshness"], state["fix_freshness"]) == ("fresh", "fresh")
+
+
+def test_carrier_falls_back_to_hostname(factory, monkeypatch):
+    monkeypatch.setattr("app.main.socket.gethostname", lambda: "local-carrier")
+    with factory(carrier_host="") as client:
+        assert Admin(client).call("GET", "meta")["carrier_host"] == "local-carrier"
+
+
+@pytest.mark.parametrize(("category", "fmd", "expected"), [
+    ("laptop", True, ["ring_native", "locate", "lost_mode", "lock_notice"]),
+    ("desktop", False, ["ring_native", "locate", "lost_mode", "lock_notice"]),
+    ("workstation", False, ["ring_native", "locate", "lost_mode", "lock_notice"]),
+    ("phone", False, ["ring_native", "locate", "lost_mode", "lock_notice"]),
+    ("phone", True, ["ring_fmd", "locate_fmd", "lost_mode", "lock_notice"]),
+    ("tablet", True, ["ring_fmd", "locate_fmd", "lost_mode", "lock_notice"]),
+    ("server", True, ["locate", "lost_mode", "lock_notice"]),
+    ("router", False, ["locate", "lost_mode", "lock_notice"]),
+    ("iot", False, ["locate", "lost_mode", "lock_notice"]),
+    ("tracker", True, ["locate"]),
+    ("tag", False, ["locate"]),
+    ("ble_tag", False, ["locate"]),
+    ("fmdn_tag", False, ["locate"]),
+])
+def test_device_capabilities(factory, category, fmd, expected):
+    with factory(fmd_upstream=ORIGIN if fmd else "") as client:
+        admin = Admin(client)
+        device = admin.device(category)
+        state = admin.state(device)
+        assert state["capabilities"] == expected
+        assert state["live_connected"] is False
+
+
+def test_command_bus_wakes_subscribers():
+    async def exercise():
+        bus = CommandBus()
+        command = {"id": "test-command", "type": "locate_now"}
+        with bus.subscribe("target") as queue, bus.subscribe("other") as other:
+            with bus.subscribe("target") as second:
+                waiting = asyncio.create_task(queue.get())
+                await asyncio.sleep(0)
+                assert bus.is_connected("target")
+                bus.publish("target", command)
+                assert await asyncio.wait_for(waiting, 0.5) == command
+                assert second.get_nowait() == command
+                assert other.empty()
+            assert bus.is_connected("target")
+        assert not bus.is_connected("target")
+
+    asyncio.run(exercise())
+
+
+def test_linux_agent_reads_client_env_and_command_events(tmp_path, monkeypatch):
+    config = tmp_path / "client.env"
+    config.write_text(
+        f"export FIND_URL='{ORIGIN}/'\nFIND_TOKEN='find_{'Z' * 43}'\n"
+        "FIND_HEARTBEAT_S=30 # seconds\nFIND_FULL_CHECKIN_S=90\n"
+    )
+    monkeypatch.setenv("FIND_CLIENT_ENV", str(config))
+    agent = runpy.run_path(str(ROOT / "clients/find-agent.py"))
+    endpoint, token, heartbeat, full_interval, env = agent["load_config"]()
+    assert endpoint.hostname == httpx.URL(ORIGIN).host
+    assert token == env["FIND_TOKEN"]
+    assert (heartbeat, full_interval) == (30, 90)
+    stream = io.BytesIO(
+        b": connected\n\n: keepalive\n\nevent: command\r\ndata: {\r\n"
+        b'data: "type":"locate_now"}\r\n\r\n'
+        b'event: command\ndata: {"type":"ring"}\n\n'
+    )
+    assert list(agent["command_events"](stream)) == ["locate_now", "ring"]
+
+
+def test_authenticated_device_stream_replays_delivers_and_disconnects(factory, monkeypatch):
+    monkeypatch.setattr("app.routes.STREAM_KEEPALIVE", 0.1)
+    with factory(fmd_upstream=ORIGIN) as client:
+        admin = Admin(client)
+        device, token = admin.enroll("phone")
+        connector = admin.token(admin.connector(device, "fmd"), connector=True)
+        stream_path = "/api/device/stream"
+        assert client.get(stream_path).status_code == 401
+        assert client.get(stream_path, headers=bearer(connector)).status_code == 403
+        command_path = f"devices/{device}/command"
+        backlog = admin.call("POST", command_path, {"type": "locate_now"}, 201)
+        messages, disconnected = asyncio.Queue(), asyncio.Event()
+        scope = {
+            "type": "http", "asgi": {"spec_version": "2.3"}, "method": "GET",
+            "path": stream_path, "query_string": b"", "headers": [
+                (b"authorization", bearer(token)["Authorization"].encode()),
+            ],
+        }
+
+        async def receive():
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def next_message():
+            return await asyncio.wait_for(messages.get(), 0.9)
+
+        def next_chunk():
+            return client.portal.call(next_message)["body"]
+
+        def event_body(chunk):
+            assert chunk.startswith(b"event: command\ndata: ")
+            assert chunk.endswith(b"\n\n")
+            return json.loads(chunk.splitlines()[1].removeprefix(b"data: "))
+
+        stream = client.portal.start_task_soon(client.app, scope, receive, messages.put)
+        try:
+            started = client.portal.call(next_message)
+            assert started["status"] == 200
+            assert (b"content-type", b"text/event-stream; charset=utf-8") in started["headers"]
+            assert event_body(next_chunk()) == backlog
+            state = admin.call("GET", f"devices/{device}")
+            assert state["live_connected"] is True
+            assert state["capabilities"] == ["ring_fmd", "locate_fmd", "lost_mode", "lock_notice", "ring_native"]
+            assert admin.state(device)["live_connected"] is True
+            assert next_chunk() == b": keepalive\n\n"
+            sent_at = time.monotonic()
+            live = admin.call("POST", command_path, {"type": "ring", "payload": {"duration_s": 15}}, 201)
+            chunk = next_chunk()
+            while chunk == b": keepalive\n\n" and time.monotonic() - sent_at < 1:
+                chunk = next_chunk()
+            assert event_body(chunk) == live
+            assert time.monotonic() - sent_at < 1
+        finally:
+            client.portal.call(disconnected.set)
+            stream.result(timeout=2)
+        assert admin.state(device)["live_connected"] is False
+        assert "ring_native" not in admin.state(device)["capabilities"]
+        assert client.get("/api/v1/commands/next", headers=bearer(token)).json()["id"] == backlog["id"]
 
 
 def test_beacondb_minimal_payload_priority_and_timeout_fallback(factory):
@@ -457,8 +613,11 @@ print(200, end="")
     commands = {
         "nmcli": '''
 case "$*" in
-    *ACTIVE,SSID*) printf 'yes:example-network\\n' ;;
-    *BSSID,SIGNAL*) printf '02:00:00:00:00:01:74\\n' ;;
+    *ACTIVE,SSID*) printf 'yes:%s\\n' "$COLLECTOR_TEST_SSID" ;;
+    *BSSID,SIGNAL*)
+        printf 'scan\\n' >> "$FIND_STATE_DIR/scan-log"
+        printf '02:00:00:00:00:01:74\\n'
+        ;;
     *TYPE,STATE*) printf 'wifi:connected\\n' ;;
 esac
 ''',
@@ -474,6 +633,7 @@ esac
         "PATH": f"{fake}:{os.environ['PATH']}", "FIND_URL": ORIGIN, "FIND_TOKEN": "find_" + "Z" * 43,
         "FIND_STATE_DIR": str(tmp_path / "state"), "FIND_CLIENT_ENV": str(tmp_path / "missing"),
         "COLLECTOR_TEST_EVENTS": str(events),
+        "COLLECTOR_TEST_SSID": "example-network",
     }
     result = subprocess.run(
         ["bash", str(ROOT / "clients" / f"{client}-checkin.sh")],
@@ -490,3 +650,33 @@ esac
         assert telemetry["derp_region"] == "fra" and telemetry["network_type"] == "wifi"
     assert requests[2][0] == "/api/v1/checkin"
     assert requests[3][0].endswith("/ack") and requests[3][1]["status"] == "executed"
+    if client == "linux":
+        state = Path(env["FIND_STATE_DIR"])
+        scans = state / "scan-log"
+        assert scans.read_text().splitlines() == ["scan", "scan"]
+
+        def linux_checkin(*args, **overrides):
+            subprocess.run(
+                ["bash", str(ROOT / "clients/linux-checkin.sh"), *args],
+                env=env | {"FIND_LIGHTWEIGHT": "1"} | overrides,
+                check=True, capture_output=True, timeout=20,
+            )
+
+        linux_checkin()
+        requests = [json.loads(line) for line in events.read_text().splitlines()]
+        assert requests[-2][0] == "/api/v1/checkin"
+        assert requests[-2][1]["bssids"] == telemetry["bssids"]
+        assert len(scans.read_text().splitlines()) == 2
+        linux_checkin(COLLECTOR_TEST_SSID="changed-network")
+        assert len(scans.read_text().splitlines()) == 3
+        cached = state / "wifi.json"
+        cached.write_text(json.dumps(json.loads(cached.read_text()) | {"ts": 0}))
+        linux_checkin(COLLECTOR_TEST_SSID="changed-network")
+        assert len(scans.read_text().splitlines()) == 4
+        (state / "poll-seen").unlink()
+        events.write_text("")
+        linux_checkin("--wake", COLLECTOR_TEST_SSID="changed-network")
+        requests = [json.loads(line) for line in events.read_text().splitlines()]
+        assert [path for path, _ in requests[:2]] == ["/api/v1/commands/next", "/api/v1/checkin"]
+        assert requests[2][0].endswith("/ack")
+        assert len(scans.read_text().splitlines()) == 5

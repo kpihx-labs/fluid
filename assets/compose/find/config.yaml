@@ -3,9 +3,12 @@ lockout_enabled: true
 lockout_attempts: 5
 lockout_seconds: 300
 session_seconds: 43200
-beacondb_enabled: false
+beacondb_enabled: true
 beacondb_url: https://api.beacondb.net/v1/geolocate
 beacondb_timeout_s: 2
 mmdb_path: ""
 derp_enabled: true
 history_days: 90
+fresh_max_seconds: 1200
+stale_max_seconds: 7200
+carrier_host: ""
