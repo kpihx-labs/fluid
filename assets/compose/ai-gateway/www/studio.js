@@ -1166,17 +1166,28 @@ function buildVoice(app) {
     });
     clear(voiceSel);
     const groups = new Map();
-    for (const v of filtered) {
-      const id = String(v.id ?? v.value);
-      const loc = String(v.locale || id.split('-').slice(0, 2).join('-'));
-      const popFrEn = pop.has(id) && /^(fr|en)-/.test(id);
-      const groupName = popFrEn ? '★ Popular · FR / EN' : pop.has(id) ? 'Popular · other' : `Locale · ${loc}`;
-      if (!groups.has(groupName)) {
-        const og = el('optgroup', { label: groupName });
-        groups.set(groupName, og);
+    const group = (name) => {
+      if (!groups.has(name)) {
+        const og = el('optgroup', { label: name });
+        groups.set(name, og);
         voiceSel.append(og);
       }
-      groups.get(groupName).append(el('option', { value: id, text: String(v.label || id) }));
+      return groups.get(name);
+    };
+    const optFor = (v) => {
+      const id = String(v.id ?? v.value);
+      return el('option', { value: id, text: String(v.label || id) });
+    };
+    // Curated popular FR/EN first, then other popular, then all live locales.
+    const popFrEn = filtered.filter((v) => pop.has(String(v.id ?? v.value)) && /^(fr|en)-/.test(String(v.id ?? v.value)));
+    const popOther = filtered.filter((v) => pop.has(String(v.id ?? v.value)) && !/^(fr|en)-/.test(String(v.id ?? v.value)));
+    if (popFrEn.length) for (const v of popFrEn) group('★ Popular · FR / EN').append(optFor(v));
+    if (popOther.length) for (const v of popOther) group('Popular · other').append(optFor(v));
+    for (const v of filtered) {
+      const id = String(v.id ?? v.value);
+      if (pop.has(id)) continue;
+      const loc = String(v.locale || id.split('-').slice(0, 2).join('-'));
+      group(`Locale · ${loc}`).append(optFor(v));
     }
     if (!filtered.length) voiceSel.append(el('option', { value: '', text: 'no live voices match' }));
     voiceCount.textContent = `${filtered.length} / ${voices.length} live voices`;
@@ -2149,7 +2160,10 @@ class StudioApp {
 
   schemaFor(name, section) {
     const b = this.backend(name);
-    return (b.schema && b.schema[section]) || (b.options && b.options[section]) || {};
+    const schema = b.schema && b.schema[section];
+    const options = b.options && b.options[section];
+    if (schema && options) return { ...schema, ...options };
+    return schema || options || {};
   }
 
   optionsFor(name, section) {
