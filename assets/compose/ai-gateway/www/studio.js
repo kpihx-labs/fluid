@@ -535,12 +535,12 @@ async function copyText(text) {
 }
 
 function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
+  const url = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(blob) : '';
   const a = el('a', { href: url, download: filename });
-  document.body.append(a);
+  if (document.body) document.body.append(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  if (url) setTimeout(() => { if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url); }, 30000);
 }
 
 function badge(text, kind = '') {
@@ -2079,10 +2079,206 @@ function buildDocuments(app) {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     if (wakePoll) { const wake = wakePoll; wakePoll = null; wake(); }
   }
-  app.onCapabilityChange = () => { stopPolling(); };
+  app.onCapabilityChange = () => { stopPolling(); app.revokeKeyframeUrls?.(); };
 
   const pdfSchema = () => app.schemaFor('k-ais', 'pdf');
   const videoSchema = () => app.schemaFor('k-ais', 'video');
+
+  function keyframePathFor(jobId, kf) {
+    const url = kf && kf.url ? String(kf.url) : '';
+    if (url.startsWith('/k-ais/')) return url;
+    const base = `/k-ais/jobs/${encodeURIComponent(jobId)}/keyframes/`;
+    if (!url) return base + encodeURIComponent((kf && kf.filename) || '');
+    if (!url.includes('/')) return base + encodeURIComponent(url);
+    return `/k-ais${url.startsWith('/') ? url : '/' + url}`;
+  }
+
+  function createKeyframeUrl(blob) {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || !blob) return null;
+    try {
+      const url = URL.createObjectURL(blob);
+      (app.keyframeObjectUrls ||= []).push(url);
+      return url;
+    } catch (_) { return null; }
+  }
+
+  function openKeyframeLightbox(view, index) {
+    if (app.keyframeLightboxClose) {
+      try { app.keyframeLightboxClose(); } catch (_) { /* ignore */ }
+    }
+    let i = Math.max(0, Math.min(view.frames.length - 1, index));
+    let zoom = 1;
+    const overlay = el('div', { class: 'st-kf-lightbox', role: 'dialog', 'aria-modal': 'true' });
+    const counter = el('span', { class: 'st-kf-lb-counter st-mono' });
+    const img = el('img', { class: 'st-kf-lb-img', alt: '' });
+    const placeholder = el('div', { class: 'st-kf-lb-placeholder', text: '◫ Keyframe image unavailable' });
+    const stage = el('div', { class: 'st-kf-lb-stage' }, img, placeholder);
+    const caption = el('div', { class: 'st-kf-lb-caption' });
+    const ocrText = el('div', { class: 'st-kf-lb-ocr' });
+    const zoomBtn = button('1x', () => {
+      zoom = zoom === 1 ? 2 : 1;
+      img.className = `st-kf-lb-img${zoom === 2 ? ' zoom-2' : ''}`;
+      stage.className = `st-kf-lb-stage${zoom === 2 ? ' zoomed' : ''}`;
+      zoomBtn.textContent = `${zoom}x`;
+    }, 'sm');
+    const downloadBtn = button('↓ Download PNG', () => {
+      const frame = view.frames[i];
+      if (frame && frame.blob) downloadBlob(frame.blob, frame.kf.filename || `keyframe_${String(frame.index).padStart(4, '0')}.png`);
+      else toast('Keyframe image unavailable', 'err');
+    }, 'sm primary');
+    const closeBtn = button('✕ Close', () => close(), 'sm');
+
+    const onKey = (ev) => {
+      const k = ev && ev.key;
+      if (k === 'Escape') close();
+      else if (k === 'ArrowLeft') show(i - 1);
+      else if (k === 'ArrowRight') show(i + 1);
+    };
+    function close() {
+      if (app.keyframeLightboxClose === close) app.keyframeLightboxClose = null;
+      if (document.removeEventListener) document.removeEventListener('keydown', onKey);
+      overlay.remove();
+    }
+    function show(next) {
+      i = Math.max(0, Math.min(view.frames.length - 1, next));
+      const frame = view.frames[i];
+      if (!frame) return;
+      view.index = i;
+      zoom = 1;
+      counter.textContent = `${i + 1} / ${view.frames.length}`;
+      caption.textContent = `#${frame.index} · ${frame.kf.filename || `keyframe_${String(frame.index).padStart(4, '0')}.png`}`;
+      ocrText.textContent = String(frame.kf.ocr_text || '').trim() || 'No text detected in this frame';
+      img.className = 'st-kf-lb-img';
+      stage.className = 'st-kf-lb-stage';
+      zoomBtn.textContent = '1x';
+      img.style.display = frame.url ? '' : 'none';
+      placeholder.style.display = frame.url ? 'none' : '';
+      img.alt = `Keyframe #${frame.index}`;
+      if (frame.url) { img.setAttribute('src', frame.url); img.src = frame.url; }
+      else img.removeAttribute?.('src');
+    }
+
+    overlay.append(
+      el('div', { class: 'st-kf-lb-bar' },
+        el('div', { class: 'st-kf-lb-nav' }, counter, button('← Prev', () => show(i - 1), 'sm'), button('Next →', () => show(i + 1), 'sm'), zoomBtn),
+        el('div', { class: 'st-btn-row' }, downloadBtn, closeBtn)
+      ),
+      stage,
+      el('div', { class: 'st-kf-lb-foot' }, caption, ocrText)
+    );
+    overlay.addEventListener('click', (ev) => { if (ev && ev.target === overlay) close(); });
+    app.keyframeLightboxClose = close;
+    if (document.addEventListener) document.addEventListener('keydown', onKey);
+    if (document.body) document.body.append(overlay);
+    show(i);
+  }
+
+  async function renderKeyframeDigest(resHost, jobId, job, result, md, zipBlob, meta) {
+    const kfs = (Array.isArray(result.keyframes) ? result.keyframes : []).filter((k) => k && typeof k === 'object');
+    const asrEngine = result.asr_engine || job.asr_engine || asrEngineSel.value || 'auto';
+    const loading = el('div', { class: 'st-card st-kf-loading' },
+      el('div', { class: 'st-inline' }, badge('LOADING', 'accent'), el('span', { class: 'st-hint', text: `Rendering ${kfs.length} keyframes…` }))
+    );
+    resHost.append(
+      el('div', { class: 'st-result-bar st-kf-bar' },
+        badge('COMPLETED', 'ok'),
+        badge(`${kfs.length} KEYFRAMES`, 'violet'),
+        badge(`ASR ${asrEngine}`, 'accent'),
+        badge(`${meta.latencyMs} ms submit`, 'accent'),
+        button('↓ Download keyframes ZIP', () => downloadBlob(zipBlob, `${jobId}-keyframes.zip`), 'sm primary'),
+        copyButton(() => md, 'Copy Markdown')
+      ),
+      loading
+    );
+
+    const fetched = await Promise.allSettled(kfs.map(async (kf) => {
+      const r = await app.rawFetch({ method: 'GET', path: keyframePathFor(jobId, kf), expectBinary: true });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const ct = r.contentType || (r.headers && r.headers['content-type']) || '';
+      const type = /^image\//i.test(ct) ? ct : 'image/png';
+      const blob = r.blob && /^image\//i.test(r.blob.type || '') ? r.blob : new Blob([r.blob || r.buffer], { type });
+      return { blob, url: createKeyframeUrl(blob) };
+    }));
+    if (pollCancelled) return;
+    if (loading.parentNode) loading.parentNode.removeChild(loading);
+    else loading.remove?.();
+
+    const frames = [];
+    const blobs = [];
+    const urls = [];
+    kfs.forEach((kf, i) => {
+      const got = fetched[i].status === 'fulfilled' ? fetched[i].value : {};
+      if (got.url) urls.push(got.url);
+      blobs.push(got.blob || null);
+      frames.push({ kf, blob: got.blob || null, url: got.url || null, index: i + 1 });
+    });
+    const view = { frames, blobs, urls, index: 0 };
+    const strip = el('div', { class: 'st-kf-strip' });
+    const cardsHost = el('div', { class: 'st-kf-cards' });
+    const thumbs = [];
+    const cards = [];
+    const setActive = (idx) => {
+      view.index = idx;
+      thumbs.forEach((t, i) => { t.className = `st-kf-thumb${i === idx ? ' active' : ''}`; });
+      cards.forEach((c, i) => { c.className = `st-kf-card${i === idx ? ' active' : ''}`; });
+      cards[idx]?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    };
+
+    frames.forEach((frame, idx) => {
+      const n = frame.index;
+      const filename = frame.kf.filename || `keyframe_${String(n).padStart(4, '0')}.png`;
+      const thumbImg = el('img', { class: 'st-kf-thumb-img', alt: `Frame #${n}` });
+      if (frame.url) { thumbImg.setAttribute('src', frame.url); thumbImg.src = frame.url; }
+      const thumb = el('button', { type: 'button', class: `st-kf-thumb${idx === 0 ? ' active' : ''}`, onclick: () => setActive(idx) },
+        frame.url ? thumbImg : el('span', { class: 'st-kf-placeholder', text: '◫' }),
+        el('span', { class: 'st-kf-thumb-label st-mono', text: `#${n}` })
+      );
+      thumbs.push(thumb);
+      strip.append(thumb);
+
+      const img = el('img', { class: 'st-kf-img', alt: `Keyframe #${n}`, loading: 'lazy' });
+      if (frame.url) { img.setAttribute('src', frame.url); img.src = frame.url; }
+      const mediaBtn = el('button', { type: 'button', class: 'st-kf-media', 'aria-label': `Open keyframe #${n} fullscreen`, onclick: () => openKeyframeLightbox(view, idx) },
+        frame.url ? img : el('span', { class: 'st-kf-placeholder', text: '◫ Keyframe image unavailable' }),
+        frame.url ? el('span', { class: 'st-kf-expand', text: '⤢' }) : null
+      );
+      const size = frame.kf.size_bytes != null ? formatBytes(frame.kf.size_bytes) : (frame.blob ? formatBytes(frame.blob.size) : '');
+      const metaText = `#${n} · ${filename}${size ? ` · ${size}` : ''}`;
+      const ocr = String(frame.kf.ocr_text || '').trim();
+      const card = el('article', { class: `st-kf-card${idx === 0 ? ' active' : ''}` },
+        el('div', { class: 'st-kf-card-media' },
+          mediaBtn,
+          el('div', { class: 'st-kf-meta' },
+            el('span', { class: 'st-kf-meta-text', text: metaText }),
+            button('↓ PNG', () => {
+              if (frame.blob) downloadBlob(frame.blob, filename);
+              else toast('Keyframe image unavailable', 'err');
+            }, 'sm')
+          )
+        ),
+        el('div', { class: 'st-kf-card-ocr' },
+          el('div', { class: 'st-kf-ocr-title', text: `OCR · FRAME #${n}` }),
+          ocr ? el('div', { class: 'st-kf-ocr-text', text: ocr }) : el('div', { class: 'st-hint', text: 'No text detected in this frame' })
+        )
+      );
+      cards.push(card);
+      cardsHost.append(card);
+    });
+
+    resHost.append(
+      strip, cardsHost,
+      el('div', { class: 'st-card st-kf-transcript' },
+        el('div', { class: 'st-card-head' },
+          el('span', { class: 'st-card-title', text: 'ASR transcript' }),
+          copyButton(() => result.transcript || md, 'Copy transcript')
+        ),
+        result.transcript ? el('div', { class: 'st-kf-transcript-text', text: result.transcript }) : el('div', { class: 'st-hint', text: 'No transcript returned.' })
+      ),
+      md ? el('div', { class: 'st-card' }, el('div', { class: 'st-card-title', text: 'Digest Markdown' }), markdown(md))
+        : el('div', { class: 'st-card' }, el('div', { class: 'st-hint', text: 'No markdown digest returned.' })),
+      el('details', { class: 'st-think' }, el('summary', { text: 'Raw Markdown' }), el('pre', { class: 'st-pre', text: md || 'No markdown digest returned.' }))
+    );
+  }
 
   function renderGuide() {
     clear(guideHost);
@@ -2313,7 +2509,12 @@ function buildDocuments(app) {
         const zipRes = await app.rawFetch({ method: 'GET', path: zipPath, expectBinary: true });
         if (pollCancelled) return;
         const zipBlob = zipRes.blob || new Blob([zipRes.buffer]);
+        app.revokeKeyframeUrls?.();
         clear(resHost);
+        if (Array.isArray(result.keyframes) && result.keyframes.length) {
+          await renderKeyframeDigest(resHost, jobId, job, result, md, zipBlob, meta);
+          return;
+        }
         resHost.append(
           el('div', { class: 'st-result-bar' },
             badge('COMPLETED', 'ok'), badge(`${meta.latencyMs} ms submit`, 'accent'),
@@ -3034,7 +3235,22 @@ class StudioApp {
     this.rawEditing = false;
     this.lastResponse = null;
     this.resultHost = null;
+    this.keyframeObjectUrls = [];
+    this.keyframeLightboxClose = null;
     this.el = el;
+  }
+
+  revokeKeyframeUrls() {
+    if (this.keyframeLightboxClose) {
+      try { this.keyframeLightboxClose(); } catch (_) { /* ignore */ }
+      this.keyframeLightboxClose = null;
+    }
+    for (const url of this.keyframeObjectUrls || []) {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+      }
+    }
+    this.keyframeObjectUrls = [];
   }
 
   backend(name) {
@@ -3437,6 +3653,7 @@ class StudioApp {
       try { this.onCapabilityChange(); } catch (_) { /* ignore */ }
     }
     this.onCapabilityChange = null;
+    this.revokeKeyframeUrls();
     const old = this.shell.querySelector('.st-human');
     const meta = this.currentMeta();
     this.resultHost = el('div', { class: 'st-result' });
@@ -3615,8 +3832,8 @@ class StudioApp {
     const headers = {};
     resp.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
     const ct = headers['content-type'] || '';
-    const isEventStream = ct.includes('text/event-stream');
-    const isBinary = /^image\/|^audio\/|^application\/(zip|octet-stream|pdf)/i.test(ct);
+    const isEventStream = !preview.expectBinary && ct.includes('text/event-stream');
+    const isBinary = !!preview.expectBinary || /^image\/|^audio\/|^application\/(zip|octet-stream|pdf)/i.test(ct);
     let text = '', blob = null, buffer = null, json = null;
 
     if (isEventStream || (onChunk && resp.body && !isBinary)) {
@@ -3662,6 +3879,7 @@ class StudioApp {
   }
 
   renderCancelled() {
+    this.revokeKeyframeUrls();
     const host = this.resultHost;
     if (host) {
       clear(host);
@@ -3716,6 +3934,7 @@ class StudioApp {
   }
 
   async run(previewOverride = null) {
+    this.revokeKeyframeUrls?.();
     const inst = this.instances[this.state.capability];
     const preview = previewOverride || this.currentPreview();
     // Raw Editor executions carry their own preview and must never be blocked by

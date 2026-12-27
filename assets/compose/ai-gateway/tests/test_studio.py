@@ -290,10 +290,13 @@ const adminControlFields = new Function('return ' + control[1])();
 const adminEnvelopeFields = new Function('return ' + envelope[1])();
 const body = src.slice(start + header.length, end).replace(/\n  \}\s*$/, '');
 const buildFetch = new Function('ADMIN_CONTROL_FIELDS', 'ADMIN_ENVELOPE_FIELDS', 'preview', body);
-const file = new File([new Uint8Array([82, 73, 70, 70, 45, 102, 97, 107, 101])],
-                      process.argv[2], { type: process.argv[3] });
+const reqMethod = process.argv[8] || 'POST';
+const file = reqMethod === 'POST'
+  ? new File([new Uint8Array([82, 73, 70, 70, 45, 102, 97, 107, 101])],
+             process.argv[2], { type: process.argv[3] })
+  : undefined;
 const preview = {
-  method: 'POST',
+  method: reqMethod,
   path: process.argv[4],
   formData: JSON.parse(process.argv[5] || '{}'),
   file,
@@ -309,23 +312,26 @@ const ctx = {
 };
 const out = buildFetch.call(ctx, adminControlFields, adminEnvelopeFields, preview);
 const entries = [];
-for (const [key, val] of out.init.body.entries()) {
-  entries.push(typeof val === 'string'
-    ? [key, val]
-    : [key, { filename: val.name, type: val.type, size: val.size }]);
+if (out.init.body && typeof out.init.body.entries === 'function') {
+  for (const [key, val] of out.init.body.entries()) {
+    entries.push(typeof val === 'string'
+      ? [key, val]
+      : [key, { filename: val.name, type: val.type, size: val.size }]);
+  }
 }
 console.log(JSON.stringify({
   url: out.url, method: out.init.method, sim: out.sim, envelope: out.envelope,
   headers: out.init.headers, credentials: out.init.credentials, entries,
+  body: typeof out.init.body === 'string' ? out.init.body : null,
 }));
 """
 
 
-def _node_build_fetch(preview_path, filename, mime, form_data=None, headers=None, mode="admin"):
+def _node_build_fetch(preview_path, filename, mime, form_data=None, headers=None, mode="admin", method=None):
     cmd = [
         "node", "-e", _BUILD_FETCH_HARNESS, "--",
         str(ROOT / "www" / "studio.js"), filename, mime, preview_path,
-        json.dumps(form_data or {}), json.dumps(headers or {}), mode,
+        json.dumps(form_data or {}), json.dumps(headers or {}), mode, method or "POST",
     ]
     out = subprocess.run(cmd, capture_output=True, text=True, check=True)
     result = json.loads(out.stdout)
@@ -500,6 +506,98 @@ def test_studio_execute_multipart_js_envelope_roundtrip(monkeypatch):
             assert 'name="lang"' in raw and "eng" in raw
             assert 'name="form_data"' not in raw
             assert 'name="path"' not in raw and 'name="method"' not in raw
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_studio_execute_binary_png_keyframe_roundtrip(monkeypatch):
+    """Binary image/png keyframe GET streams raw bytes without JSON decoding."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import struct
+    import threading
+    import zlib
+
+    def png_chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + png_chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
+        + png_chunk(b"IEND", b"")
+    )
+    seen: list[tuple[str, str, str]] = []
+
+    class EchoKeyframe(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            seen.append((self.command, self.path, self.headers.get("Accept", "")))
+            body = png_bytes if re.fullmatch(
+                r"/jobs/[A-Za-z0-9_-]+/keyframes/keyframe_\d+\.png", self.path
+            ) else b'{"detail":"not found"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png" if body == png_bytes else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), EchoKeyframe)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    echo = f"http://127.0.0.1:{srv.server_port}"
+    studio_path = "/k-ais/jobs/job-123/keyframes/keyframe_0001.png"
+    upstream_path = "/jobs/job-123/keyframes/keyframe_0001.png"
+    try:
+        app = _isolated_app(
+            Path(tempfile.mkdtemp()), monkeypatch, echo,
+            db_name="studio-png.db", K_AIS_ENABLED="true", K_AIS_UPSTREAM_URL=echo,
+        )
+        with TestClient(app, base_url="https://testserver") as c:
+            h = login(c)
+            r = c.post(STUDIO_EXECUTE, json={
+                "method": "GET", "path": studio_path, "headers": {},
+            }, headers=h)
+            assert r.status_code == 200, r.text
+            assert r.headers["content-type"].startswith("image/png")
+            assert r.content == png_bytes
+            assert r.headers["x-studio-backend"] == "k-ais"
+            assert r.headers["x-studio-upstream"]
+            assert float(r.headers["x-studio-latency-ms"]) >= 0
+            assert seen == [("GET", upstream_path, "*/*")]
+
+            # Exact bodyless GET Admin Execute envelope from real buildFetch().
+            admin, _, _ = _node_build_fetch(studio_path, "unused.png", "image/png", method="GET")
+            assert admin["url"] == STUDIO_EXECUTE
+            assert admin["method"] == "POST"
+            assert admin["envelope"] is True and admin["sim"] is False
+            assert admin["headers"]["Content-Type"] == "application/json"
+            assert json.loads(admin["body"]) == {"method": "GET", "path": studio_path, "headers": {}}
+            env_headers = {k: v for k, v in admin["headers"].items() if k.lower() != "x-csrf-token"}
+            r2 = c.post(admin["url"], content=admin["body"], headers={**h, **env_headers})
+            assert r2.status_code == 200, r2.text
+            assert r2.headers["content-type"].startswith("image/png")
+            assert r2.content == png_bytes
+            assert r2.headers["x-studio-backend"] == "k-ais"
+            assert r2.headers["x-studio-upstream"]
+            assert float(r2.headers["x-studio-latency-ms"]) >= 0
+            assert seen[-1] == ("GET", upstream_path, "*/*")
+
+            # Standalone / Bearer-token mode targets the backend path directly.
+            sim, _, _ = _node_build_fetch(studio_path, "unused.png", "image/png", method="GET", mode="sim")
+            assert sim["url"] == studio_path
+            assert sim["method"] == "GET"
+            assert sim["sim"] is True and sim["envelope"] is False
+            assert sim["headers"]["Authorization"] == "Bearer sk-ai-test-token"
+            assert "X-CSRF-Token" not in sim["headers"]
+            tok = create_token(c, h, create_user(c, h, "png-viewer")["id"])
+            direct = c.get(sim["url"], headers=auth_header(tok["token"]))
+            assert direct.status_code == 200, direct.text
+            assert direct.headers["content-type"].startswith("image/png")
+            assert direct.content == png_bytes
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1478,7 +1576,7 @@ const ctx = {
     return { status: 200, ok: true, text: 'ok', headers: {}, meta: { status: 200, ok: true, latencyMs: 1 } };
   },
   renderResponseInspector() {}, refreshInspector() {},
-  updateStopUI() {}, renderCancelled() {},
+  revokeKeyframeUrls() {}, updateStopUI() {}, renderCancelled() {},
   abort: null, cancelled: false, runBtn: null, resultHost: null,
 };
 const invoke = async (inst, override = null) => {
@@ -2853,4 +2951,466 @@ def test_studio_js_video_digest_asr_engine_wiring():
     assert video["preview"]["path"] == "/k-ais/video/digest"
     assert video["preview"]["formData"]["asr_engine"] == "hex"
     assert video["preview"]["formData"]["sampling_mode"] == "fixed"
+
+
+# -------------------------- Video Digest keyframe viewer (Node)
+
+# Executes the REAL shipped StudioApp class from www/studio.js against a minimal
+# DOM + fetch shim to verify that completed keyframe jobs are fetched through
+# rawFetch/buildFetch (Admin Execute and Bearer token modes), rendered as blob:
+# filmstrip + OCR cards + lightbox, and cleaned up (object URL revocation).
+_NODE_KEYFRAME_HARNESS = r"""
+const fs = require('fs');
+(async () => {
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const realSetTimeout = global.setTimeout;
+// pollJob waits 1500ms per poll; keep the harness fast without changing behavior.
+global.setTimeout = (fn) => realSetTimeout(fn, 0);
+
+class FakeNode {
+  constructor(tag = 'div') {
+    this.tagName = String(tag).toUpperCase();
+    this.nodeType = 1;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.attributes = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.placeholder = '';
+    this.checked = false;
+    this.disabled = false;
+    this.files = null;
+    this.style = { setProperty(k, v) { this[k] = v; } };
+    const classes = new Set();
+    this.classList = {
+      add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => {
+        const on = force === undefined ? !classes.has(c) : !!force;
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    };
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get selectedOptions() { return [{ title: '' }]; }
+  setAttribute(k, v) {
+    const s = String(v);
+    this.attributes[k] = s;
+    if (['value', 'placeholder', 'min', 'max', 'title', 'type', 'accept', 'src', 'rows'].includes(k)) this[k] = s;
+  }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  append(...items) {
+    for (const it of items.flat(Infinity)) {
+      if (it === null || it === undefined || it === false) continue;
+      const n = (it && typeof it === 'object' && it.nodeType)
+        ? it : { nodeType: 3, textContent: String(it), parentNode: this };
+      n.parentNode = this;
+      this.childNodes.push(n);
+    }
+  }
+  removeChild(n) {
+    const i = this.childNodes.indexOf(n);
+    if (i >= 0) this.childNodes.splice(i, 1);
+    n.parentNode = null;
+    return n;
+  }
+  replaceChild(n, old) {
+    const i = this.childNodes.indexOf(old);
+    if (i < 0) return this.append(n);
+    this.childNodes[i] = n; n.parentNode = this; old.parentNode = null;
+    return old;
+  }
+  replaceWith(n) { if (this.parentNode) this.parentNode.replaceChild(n, this); }
+  replaceChildren(...items) { this.childNodes = []; this.append(...items); }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
+  dispatch(t, ev = {}) {
+    for (const f of (this.listeners[t] || [])) f({ preventDefault() {}, target: this, ...ev });
+  }
+  getContext() {
+    return { clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+             getByteTimeDomainData(a) { a.fill(128); } };
+  }
+  click() { this.dispatch('click'); }
+  getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  walk(out = []) { out.push(this); for (const c of this.childNodes) if (c && c.nodeType === 1) c.walk(out); return out; }
+  querySelectorAll(sel) {
+    const parts = sel.split(',').map((s) => s.trim());
+    return this.walk().filter((n) => n !== this && parts.some((p) => {
+      const cls = p.startsWith('.') ? p.slice(1) : null;
+      return (cls && (n.className || '').split(/\s+/).includes(cls)) || n.tagName === p.toUpperCase();
+    }));
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  get text() {
+    return this.textContent || (this.childNodes || []).map(
+      (c) => c && c.nodeType === 1 ? c.text : String((c && c.textContent) || '')
+    ).join('');
+  }
+}
+class FakeInput extends FakeNode {}
+class FakeSelect extends FakeNode {}
+class FakeTextArea extends FakeNode {}
+
+const docListeners = {};
+const document = {
+  _roots: [],
+  createElement(tag) {
+    const t = String(tag).toLowerCase();
+    if (t === 'input') return new FakeInput(t);
+    if (t === 'select') return new FakeSelect(t);
+    if (t === 'textarea') return new FakeTextArea(t);
+    return new FakeNode(t);
+  },
+  createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+  getElementById() { return null; },
+  querySelectorAll(sel) { return this._roots.flatMap((r) => r.querySelectorAll(sel)); },
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+  documentElement: { style: { setProperty(k, v) { this[k] = v; } } },
+  addEventListener(t, f) { (docListeners[t] ||= []).push(f); },
+  removeEventListener(t, f) {
+    const list = docListeners[t] || [];
+    const i = list.indexOf(f);
+    if (i >= 0) list.splice(i, 1);
+  },
+  dispatch(t, ev = {}) {
+    for (const f of [...(docListeners[t] || [])]) f({ preventDefault() {}, ...ev });
+  },
+  body: null,
+};
+document.body = new FakeNode('body');
+document._roots.push(document.body);
+const window = { innerWidth: 1400, addEventListener() {} };
+const location = { origin: 'https://studio.test' };
+const navigator = {};
+const sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+const createdUrls = [];
+const revokedUrls = [];
+const URLStub = {
+  createObjectURL() { const u = `blob:test-${createdUrls.length + 1}`; createdUrls.push(u); return u; },
+  revokeObjectURL(u) { revokedUrls.push(u); },
+};
+
+const clean = src.replace(/\nconst standaloneRoot = document\.getElementById\('studio-root'\);[\s\S]*$/, '\n')
+                .replace(/^export /gm, '');
+const mod = new Function(
+  'document', 'window', 'location', 'navigator', 'sessionStorage', 'URL',
+  'Node', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
+  'MediaRecorder', 'requestAnimationFrame', 'cancelAnimationFrame',
+  clean + '\nreturn { BUILDERS, CAP_META, StudioApp };',
+)(document, window, location, navigator, sessionStorage, URLStub,
+  FakeNode, FakeInput, FakeSelect, FakeTextArea, undefined, () => 1, () => {});
+
+const g = (tag) => ({ summary: `LIVE ${tag}`, when_to_use: 'w', limitations: 'l', speed_hint: 's', tips: ['t'] });
+const kSchema = Object.fromEntries(['stt', 'tts', 'ocr', 'image', 'detect', 'pdf', 'video', 'nobg']
+  .map((s) => [s, { guidance: g(s) }]));
+kSchema.stt = { ...kSchema.stt, engines: ['hex'], models: [{ id: 'orukeet', label: 'Orukeet' }],
+                default_model: 'orukeet', languages: ['auto', 'en', 'fr'] };
+kSchema.pdf = { ...kSchema.pdf, extract_modes: ['fast', 'ocr', 'rich'] };
+kSchema.video = { ...kSchema.video, asr_engines: ['auto', 'hex', 'docling_whisper'],
+                  default_asr_engine: 'hex', asr_models: ['whisper_turbo'], default_asr_model: 'whisper_turbo',
+                  sampling_modes: ['scene', 'fixed'], ocr_keyframes: true };
+const schema = {
+  backends: {
+    'k-ais': { enabled: true, status: 'up', schema: kSchema, options: {},
+               tools: { stt: { hex: { available: true } }, ocr: { tesseract: { available: true } } } },
+    web: { enabled: true, status: 'up', schema: { search: { fields: {} } }, options: {} },
+  },
+};
+
+const hasClass = (n, c) => typeof n.className === 'string' && n.className.split(/\s+/).includes(c);
+const subButton = (root, t) => root.walk().find((n) => hasClass(n, 'st-subtab') && n.text === t);
+const byText = (root, t) => root.walk().find((n) => n.tagName === 'BUTTON' && n.text === t);
+const settle = () => new Promise((r) => realSetTimeout(r, 40));
+
+function okResponse(payload, init = {}) {
+  const body = JSON.stringify(payload);
+  return Promise.resolve({
+    ok: true, status: 200, statusText: 'OK',
+    headers: { forEach(fn) { fn('application/json', 'content-type'); } },
+    text: async () => body, json: async () => payload,
+    ...init,
+  });
+}
+function binaryResponse(contentType) {
+  const data = new TextEncoder().encode('BINARY-PAYLOAD');
+  return Promise.resolve({
+    ok: true, status: 200, statusText: 'OK',
+    headers: { forEach(fn) { fn(contentType, 'content-type'); } },
+    arrayBuffer: async () => data.buffer,
+  });
+}
+const getBody = (init) => {
+  if (!init.body) return {};
+  if (typeof FormData !== 'undefined' && init.body instanceof FormData) return Object.fromEntries(init.body.entries());
+  return typeof init.body === 'string' ? JSON.parse(init.body) : {};
+};
+
+const keyframes = [
+  { index: 1, filename: 'keyframe_0001.png', url: '/jobs/job-kf/keyframes/keyframe_0001.png', ocr_text: 'Slide one', size_bytes: 4096 },
+  { index: 2, filename: 'keyframe_0002.png', url: '/jobs/job-kf/keyframes/keyframe_0002.png', ocr_text: '', size_bytes: 2048 },
+];
+const result = {
+  markdown: '# Digest', transcript: 'Hello world', asr_engine: 'hex',
+  keyframe_count: 2, keyframes, archive_url: '/jobs/job-kf/archive',
+};
+const legacyResult = { ...result };
+delete legacyResult.keyframes;
+const jobWithKeyframes = { job_id: 'job-kf', status: 'completed', result };
+const jobLegacy = { job_id: 'job-kf', status: 'completed', result: legacyResult };
+let legacyMode = false;
+const calls = [];
+global.fetch = async (url, init = {}) => {
+  const body = getBody(init);
+  calls.push({ url, init, body });
+  const p = body.path || url;
+  if (p === '/k-ais/video/digest' && (init.method || 'GET') === 'POST') {
+    return okResponse({ job_id: 'job-kf', status: 'queued' }, { status: 202 });
+  }
+  if (p === '/k-ais/jobs/job-kf') return okResponse(legacyMode ? jobLegacy : jobWithKeyframes);
+  if (p.includes('/keyframes/')) return binaryResponse('image/png');
+  if (p === '/k-ais/jobs/job-kf/archive' || p.endsWith('/archive')) return binaryResponse('application/zip');
+  return okResponse({});
+};
+
+const root = new FakeNode('div');
+document._roots.push(root);
+const app = new mod.StudioApp(root, { mode: 'admin', csrf: 'csrf-xyz' });
+app.state.schema = schema;
+app.mount();
+app.state.capability = 'documents';
+app.renderHuman();
+const docPane = root.querySelector('.st-human');
+subButton(docPane, 'Video Digest').click();
+const videoInput = docPane.walk().find((n) => n.tagName === 'INPUT' &&
+  n.attributes.type === 'file' && (n.attributes.accept || '').includes('video'));
+videoInput.dispatch('change', { target: { files: [new File([new Uint8Array([1, 2, 3])], 'clip.mp4', { type: 'video/mp4' })] } });
+
+// 1) Admin Execute mode: keyframe images + archive through /api/admin/studio/execute.
+const adminStart = calls.length;
+const adminCreatedStart = createdUrls.length;
+await app.run();
+await settle();
+const adminCalls = calls.slice(adminStart);
+const adminPaths = adminCalls.map((c) => c.body.path || c.url);
+const adminUrls = adminCalls.map((c) => c.url);
+const thumbs = docPane.querySelectorAll('.st-kf-thumb');
+const cards = docPane.querySelectorAll('.st-kf-card');
+const blobImgs = docPane.querySelectorAll('img').filter((n) => String(n.src || '').startsWith('blob:'));
+const adminCreated = createdUrls.slice(adminCreatedStart);
+const admin = {
+  allEnvelope: adminUrls.length > 0 && adminUrls.every((u) => u === '/api/admin/studio/execute'),
+  paths: adminPaths,
+  strips: docPane.querySelectorAll('.st-kf-strip').length,
+  thumbs: thumbs.length,
+  cards: cards.length,
+  blobImgs: blobImgs.length,
+  blobSrcs: blobImgs.map((n) => n.src),
+  metaTexts: docPane.querySelectorAll('.st-kf-meta-text').map((n) => n.text),
+  ocrTexts: docPane.querySelectorAll('.st-kf-card-ocr').map((n) => n.text),
+  badges: docPane.querySelectorAll('.st-badge').map((n) => n.text),
+  paneText: docPane.text,
+  createdUrls: adminCreated.length,
+  trackedUrls: app.keyframeObjectUrls.length,
+};
+
+// 2) Filmstrip selection + lightbox navigation/zoom/Escape cleanup.
+thumbs[1].click();
+const afterSecond = {
+  firstThumb: hasClass(thumbs[0], 'active'), secondThumb: hasClass(thumbs[1], 'active'),
+  firstCard: hasClass(cards[0], 'active'), secondCard: hasClass(cards[1], 'active'),
+};
+thumbs[0].click();
+const afterFirst = {
+  firstThumb: hasClass(thumbs[0], 'active'), secondThumb: hasClass(thumbs[1], 'active'),
+  firstCard: hasClass(cards[0], 'active'), secondCard: hasClass(cards[1], 'active'),
+};
+const keydownBase = (docListeners.keydown || []).length;
+docPane.querySelectorAll('.st-kf-media')[0].click();
+const lightboxEl = () => document.body.querySelectorAll('.st-kf-lightbox')[0] || null;
+const overlay = lightboxEl();
+const counterEl = overlay && overlay.querySelector('.st-kf-lb-counter');
+const counterInitial = counterEl ? counterEl.text : '';
+const zoomBtn = overlay && overlay.walk().find((n) => n.tagName === 'BUTTON' && n.text === '1x');
+if (zoomBtn) zoomBtn.click();
+const zoomText = zoomBtn ? zoomBtn.text : '';
+document.dispatch('keydown', { key: 'ArrowRight' });
+const counterAfterRight = counterEl ? counterEl.text : '';
+const keydownAfterOpen = (docListeners.keydown || []).length;
+document.dispatch('keydown', { key: 'Escape' });
+const lightbox = {
+  opened: !!overlay,
+  counterInitial,
+  counterAfterRight,
+  zoomText,
+  closed: !lightboxEl() && app.keyframeLightboxClose === null,
+  keydownBase,
+  keydownAfterOpen,
+  keydownAfterEscape: (docListeners.keydown || []).length,
+};
+
+// 3) Explicit revocation + revocation on capability switch.
+const revokedBefore = revokedUrls.length;
+app.revokeKeyframeUrls();
+const explicitRevoke = {
+  created: adminCreated.length,
+  revoked: revokedUrls.length - revokedBefore,
+  allRevoked: adminCreated.every((u) => revokedUrls.includes(u)),
+  remaining: app.keyframeObjectUrls.length,
+};
+const beforeSwitchRun = createdUrls.length;
+await app.run();
+await settle();
+const switchUrls = createdUrls.slice(beforeSwitchRun);
+const capButton = root.querySelector('.st-rail').walk().find((n) =>
+  n.tagName === 'BUTTON' && hasClass(n, 'st-cap') && n.text.includes('AI Detectors'));
+capButton.click();
+const capSwitchRevoke = {
+  created: switchUrls.length,
+  allRevoked: switchUrls.length > 0 && switchUrls.every((u) => revokedUrls.includes(u)),
+  remaining: app.keyframeObjectUrls.length,
+};
+
+// 4) Bearer token mode: direct keyframe URLs with Authorization header.
+app.state.capability = 'documents';
+app.renderHuman();
+const simPane = root.querySelector('.st-human');
+subButton(simPane, 'Video Digest').click();
+const simInput = simPane.walk().find((n) => n.tagName === 'INPUT' &&
+  n.attributes.type === 'file' && (n.attributes.accept || '').includes('video'));
+simInput.dispatch('change', { target: { files: [new File([new Uint8Array([1, 2, 3])], 'clip.mp4', { type: 'video/mp4' })] } });
+app.state.simulation = true;
+app.token = 'sk-ai-test-token';
+const tokenStart = calls.length;
+const tokenCreatedStart = createdUrls.length;
+await app.run();
+await settle();
+const tokenCalls = calls.slice(tokenStart);
+const tokenKf = tokenCalls.filter((c) => (c.body.path || c.url).includes('/keyframes/'));
+const token = {
+  urls: tokenKf.map((c) => c.url),
+  methods: tokenKf.map((c) => c.init.method || 'GET'),
+  auth: tokenKf.map((c) => (c.init.headers || {}).Authorization || ''),
+  thumbs: simPane.querySelectorAll('.st-kf-thumb').length,
+  cards: simPane.querySelectorAll('.st-kf-card').length,
+  blobImgs: simPane.querySelectorAll('img').filter((n) => String(n.src || '').startsWith('blob:')).length,
+  createdUrls: createdUrls.length - tokenCreatedStart,
+  trackedUrls: app.keyframeObjectUrls.length,
+};
+
+// 5) Legacy fallback: no result.keyframes -> no keyframe fetches or strip.
+legacyMode = true;
+const legacyStart = calls.length;
+await app.run();
+await settle();
+const legacyCalls = calls.slice(legacyStart);
+const legacy = {
+  strips: simPane.querySelectorAll('.st-kf-strip').length,
+  thumbs: simPane.querySelectorAll('.st-kf-thumb').length,
+  cards: simPane.querySelectorAll('.st-kf-card').length,
+  keyframeFetches: legacyCalls.filter((c) => (c.body.path || c.url).includes('/keyframes/')).length,
+  archiveFetches: legacyCalls.filter((c) => (c.body.path || c.url).includes('/archive')).length,
+  completedBadge: simPane.querySelectorAll('.st-badge').some((n) => n.text === 'COMPLETED'),
+  zipButton: !!byText(simPane, '↓ Download keyframes ZIP'),
+};
+
+console.log(JSON.stringify({
+  admin, afterSecond, afterFirst, lightbox, explicitRevoke, capSwitchRevoke, token, legacy,
+}));
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def test_studio_js_keyframe_viewer_admin_and_token_modes():
+    """Keyframe digest renders real blob images + OCR + lightbox, revokes URLs, and falls back cleanly."""
+    out = subprocess.run(
+        ["node", "-e", _NODE_KEYFRAME_HARNESS, "--", str(ROOT / "www" / "studio.js")],
+        capture_output=True, text=True, check=True,
+    )
+    d = json.loads(out.stdout)
+    admin = d["admin"]
+
+    # Admin Execute envelope for every fetch, including both keyframes and archive.
+    assert admin["allEnvelope"]
+    paths = admin["paths"]
+    assert "/k-ais/video/digest" in paths
+    assert "/k-ais/jobs/job-kf" in paths
+    assert "/k-ais/jobs/job-kf/keyframes/keyframe_0001.png" in paths
+    assert "/k-ais/jobs/job-kf/keyframes/keyframe_0002.png" in paths
+    assert "/k-ais/jobs/job-kf/archive" in paths
+
+    # Filmstrip + interleaved OCR cards with real blob: <img> elements.
+    assert admin["strips"] == 1
+    assert admin["thumbs"] == 2
+    assert admin["cards"] == 2
+    assert admin["blobImgs"] == 4  # 2 thumbs + 2 cards share one object URL per frame
+    assert all(src.startswith("blob:") for src in admin["blobSrcs"])
+    assert len(set(admin["blobSrcs"])) == 2
+    assert admin["metaTexts"] == [
+        "#1 · keyframe_0001.png · 4.0 KB",
+        "#2 · keyframe_0002.png · 2.0 KB",
+    ]
+    assert "Slide one" in admin["ocrTexts"][0]
+    assert "No text detected in this frame" in admin["ocrTexts"][1]
+    assert "COMPLETED" in admin["badges"]
+    assert "2 KEYFRAMES" in admin["badges"]
+    assert "ASR hex" in admin["badges"]
+    for expected in ("↓ Download keyframes ZIP", "Hello world", "ASR transcript", "Raw Markdown"):
+        assert expected in admin["paneText"]
+
+    # Object URLs created and tracked by the app.
+    assert admin["createdUrls"] >= 2
+    assert admin["trackedUrls"] >= 2
+
+    # Filmstrip selection propagates active to thumb and card.
+    assert d["afterSecond"] == {
+        "firstThumb": False, "secondThumb": True,
+        "firstCard": False, "secondCard": True,
+    }
+    assert d["afterFirst"] == {
+        "firstThumb": True, "secondThumb": False,
+        "firstCard": True, "secondCard": False,
+    }
+
+    # Lightbox navigation, zoom, and Escape listener cleanup.
+    lb = d["lightbox"]
+    assert lb["opened"]
+    assert lb["counterInitial"] == "1 / 2"
+    assert lb["counterAfterRight"] == "2 / 2"
+    assert lb["zoomText"] == "2x"
+    assert lb["closed"]
+    assert lb["keydownAfterOpen"] == lb["keydownBase"] + 1
+    assert lb["keydownAfterEscape"] == lb["keydownBase"]
+
+    # Explicit revocation + capability switch revocation.
+    assert d["explicitRevoke"]["created"] >= 2
+    assert d["explicitRevoke"]["revoked"] == d["explicitRevoke"]["created"]
+    assert d["explicitRevoke"]["allRevoked"]
+    assert d["explicitRevoke"]["remaining"] == 0
+    assert d["capSwitchRevoke"]["created"] >= 2
+    assert d["capSwitchRevoke"]["allRevoked"]
+    assert d["capSwitchRevoke"]["remaining"] == 0
+
+    # Bearer token mode hits keyframe paths directly with Authorization header.
+    token = d["token"]
+    assert token["urls"] == [
+        "/k-ais/jobs/job-kf/keyframes/keyframe_0001.png",
+        "/k-ais/jobs/job-kf/keyframes/keyframe_0002.png",
+    ]
+    assert token["methods"] == ["GET", "GET"]
+    assert token["auth"] == ["Bearer sk-ai-test-token", "Bearer sk-ai-test-token"]
+    assert token["thumbs"] == 2 and token["cards"] == 2 and token["blobImgs"] >= 4
+    assert token["createdUrls"] >= 2 and token["trackedUrls"] >= 2
+
+    # Legacy fallback: completed job without keyframes does not fetch keyframe images.
+    legacy = d["legacy"]
+    assert legacy["strips"] == 0 and legacy["thumbs"] == 0 and legacy["cards"] == 0
+    assert legacy["keyframeFetches"] == 0
+    assert legacy["archiveFetches"] == 1
+    assert legacy["completedBadge"]
+    assert legacy["zipButton"]
 
