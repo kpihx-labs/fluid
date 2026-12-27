@@ -1,4 +1,4 @@
-"""Agnostic, security-hardened AI Gateway reverse proxy with streaming SSE support."""
+"""AI Gateway v2 — FastAPI admin dashboard + authenticated streaming reverse proxy."""
 
 from __future__ import annotations
 
@@ -9,37 +9,40 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yaml
-from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(message)s",
+from app.auth import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    SESSION_TTL_SEC,
+    LoginGuard,
+    SessionManager,
+    verify_password,
 )
+from app.db import Database, utc_now
+from app.runtime import GatewayState
+
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(message)s")
 log = logging.getLogger("ai-gateway")
 
 ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 
 HOP_BY_HOP_HEADERS = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailers",
-    "transfer-encoding",
-    "upgrade",
-    "host",
-    "authorization",
-    "x-api-key",
-    "content-length",
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host",
+    "authorization", "x-api-key", "content-length", "content-encoding",
 }
 
 SECURITY_HEADERS = {
@@ -47,14 +50,37 @@ SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
+    "X-XSS-Protection": "0",
 }
+
+PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
+
+
+class SecurityHeadersMiddleware:
+    """Pure-ASGI middleware: adds headers without buffering SSE streams."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for key, value in SECURITY_HEADERS.items():
+                    headers.setdefault(key, value)
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
 def _expand_env(value: Any) -> Any:
     if isinstance(value, str):
         def repl(m: re.Match[str]) -> str:
-            key, default = m.group(1), m.group(2)
-            return os.getenv(key, default if default is not None else "")
+            return os.getenv(m.group(1), m.group(2) if m.group(2) is not None else "")
         return ENV_PATTERN.sub(repl, value)
     if isinstance(value, dict):
         return {k: _expand_env(v) for k, v in value.items()}
@@ -63,276 +89,701 @@ def _expand_env(value: Any) -> Any:
     return value
 
 
-@dataclass(frozen=True)
-class TokenRecord:
-    name: str
-    sha256_hex: str
-    scopes: frozenset[str]
-
-
-class TokenBucket:
-    def __init__(self, rate_per_min: int, burst: int) -> None:
-        self.rate_per_sec = max(rate_per_min, 1) / 60.0
-        self.capacity = float(max(burst, 1))
-        self._buckets: dict[str, tuple[float, float]] = {}
-
-    def allow(self, key: str) -> tuple[bool, float]:
-        now = time.monotonic()
-        tokens, last = self._buckets.get(key, (self.capacity, now))
-        tokens = min(self.capacity, tokens + (now - last) * self.rate_per_sec)
-        if tokens >= 1.0:
-            self._buckets[key] = (tokens - 1.0, now)
-            return True, 0.0
-        self._buckets[key] = (tokens, now)
-        retry_after = (1.0 - tokens) / self.rate_per_sec
-        return False, max(retry_after, 1.0)
-
-
-def _load_config() -> dict[str, Any]:
-    cfg_path = Path(os.getenv("AI_GATEWAY_CONFIG", "/app/config.yaml"))
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+def _load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    path = Path(config_path or os.getenv("AI_GATEWAY_CONFIG", "/app/config.yaml"))
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return _expand_env(raw)
 
 
-def _load_tokens() -> list[TokenRecord]:
-    """Parse AI_GATEWAY_TOKENS='name:sha256hex:scope1,scope2;...'."""
-    raw = os.getenv("AI_GATEWAY_TOKENS", "").strip()
-    records: list[TokenRecord] = []
-    if not raw:
-        return records
-    for entry in raw.split(";"):
-        entry = entry.strip()
-        if not entry:
-            continue
-        parts = entry.split(":")
-        if len(parts) < 2:
-            continue
-        name = parts[0].strip()
-        digest = parts[1].strip().lower()
-        scopes_str = parts[2].strip() if len(parts) >= 3 else "*"
-        scopes = frozenset(s.strip() for s in scopes_str.split(",") if s.strip())
-        if name and len(digest) == 64:
-            records.append(TokenRecord(name=name, sha256_hex=digest, scopes=scopes))
-    return records
-
-
-CONFIG = _load_config()
-TOKENS = _load_tokens()
-LIMITS = CONFIG.get("limits", {})
-MAX_BODY_BYTES = int(LIMITS.get("max_body_bytes", 10 * 1024 * 1024))
-STREAM_TIMEOUT_SEC = float(LIMITS.get("stream_timeout_sec", 600))
-DEFAULT_CONCURRENCY = int(LIMITS.get("max_concurrency_per_backend", 8))
-
-TOKEN_LIMITER = TokenBucket(
-    rate_per_min=int(LIMITS.get("token_rpm", 60)),
-    burst=int(LIMITS.get("token_burst", 20)),
-)
-IP_LIMITER = TokenBucket(
-    rate_per_min=int(LIMITS.get("ip_rpm", 30)),
-    burst=int(LIMITS.get("ip_burst", 15)),
-)
-
-BACKENDS: dict[str, dict[str, Any]] = {}
-SEMAPHORES: dict[str, asyncio.Semaphore] = {}
-
-for b_name, b_cfg in (CONFIG.get("backends") or {}).items():
-    url = (b_cfg.get("upstream_url") or "").strip().rstrip("/")
-    if not b_cfg.get("enabled", True) or not url:
-        continue
-    BACKENDS[b_name] = {
-        "upstream_url": url,
-        "verify_tls": bool(b_cfg.get("verify_tls", True)),
-        "timeout_sec": float(b_cfg.get("timeout_sec", STREAM_TIMEOUT_SEC)),
-        "strip_prefix": bool(b_cfg.get("strip_prefix", True)),
-        "upstream_api_key": (b_cfg.get("upstream_api_key") or "").strip(),
-    }
-    SEMAPHORES[b_name] = asyncio.Semaphore(int(b_cfg.get("max_concurrency", DEFAULT_CONCURRENCY)))
-
-app = FastAPI(title="AI Gateway", docs_url=None, redoc_url=None, openapi_url=None)
-HTTP_CLIENTS: dict[str, httpx.AsyncClient] = {}
-
-
-@app.on_event("startup")
-async def _startup() -> None:
-    for b_name, b_cfg in BACKENDS.items():
-        HTTP_CLIENTS[b_name] = httpx.AsyncClient(
-            base_url=b_cfg["upstream_url"],
-            verify=b_cfg["verify_tls"],
-            timeout=httpx.Timeout(connect=10.0, read=b_cfg["timeout_sec"], write=30.0, pool=10.0),
-            follow_redirects=False,
-        )
-    log.info(json.dumps({
-        "event": "startup",
-        "backends": sorted(BACKENDS.keys()),
-        "tokens_loaded": len(TOKENS),
-    }))
-
-
-@app.on_event("shutdown")
-async def _shutdown() -> None:
-    for client in HTTP_CLIENTS.values():
-        await client.aclose()
+def _bool(value: Any, default: bool = False) -> bool:
+    if value is None or value == "":
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _client_ip(request: Request) -> str:
     xff = request.headers.get("x-forwarded-for")
     if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+        return xff.split(",")[0].strip()[:128]
+    return (request.client.host if request.client else "unknown")[:128]
 
 
-def _authenticate(request: Request) -> TokenRecord:
-    if not TOKENS:
-        raise HTTPException(status_code=503, detail="Gateway authentication not configured")
-    auth = request.headers.get("authorization", "")
-    raw_token = ""
-    if auth.lower().startswith("bearer "):
-        raw_token = auth[7:].strip()
-    elif request.headers.get("x-api-key"):
-        raw_token = request.headers.get("x-api-key", "").strip()
-    if not raw_token:
-        raise HTTPException(status_code=401, detail="Missing API token")
-    digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-    for rec in TOKENS:
-        if hmac.compare_digest(digest, rec.sha256_hex):
-            return rec
-    raise HTTPException(status_code=401, detail="Invalid API token")
-
-
-def _apply_sec_headers(resp: Response) -> Response:
-    for k, v in SECURITY_HEADERS.items():
-        resp.headers.setdefault(k, v)
-    return resp
-
-
-@app.get("/health")
-async def health() -> JSONResponse:
-    return _apply_sec_headers(JSONResponse({"status": "ok"}))
-
-
-@app.get("/ready")
-async def ready() -> JSONResponse:
-    return _apply_sec_headers(JSONResponse({
-        "status": "ready" if TOKENS and BACKENDS else "degraded",
-        "backends_count": len(BACKENDS),
-        "auth_configured": bool(TOKENS),
-    }))
-
-
-@app.get("/services")
-async def list_services(request: Request) -> JSONResponse:
-    tok = _authenticate(request)
-    allowed = [
-        b for b in sorted(BACKENDS.keys())
-        if "*" in tok.scopes or b in tok.scopes
-    ]
-    return _apply_sec_headers(JSONResponse({"services": allowed, "token": tok.name}))
-
-
-@app.api_route("/{backend}/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
-async def proxy(backend: str, path: str, request: Request) -> Response:
-    t0 = time.monotonic()
-    ip = _client_ip(request)
-
-    ok_ip, retry_ip = IP_LIMITER.allow(ip)
-    if not ok_ip:
-        return _apply_sec_headers(
-            JSONResponse({"detail": "IP rate limit exceeded"}, status_code=429, headers={"Retry-After": str(int(retry_ip))})
-        )
-
-    try:
-        tok = _authenticate(request)
-    except HTTPException as exc:
-        log.info(json.dumps({"event": "auth_fail", "ip": ip, "backend": backend, "status": exc.status_code}))
-        return _apply_sec_headers(JSONResponse({"detail": exc.detail}, status_code=exc.status_code))
-
-    ok_tok, retry_tok = TOKEN_LIMITER.allow(tok.name)
-    if not ok_tok:
-        return _apply_sec_headers(
-            JSONResponse({"detail": "Token rate limit exceeded"}, status_code=429, headers={"Retry-After": str(int(retry_tok))})
-        )
-
-    if backend not in BACKENDS:
-        return _apply_sec_headers(JSONResponse({"detail": f"Unknown backend '{backend}'"}, status_code=404))
-
-    if "*" not in tok.scopes and backend not in tok.scopes:
-        log.info(json.dumps({"event": "scope_denied", "ip": ip, "token": tok.name, "backend": backend}))
-        return _apply_sec_headers(JSONResponse({"detail": "Token lacks scope for this backend"}, status_code=403))
-
-    cl = request.headers.get("content-length")
-    if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
-        return _apply_sec_headers(JSONResponse({"detail": "Payload too large"}, status_code=413))
-
-    body = await request.body()
-    if len(body) > MAX_BODY_BYTES:
-        return _apply_sec_headers(JSONResponse({"detail": "Payload too large"}, status_code=413))
-
-    sem = SEMAPHORES[backend]
-    if sem.locked():
-        try:
-            await asyncio.wait_for(sem.acquire(), timeout=2.0)
-        except asyncio.TimeoutError:
-            return _apply_sec_headers(JSONResponse({"detail": "Backend concurrency limit reached"}, status_code=429))
-    else:
-        await sem.acquire()
-
-    b_cfg = BACKENDS[backend]
-    client = HTTP_CLIENTS[backend]
-    fwd_headers = {
-        k: v for k, v in request.headers.items()
-        if k.lower() not in HOP_BY_HOP_HEADERS
-    }
-    if b_cfg["upstream_api_key"]:
-        fwd_headers["Authorization"] = f"Bearer {b_cfg['upstream_api_key']}"
-
-    target_path = f"/{path}" if b_cfg["strip_prefix"] else f"/{backend}/{path}"
-    if request.url.query:
-        target_path = f"{target_path}?{request.url.query}"
-
-    try:
-        req = client.build_request(
-            method=request.method,
-            url=target_path,
-            headers=fwd_headers,
-            content=body if body else None,
-        )
-        upstream_resp = await client.send(req, stream=True)
-    except httpx.TimeoutException:
-        sem.release()
-        log.info(json.dumps({"event": "upstream_timeout", "token": tok.name, "backend": backend, "path": path}))
-        return _apply_sec_headers(JSONResponse({"detail": "Upstream timeout"}, status_code=504))
-    except httpx.HTTPError as exc:
-        sem.release()
-        log.info(json.dumps({"event": "upstream_error", "token": tok.name, "backend": backend, "error": type(exc).__name__}))
-        return _apply_sec_headers(JSONResponse({"detail": "Upstream unreachable"}, status_code=502))
-
-    resp_headers = {
-        k: v for k, v in upstream_resp.headers.items()
-        if k.lower() not in HOP_BY_HOP_HEADERS
-    }
-    resp_headers.update(SECURITY_HEADERS)
-
-    async def _stream_body():
-        try:
-            async for chunk in upstream_resp.aiter_bytes():
-                yield chunk
-        finally:
-            await upstream_resp.aclose()
-            sem.release()
-            log.info(json.dumps({
-                "event": "proxy",
-                "ip": ip,
-                "token": tok.name,
-                "backend": backend,
-                "method": request.method,
-                "path": path,
-                "status": upstream_resp.status_code,
-                "latency_ms": round((time.monotonic() - t0) * 1000, 1),
-            }))
-
-    return StreamingResponse(
-        _stream_body(),
-        status_code=upstream_resp.status_code,
-        headers=resp_headers,
-        media_type=upstream_resp.headers.get("content-type"),
+def _set_admin_cookies(resp: JSONResponse, session: str, csrf: str, secure: bool) -> None:
+    resp.set_cookie(
+        SESSION_COOKIE, session, httponly=True, secure=secure,
+        samesite="strict", path="/", max_age=SESSION_TTL_SEC,
     )
+    resp.set_cookie(
+        CSRF_COOKIE, csrf, httponly=False, secure=secure,
+        samesite="strict", path="/", max_age=SESSION_TTL_SEC,
+    )
+
+
+def _clear_admin_cookies(resp: JSONResponse, secure: bool) -> None:
+    for name in (SESSION_COOKIE, CSRF_COOKIE):
+        resp.delete_cookie(name, path="/", secure=secure, samesite="strict")
+
+
+def _public_token(row: dict[str, Any]) -> dict[str, Any]:
+    """Never expose stored SHA-256 hashes through the admin API."""
+    return {k: v for k, v in row.items() if k != "token_hash"}
+
+
+def _err(detail: str, status_code: int, retry_after: float | None = None) -> JSONResponse:
+    headers = {"Retry-After": str(max(int(retry_after or 0), 1))} if retry_after else None
+    return JSONResponse({"detail": detail}, status_code=status_code, headers=headers)
+
+
+def _extract_model(body: bytes, content_type: str) -> str:
+    ct = content_type.lower()
+    if not body or (ct and "json" not in ct and not body.lstrip().startswith(b"{")):
+        return ""
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    if isinstance(payload, dict):
+        model = payload.get("model")
+        if isinstance(model, str):
+            return model.strip()[:256]
+    return ""
+
+
+def _authenticate_token(request: Request, gw: GatewayState) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str, int]:
+    auth = request.headers.get("authorization", "")
+    raw = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not raw:
+        raw = (request.headers.get("x-api-key") or "").strip()
+    if not raw or len(raw) > 512:
+        return None, None, "Missing API token", 401
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    candidates = gw.db.find_token_by_prefix(raw[:12])
+    tok = None
+    for cand in candidates:
+        if hmac.compare_digest(cand["token_hash"], digest):
+            tok = cand
+            break
+    if tok is None:
+        return None, None, "Invalid API token", 401
+    user = gw.db.get_user(tok["user_id"])
+    if not user or user["status"] != "active":
+        return tok, user, "User account is blocked", 403
+    if tok["status"] == "blocked":
+        return tok, user, "Token is blocked", 403
+    if tok["status"] == "revoked":
+        return tok, user, "Token is revoked", 403
+    if tok["expires_at"] and tok["expires_at"] <= utc_now():
+        return tok, user, "Token expired", 403
+    return tok, user, "", 200
+
+
+def create_app(config_path: str | Path | None = None) -> FastAPI:
+    """Build an isolated gateway application (used by uvicorn and pytest)."""
+    config = _load_config(config_path)
+    limits_cfg = config.get("limits") or {}
+    backends: dict[str, dict[str, Any]] = {}
+    for name, bcfg in (config.get("backends") or {}).items():
+        if not isinstance(bcfg, dict) or not str(name).isidentifier():
+            continue
+        url = str(bcfg.get("upstream_url") or "").strip().rstrip("/")
+        enabled = _bool(bcfg.get("enabled"), False) and bool(url)
+        backends[str(name)] = {
+            "enabled": enabled,
+            "upstream_url": url,
+            "verify_tls": _bool(bcfg.get("verify_tls"), True),
+            "timeout_sec": float(bcfg.get("timeout_sec") or limits_cfg.get("stream_timeout_sec") or 600),
+            "max_concurrency": int(bcfg.get("max_concurrency") or limits_cfg.get("max_concurrency_per_backend") or 8),
+            "strip_prefix": _bool(bcfg.get("strip_prefix"), True),
+            "upstream_api_key": str(bcfg.get("upstream_api_key") or "").strip(),
+        }
+
+    initial_limits = dict(limits_cfg)
+    if "token_rpm" in initial_limits:
+        initial_limits["default_token_rpm"] = initial_limits["token_rpm"]
+    if "token_burst" in initial_limits:
+        initial_limits["default_token_burst"] = initial_limits["token_burst"]
+    db = Database()
+    db.init(initial=initial_limits)
+    secret = os.getenv("AI_GATEWAY_SESSION_SECRET", "").strip()
+    session = SessionManager(secret) if len(secret) >= 16 else None
+    admin_hash = os.getenv("AI_GATEWAY_ADMIN_PASSWORD_HASH", "").strip() or None
+    secure_cookies = not _bool(os.getenv("AI_GATEWAY_INSECURE_COOKIES"), False)
+
+    gw = GatewayState(
+        db=db,
+        config=config,
+        backends=backends,
+        admin_password_hash=admin_hash,
+        session=session,
+        secure_cookies=secure_cookies,
+        www_dir=os.getenv("AI_GATEWAY_WWW_DIR", "/app/www"),
+        login_guard=LoginGuard(),
+    )
+    gw.reload_settings()
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        for name, cfg in gw.backends.items():
+            if not cfg["upstream_url"]:
+                continue
+            read = max(cfg["timeout_sec"], float(gw.settings["stream_timeout_sec"]))
+            gw.http_clients[name] = httpx.AsyncClient(
+                base_url=cfg["upstream_url"],
+                verify=cfg["verify_tls"],
+                timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
+                follow_redirects=False,
+            )
+        log.info(json.dumps({
+            "event": "startup",
+            "db": gw.db.path,
+            "backends": sorted(gw.backends),
+            "admin_configured": bool(gw.session and gw.admin_password_hash),
+            "tokens_in_db": gw.db.metrics()["total_tokens"],
+        }))
+        try:
+            yield
+        finally:
+            for client in gw.http_clients.values():
+                await client.aclose()
+            gw.http_clients.clear()
+
+    app = FastAPI(
+        title="AI Gateway",
+        version="2.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.state.gw = gw
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    # ------------------------------------------------------------------ helpers
+
+    def admin_read(request: Request) -> dict[str, Any]:
+        if not gw.session or not gw.admin_password_hash:
+            raise HTTPException(status_code=503, detail="Admin authentication not configured")
+        payload = gw.session.verify(request.cookies.get(SESSION_COOKIE))
+        if payload is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        return payload
+
+    def admin_write(request: Request) -> dict[str, Any]:
+        payload = admin_read(request)
+        if not gw.login_guard.verify_csrf(
+            request.headers.get("x-csrf-token"),
+            request.cookies.get(CSRF_COOKIE),
+            payload["csrf"],
+        ):
+            raise HTTPException(status_code=403, detail="Invalid CSRF token")
+        return payload
+
+    async def _json_body(request: Request) -> dict[str, Any]:
+        try:
+            data = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="Invalid JSON body") from None
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+        return data
+
+    # --------------------------------------------------------------- static UI
+
+    www_path = Path(gw.www_dir)
+
+    @app.get("/", include_in_schema=False)
+    async def ui_index() -> FileResponse:
+        index = www_path / "index.html"
+        if not index.is_file():
+            raise HTTPException(status_code=404, detail="Dashboard UI not installed")
+        return FileResponse(index, media_type="text/html; charset=utf-8")
+
+    if www_path.is_dir():
+        app.mount("/static", StaticFiles(directory=str(www_path)), name="static")
+
+    # ----------------------------------------------------------- public health
+
+    @app.get("/health")
+    async def health() -> JSONResponse:
+        return JSONResponse({"status": "ok"})
+
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+        admin_ok = bool(gw.session and gw.admin_password_hash)
+        configured = sum(1 for b in gw.backends.values() if b["upstream_url"])
+        return JSONResponse({
+            "status": "ready" if admin_ok and configured else "degraded",
+            "backends_configured": configured,
+            "backends_enabled": sum(1 for n in gw.backends if gw.backend_enabled(n)),
+            "admin_configured": admin_ok,
+        })
+
+    # --------------------------------------------------------------- admin auth
+
+    @app.post("/api/admin/login")
+    async def admin_login(request: Request) -> JSONResponse:
+        if not gw.session or not gw.admin_password_hash:
+            raise HTTPException(status_code=503, detail="Admin authentication not configured")
+        ip = _client_ip(request)
+        lock = gw.login_guard.lock_remaining(ip)
+        if lock:
+            return _err(f"Too many failed logins; try again in {lock}s", 429, lock)
+        body = await _json_body(request)
+        password = body.get("password")
+        if not isinstance(password, str):
+            password = ""
+        if not verify_password(password, gw.admin_password_hash):
+            lock = gw.login_guard.record_failure(ip)
+            if lock:
+                return _err(f"Too many failed logins; try again in {lock}s", 429, lock)
+            return _err("Invalid credentials", 401)
+        gw.login_guard.reset(ip)
+        session, csrf, exp = gw.session.create()
+        resp = JSONResponse({"ok": True, "csrf": csrf, "expires_at": exp})
+        _set_admin_cookies(resp, session, csrf, gw.secure_cookies)
+        return resp
+
+    @app.post("/api/admin/logout")
+    async def admin_logout(_: dict = Depends(admin_write)) -> JSONResponse:
+        resp = JSONResponse({"ok": True})
+        _clear_admin_cookies(resp, gw.secure_cookies)
+        return resp
+
+    @app.get("/api/admin/me")
+    async def admin_me(payload: dict = Depends(admin_read)) -> JSONResponse:
+        return JSONResponse({
+            "authenticated": True,
+            "csrf": payload["csrf"],
+            "expires_at": payload["exp"],
+        })
+
+    @app.get("/api/admin/overview")
+    async def admin_overview(_: dict = Depends(admin_read)) -> JSONResponse:
+        return JSONResponse({
+            "metrics": gw.db.metrics(),
+            "inflight_count": len(gw.inflight),
+            "inflight": gw.inflight_list(),
+            "backends": await gw.probe_backends(),
+            "recent": gw.db.list_logs(limit=8)["items"],
+            "server_time": utc_now(),
+        })
+
+    @app.get("/api/admin/stream")
+    async def admin_stream(_: dict = Depends(admin_read)) -> StreamingResponse:
+        async def events():
+            q = gw.hub.subscribe()
+            last_hb = time.monotonic()
+            try:
+                yield (
+                    f"event: snapshot\ndata: {json.dumps({'metrics': gw.db.metrics(), 'inflight': gw.inflight_list(), 'backends': await gw.probe_backends()}, separators=(',', ':'))}\n\n"
+                )
+                while True:
+                    try:
+                        msg = await asyncio.wait_for(q.get(), timeout=5.0)
+                        yield msg
+                        last_hb = time.monotonic()
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+                    if time.monotonic() - last_hb >= 15.0:
+                        yield (
+                            f"event: metrics\ndata: {json.dumps({'metrics': gw.db.metrics(), 'inflight_count': len(gw.inflight)}, separators=(',', ':'))}\n\n"
+                        )
+                        last_hb = time.monotonic()
+            finally:
+                gw.hub.unsubscribe(q)
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ----------------------------------------------------------- admin users
+
+    @app.get("/api/admin/users")
+    async def list_users(_: dict = Depends(admin_read)) -> JSONResponse:
+        return JSONResponse({"items": gw.db.list_users()})
+
+    @app.post("/api/admin/users", status_code=201)
+    async def create_user(request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        body = await _json_body(request)
+        try:
+            user = gw.db.create_user(
+                name=body.get("name", ""),
+                note=body.get("note", ""),
+                status=body.get("status", "active"),
+                rpm_limit=body.get("rpm_limit"),
+                burst_limit=body.get("burst_limit"),
+                concurrency_limit=body.get("concurrency_limit"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except Exception as exc:
+            if "UNIQUE" in str(exc):
+                raise HTTPException(status_code=409, detail="User name already exists") from None
+            raise
+        return JSONResponse(user, status_code=201)
+
+    @app.put("/api/admin/users/{user_id}")
+    async def update_user(user_id: int, request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        body = await _json_body(request)
+        try:
+            user = gw.db.update_user(user_id, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except Exception as exc:
+            if "UNIQUE" in str(exc):
+                raise HTTPException(status_code=409, detail="User name already exists") from None
+            raise
+        if user is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        return JSONResponse(user)
+
+    @app.post("/api/admin/users/{user_id}/status")
+    async def set_user_status(user_id: int, request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        body = await _json_body(request)
+        try:
+            user = gw.db.update_user(user_id, {"status": body.get("status", "")})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if user is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        return JSONResponse(user)
+
+    @app.delete("/api/admin/users/{user_id}")
+    async def delete_user(user_id: int, _: dict = Depends(admin_write)) -> JSONResponse:
+        if not gw.db.delete_user(user_id):
+            raise HTTPException(status_code=404, detail="User not found")
+        return JSONResponse({"ok": True})
+
+    # ---------------------------------------------------------- admin tokens
+
+    @app.get("/api/admin/tokens")
+    async def list_tokens(_: dict = Depends(admin_read)) -> JSONResponse:
+        return JSONResponse({"items": [_public_token(t) for t in gw.db.list_tokens()]})
+
+    @app.post("/api/admin/tokens", status_code=201)
+    async def create_token(request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        body = await _json_body(request)
+        raw = "sk-ai-" + secrets.token_urlsafe(36)
+        try:
+            row = gw.db.create_token(
+                user_id=int(body.get("user_id") or 0),
+                label=body.get("label", ""),
+                prefix=raw[:12],
+                token_hash=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                scopes=body.get("scopes") or ["*"],
+                allowed_models=body.get("allowed_models") or [],
+                rpm_override=body.get("rpm_override"),
+                burst_override=body.get("burst_override"),
+                expires_at=body.get("expires_at"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        # The plaintext token is returned exactly once and is never persisted.
+        return JSONResponse({**_public_token(row), "token": raw, "one_time": True}, status_code=201)
+
+    @app.put("/api/admin/tokens/{token_id}")
+    async def update_token(token_id: int, request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        body = await _json_body(request)
+        try:
+            row = gw.db.update_token(token_id, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="Token not found")
+        return JSONResponse(_public_token(row))
+
+    @app.post("/api/admin/tokens/{token_id}/status")
+    async def set_token_status(token_id: int, request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        body = await _json_body(request)
+        try:
+            row = gw.db.set_token_status(token_id, body.get("status", ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="Token not found")
+        return JSONResponse(_public_token(row))
+
+    @app.delete("/api/admin/tokens/{token_id}")
+    async def delete_token(token_id: int, _: dict = Depends(admin_write)) -> JSONResponse:
+        if not gw.db.delete_token(token_id):
+            raise HTTPException(status_code=404, detail="Token not found")
+        return JSONResponse({"ok": True})
+
+    # ---------------------------------------------------- admin logs/settings
+
+    @app.get("/api/admin/logs")
+    async def list_logs(
+        user: str | None = None,
+        backend: str | None = None,
+        status: int | None = None,
+        search: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        _: dict = Depends(admin_read),
+    ) -> JSONResponse:
+        try:
+            return JSONResponse(gw.db.list_logs(
+                user=user, backend=backend, status=status, search=search,
+                limit=limit, offset=offset,
+            ))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @app.get("/api/admin/settings")
+    async def get_settings(_: dict = Depends(admin_read)) -> JSONResponse:
+        return JSONResponse({
+            "settings": gw.settings,
+            "backends": [gw.backend_config(name) for name in sorted(gw.backends)],
+        })
+
+    @app.put("/api/admin/settings")
+    async def put_settings(request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
+        body = await _json_body(request)
+        try:
+            gw.db.set_settings(body)
+            settings = gw.reload_settings()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return JSONResponse({
+            "settings": settings,
+            "backends": [gw.backend_config(name) for name in sorted(gw.backends)],
+        })
+
+    # -------------------------------------------------------------- discovery
+
+    @app.get("/services")
+    async def list_services(request: Request) -> JSONResponse:
+        tok, user, err, code = _authenticate_token(request, gw)
+        if code != 200:
+            return _err(err, code)
+        assert tok is not None and user is not None
+        allowed = [
+            name for name in sorted(gw.backends)
+            if gw.backend_enabled(name)
+            and ("*" in tok["scopes"] or name in tok["scopes"])
+        ]
+        return JSONResponse({"services": allowed, "user": user["name"], "token_prefix": tok["prefix"]})
+
+    # ------------------------------------------------------------ proxy route
+
+    @app.api_route("/{backend}/{path:path}", methods=PROXY_METHODS)
+    async def proxy(backend: str, path: str, request: Request) -> Response:
+        t0 = time.monotonic()
+        ip = _client_ip(request)
+        settings = gw.settings
+        audit: dict[str, Any] = {
+            "client_ip": ip, "backend": backend[:64], "method": request.method,
+            "path": ("/" + path)[:512], "model": "",
+        }
+        status_code = 500
+        error = ""
+        streaming = False
+        sem: asyncio.Semaphore | None = None
+        user_sem: asyncio.Semaphore | None = None
+        inflight_id: str | None = None
+
+        def finish(code: int, err: str) -> None:
+            if sem is not None:
+                sem.release()
+            if user_sem is not None:
+                user_sem.release()
+            if inflight_id is not None:
+                gw.inflight.pop(inflight_id, None)
+                gw.publish_event("inflight", {"inflight": gw.inflight_list(), "count": len(gw.inflight)})
+            row = gw.db.insert_log(
+                client_ip=audit["client_ip"],
+                user_id=audit.get("user_id"),
+                user_name=audit.get("user_name", ""),
+                token_prefix=audit.get("token_prefix", ""),
+                backend=audit["backend"],
+                model=audit.get("model", ""),
+                method=audit["method"],
+                path=audit["path"],
+                status=code,
+                latency_ms=round((time.monotonic() - t0) * 1000, 1),
+                error=err,
+            )
+            gw.publish_event("request", row)
+
+        try:
+            ok, retry = gw.ip_limiter.allow(ip)
+            if not ok:
+                status_code, error = 429, "IP rate limit exceeded"
+                return _err(error, status_code, retry)
+
+            tok, user, err, code = _authenticate_token(request, gw)
+            if code != 200:
+                status_code, error = code, err
+                return _err(error, status_code)
+            assert tok is not None and user is not None
+            audit.update(user_id=user["id"], user_name=user["name"], token_prefix=tok["prefix"])
+
+            bcfg = gw.backend_config(backend)
+            if not bcfg or not bcfg["upstream_url"]:
+                status_code, error = 404, f"Unknown backend '{backend}'"
+                return _err(error, status_code)
+            if not bcfg["enabled"]:
+                status_code, error = 403, "Backend disabled"
+                return _err(error, status_code)
+
+            scopes = tok["scopes"]
+            if "*" not in scopes and backend not in scopes:
+                status_code, error = 403, "Token lacks scope for this backend"
+                return _err(error, status_code)
+
+            max_body = int(settings["max_body_bytes"])
+            cl = request.headers.get("content-length")
+            if cl and cl.isdigit() and int(cl) > max_body:
+                status_code, error = 413, "Payload too large"
+                return _err(error, status_code)
+            body = await request.body()
+            if len(body) > max_body:
+                status_code, error = 413, "Payload too large"
+                return _err(error, status_code)
+
+            model = _extract_model(body, request.headers.get("content-type", ""))
+            audit["model"] = model
+            allowed_models = tok["allowed_models"]
+            if allowed_models and model and "*" not in allowed_models and model not in allowed_models:
+                status_code, error = 403, "Model not allowed by token"
+                return _err(error, status_code)
+
+            tlim = await gw.get_token_limiter(
+                tok["id"], tok["rpm_override"], tok["burst_override"]
+            )
+            ok, retry = tlim.allow(f"tok:{tok['id']}")
+            if not ok:
+                status_code, error = 429, "Token rate limit exceeded"
+                return _err(error, status_code, retry)
+
+            if user["rpm_limit"] or user["burst_limit"]:
+                ulim = await gw.get_user_limiter(
+                    user["id"], user["rpm_limit"], user["burst_limit"]
+                )
+                if ulim is not None:
+                    ok_u, retry_u = ulim.allow(f"u:{user['id']}")
+                    if not ok_u:
+                        status_code, error = 429, "User rate limit exceeded"
+                        return _err(error, status_code, retry_u)
+
+            sem = await gw.get_backend_semaphore(backend)
+            try:
+                if sem.locked():
+                    await asyncio.wait_for(sem.acquire(), timeout=2.0)
+                else:
+                    await sem.acquire()
+            except asyncio.TimeoutError:
+                sem = None
+                status_code, error = 429, "Backend concurrency limit reached"
+                return _err(error, status_code)
+
+            if user["concurrency_limit"]:
+                user_sem = await gw.get_user_semaphore(user["id"], user["concurrency_limit"])
+                if user_sem is not None:
+                    try:
+                        if user_sem.locked():
+                            await asyncio.wait_for(user_sem.acquire(), timeout=2.0)
+                        else:
+                            await user_sem.acquire()
+                    except asyncio.TimeoutError:
+                        user_sem = None
+                        status_code, error = 429, "User concurrency limit reached"
+                        return _err(error, status_code)
+
+            inflight_id = secrets.token_hex(6)
+            gw.inflight[inflight_id] = {
+                "id": inflight_id,
+                "started_ts": utc_now(),
+                "client_ip": ip,
+                "user_id": user["id"],
+                "user_name": user["name"],
+                "token_prefix": tok["prefix"],
+                "backend": backend,
+                "model": model,
+                "method": request.method,
+                "path": audit["path"],
+            }
+            gw.publish_event("inflight", {"inflight": gw.inflight_list(), "count": len(gw.inflight)})
+
+            client = gw.http_clients.get(backend)
+            if client is None:
+                read = max(bcfg["timeout_sec"], float(settings["stream_timeout_sec"]))
+                client = httpx.AsyncClient(
+                    base_url=bcfg["upstream_url"],
+                    verify=bcfg["verify_tls"],
+                    timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
+                    follow_redirects=False,
+                )
+                gw.http_clients[backend] = client
+
+            fwd_headers = {
+                k: v for k, v in request.headers.items()
+                if k.lower() not in HOP_BY_HOP_HEADERS
+            }
+            if bcfg["upstream_api_key"]:
+                fwd_headers["Authorization"] = f"Bearer {bcfg['upstream_api_key']}"
+
+            target_path = f"/{path}" if bcfg["strip_prefix"] else f"/{backend}/{path}"
+            if request.url.query:
+                target_path = f"{target_path}?{request.url.query}"
+
+            req = client.build_request(
+                method=request.method,
+                url=target_path,
+                headers=fwd_headers,
+                content=body if body else None,
+            )
+            upstream_resp = await client.send(req, stream=True)
+            status_code = upstream_resp.status_code
+            gw.db.touch_token(tok["id"])
+
+            resp_headers = {
+                k: v for k, v in upstream_resp.headers.items()
+                if k.lower() not in HOP_BY_HOP_HEADERS
+            }
+            resp_headers["X-Accel-Buffering"] = "no"
+
+            done = False
+
+            def finish_once() -> None:
+                nonlocal done
+                if done:
+                    return
+                done = True
+                finish(status_code, error)
+
+            async def stream_body():
+                try:
+                    # httpx streaming decode yields each arrived chunk immediately (zero buffering).
+                    async for chunk in upstream_resp.aiter_bytes():
+                        yield chunk
+                except (httpx.HTTPError, asyncio.CancelledError) as exc:
+                    nonlocal error
+                    error = "Client disconnected" if isinstance(exc, asyncio.CancelledError) else type(exc).__name__
+                    raise
+                finally:
+                    await upstream_resp.aclose()
+                    finish_once()
+
+            streaming = True
+            return StreamingResponse(
+                stream_body(),
+                status_code=status_code,
+                headers=resp_headers,
+            )
+        except httpx.TimeoutException:
+            status_code, error = 504, "Upstream timeout"
+            return _err(error, status_code)
+        except httpx.HTTPError as exc:
+            status_code, error = 502, f"Upstream unreachable ({type(exc).__name__})"
+            return _err(error, status_code)
+        finally:
+            if not streaming:
+                finish(status_code, error)
+
+    return app
+
+
+app = create_app()

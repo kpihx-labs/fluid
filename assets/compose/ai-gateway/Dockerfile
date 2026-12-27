@@ -2,7 +2,10 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    AI_GATEWAY_CONFIG=/app/config.yaml \
+    AI_GATEWAY_DB_PATH=/data/ai_gateway.db \
+    AI_GATEWAY_WWW_DIR=/app/www
 
 RUN pip install --no-cache-dir \
     fastapi==0.115.12 \
@@ -12,11 +15,14 @@ RUN pip install --no-cache-dir \
 
 WORKDIR /app
 COPY app/ /app/app/
+COPY www/ /app/www/
 COPY config.yaml /app/config.yaml
 
 RUN adduser --disabled-password --gecos "" --uid 10001 gateway \
-    && chown -R 10001:10001 /app
+    && mkdir -p /data \
+    && chown -R 10001:10001 /app /data
 
+VOLUME ["/data"]
 USER 10001:10001
 EXPOSE 8080
 

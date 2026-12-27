@@ -1,4 +1,6 @@
-# AI Gateway configuration — 100% agnostic, all hosts/secrets injected via .env
+# AI Gateway v2 configuration — 100% agnostic, all origins/secrets injected via .env
+# Limits below seed the SQLite settings table once on a fresh volume; thereafter
+# they are managed live via the admin dashboard (Backends & Settings).
 limits:
   token_rpm: ${AI_GATEWAY_TOKEN_RPM:-60}
   token_burst: ${AI_GATEWAY_TOKEN_BURST:-20}
@@ -9,7 +11,7 @@ limits:
   stream_timeout_sec: ${AI_GATEWAY_STREAM_TIMEOUT_SEC:-600}
 
 backends:
-  # OpenVINO GenAI server (OpenAI-compatible) — exposed via tailscale serve HTTPS
+  # Exposed via an internal encrypted origin (e.g. Tailscale Serve HTTPS)
   openvino:
     enabled: ${OPENVINO_ENABLED:-true}
     upstream_url: ${OPENVINO_UPSTREAM_URL:-}
@@ -17,7 +19,7 @@ backends:
     max_concurrency: ${OPENVINO_MAX_CONCURRENCY:-4}
     timeout_sec: ${OPENVINO_TIMEOUT_SEC:-600}
 
-  # Future backends (set *_UPSTREAM_URL in .env to activate):
+  # Additional backends (set <NAME>_UPSTREAM_URL in .env to activate)
   colibri:
     enabled: ${COLIBRI_ENABLED:-false}
     upstream_url: ${COLIBRI_UPSTREAM_URL:-}

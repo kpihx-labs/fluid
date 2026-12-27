@@ -1,0 +1,921 @@
+/* AI Gateway v2 Control Plane — zero-build ES module, DOM-only rendering (XSS-safe). */
+
+const TABS = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'access', label: 'Users & Tokens' },
+  { id: 'backends', label: 'Backends & Settings' },
+  { id: 'logs', label: 'Audit Logs' },
+];
+
+const state = {
+  authenticated: false,
+  csrf: '',
+  tab: 'overview',
+  metrics: { requests: 0, errors: 0, avg_latency_ms: 0, total_users: 0, active_users: 0, total_tokens: 0, active_tokens: 0 },
+  inflight: [],
+  backends: [],
+  users: [],
+  tokens: [],
+  settings: {},
+  logs: { items: [], total: 0, limit: 100, offset: 0 },
+  logFilters: { user: '', backend: '', status: '', search: '' },
+  feed: [],
+  stream: null,
+  streamConnected: false,
+};
+
+const root = () => document.getElementById('root');
+const modalRoot = () => document.getElementById('modal-root');
+const toastRoot = () => document.getElementById('toast-root');
+
+// Strict DOM construction: untrusted values always land via textContent.
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, val] of Object.entries(attrs || {})) {
+    if (val === null || val === undefined || val === false) continue;
+    if (key.startsWith('on') && typeof val === 'function') {
+      node.addEventListener(key.slice(2).toLowerCase(), val);
+    } else if (key === 'class') {
+      node.className = String(val);
+    } else if (key === 'text') {
+      node.textContent = String(val);
+    } else if (key === 'dataset') {
+      Object.assign(node.dataset, val);
+    } else if (val === true) {
+      node.setAttribute(key, '');
+    } else {
+      node.setAttribute(key, String(val));
+    }
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(
+      child instanceof Node ? child : document.createTextNode(String(child))
+    );
+  }
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function toast(message, kind = '') {
+  const item = el('div', { class: `toast ${kind}`.trim(), text: message });
+  toastRoot().append(item);
+  setTimeout(() => item.remove(), 4500);
+}
+
+function num(value) {
+  return Number(value || 0).toLocaleString('en-US');
+}
+
+function shortTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso).slice(0, 19) : d.toLocaleTimeString('en-GB', { hour12: false });
+}
+
+function shortDateTime(iso) {
+  if (!iso) return 'never';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso).slice(0, 19) : d.toLocaleString('en-GB', { hour12: false });
+}
+
+function shortPath(path) {
+  const s = String(path || '');
+  return s.length > 64 ? s.slice(0, 61) + '…' : s;
+}
+
+function statusGlyph(code) {
+  const c = Number(code || 0);
+  if (!c) return st('—', 'muted');
+  if (c < 300) return st(String(c), 'ok');
+  if (c < 400) return st(String(c), 'accent');
+  if (c < 500) return st(String(c), 'warn');
+  return st(String(c), 'err');
+}
+
+function st(text, kind = 'muted') {
+  const glyph = { ok: '●', accent: '◆', warn: '▲', err: '■', muted: '○' }[kind] || '○';
+  return el('span', { class: `st st-${kind}` }, glyph + ' ' + String(text));
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (!['GET', 'HEAD'].includes(method) && state.csrf) headers['X-CSRF-Token'] = state.csrf;
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method, headers, credentials: 'same-origin',
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (err) {
+    throw new Error('Network error: ' + err.message);
+  }
+  let data = {};
+  try { data = await resp.json(); } catch (_) { /* empty body */ }
+  if (!resp.ok) {
+    if (resp.status === 401 && state.authenticated && path !== '/api/admin/login') {
+      disconnectStream();
+      state.authenticated = false;
+      renderLogin('Session expired — sign in again.');
+    }
+    throw new Error(data.detail || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function modal(title, buildBody, buildFoot) {
+  const close = () => { modalRoot().replaceChildren(); document.removeEventListener('keydown', onKey); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  const box = el('div', { class: 'modal' },
+    el('div', { class: 'modal-head' },
+      el('span', { text: title }),
+      el('button', { class: 'btn btn-xs', type: 'button', onclick: close, text: 'ESC ×' })
+    ),
+    el('div', { class: 'modal-body' }, buildBody(close)),
+    buildFoot ? el('div', { class: 'modal-foot' }, buildFoot(close)) : null
+  );
+  const backdrop = el('div', {
+    class: 'modal-backdrop',
+    onclick: (e) => { if (e.target === backdrop) close(); },
+  }, box);
+  modalRoot().replaceChildren(backdrop);
+  return close;
+}
+
+function field(labelText, input, hint) {
+  return el('div', { class: 'field' },
+    el('label', { text: labelText }),
+    input,
+    hint ? el('div', { class: 'field-hint', text: hint }) : null
+  );
+}
+
+function input(attrs = {}) {
+  return el('input', { type: 'text', ...attrs });
+}
+
+function submitForm(handler) {
+  return (event) => {
+    event.preventDefault();
+    Promise.resolve(handler(event)).catch((err) => toast(err.message, 'err'));
+  };
+}
+
+// -------------------------------------------------------------------- login
+
+function renderLogin(message = '') {
+  state.authenticated = false;
+  const pass = input({ type: 'password', name: 'password', autocomplete: 'current-password', placeholder: '••••••••••••', required: true, autofocus: true });
+  const errBox = el('div', { class: message ? 'alert alert-err' : '', text: message || '' });
+  const submit = el('button', { class: 'btn btn-primary', type: 'submit', text: 'Sign in →' });
+  const form = el('form', {
+    onsubmit: submitForm(async () => {
+      submit.disabled = true;
+      errBox.className = '';
+      errBox.textContent = '';
+      try {
+        const res = await api('/api/admin/login', { method: 'POST', body: { password: pass.value } });
+        state.csrf = res.csrf;
+        state.authenticated = true;
+        pass.value = '';
+        await renderShell();
+      } catch (err) {
+        errBox.className = 'alert alert-err';
+        errBox.textContent = err.message;
+      } finally {
+        submit.disabled = false;
+      }
+    }),
+  },
+    field('Admin password', pass),
+    errBox,
+    el('div', { class: 'btn-row' }, submit)
+  );
+  clear(root());
+  root().append(
+    el('div', { class: 'login-wrap' },
+      el('div', { class: 'login-panel' },
+        el('div', { class: 'login-head' },
+          el('div', { class: 'login-mark', text: 'π' }),
+          el('div', {},
+            el('div', { class: 'login-title', text: 'AI Gateway' }),
+            el('div', { class: 'login-sub', text: 'v2 · control plane · zero default tokens' })
+          )
+        ),
+        form,
+        el('div', { class: 'login-foot' },
+          el('span', { text: 'SCOPED TOKENS' }),
+          el('span', { text: 'AUDITED · HARDENED' })
+        )
+      )
+    )
+  );
+  setTimeout(() => pass.focus(), 30);
+}
+
+// ------------------------------------------------------------------- shell
+
+function renderShell() {
+  clear(root());
+  const nav = el('div', {}, el('div', { class: 'nav-section', text: 'Navigation' }));
+  for (const tab of TABS) {
+    nav.append(el('button', {
+      class: `nav-item ${state.tab === tab.id ? 'active' : ''}`.trim(),
+      type: 'button',
+      dataset: { tab: tab.id },
+      onclick: () => { state.tab = tab.id; renderShell(); renderTab(); },
+    }, tab.label, el('span', { class: 'nav-count', text: tab.id === 'overview' ? 'LIVE' : '' })));
+  }
+
+  const liveGlyph = el('span', { class: 'st st-muted', text: '○ CONNECTING' });
+  const clock = el('span', { class: 'muted', text: '' });
+  if (state.clockTimer) clearInterval(state.clockTimer);
+  state.clockTimer = setInterval(() => {
+    clock.textContent = new Date().toLocaleTimeString('en-GB', { hour12: false }) + ' UTC';
+  }, 1000);
+  clock.textContent = new Date().toLocaleTimeString('en-GB', { hour12: false }) + ' UTC';
+
+  root().append(
+    el('div', { class: 'shell' },
+      el('div', { class: 'topbar' },
+        el('div', { class: 'brand' },
+          el('div', { class: 'brand-mark', text: 'π' }),
+          el('div', { class: 'brand-name', text: 'AI Gateway' }),
+          el('div', { class: 'brand-tag', text: 'V2' })
+        ),
+        el('div', { class: 'topbar-right' },
+          liveGlyph,
+          clock,
+          el('button', {
+            class: 'btn btn-xs', type: 'button', text: 'Sign out',
+            onclick: async () => {
+              try { await api('/api/admin/logout', { method: 'POST' }); } catch (_) { /* ignore */ }
+              disconnectStream();
+              state.streamConnected = false;
+              renderLogin('');
+            },
+          })
+        )
+      ),
+      el('nav', { class: 'sidebar' },
+        nav,
+        el('div', { class: 'sidebar-foot', text: 'SQLITE WAL · SINGLE WRITER' })
+      ),
+      el('main', { class: 'main', id: 'main-content' })
+    )
+  );
+  state.liveGlyph = liveGlyph;
+  renderTab();
+}
+
+function setLive(connected) {
+  state.streamConnected = connected;
+  if (state.liveGlyph) {
+    state.liveGlyph.className = `st ${connected ? 'st-ok' : 'st-warn'}`;
+    state.liveGlyph.textContent = connected ? '● LIVE' : '▲ RECONNECTING';
+  }
+}
+
+function main() {
+  return document.getElementById('main-content');
+}
+
+function pageHead(title, subtitle, ...actions) {
+  return el('div', { class: 'page-head' },
+    el('div', {},
+      el('h1', { class: 'page-title', text: title }),
+      el('div', { class: 'page-sub', text: subtitle })
+    ),
+    el('div', { class: 'btn-row' }, actions)
+  );
+}
+
+function panel(title, body, ...headActions) {
+  return el('section', { class: 'panel' },
+    el('div', { class: 'panel-head' },
+      el('div', { class: 'panel-title', text: title }),
+      el('div', { class: 'btn-row' }, headActions)
+    ),
+    body
+  );
+}
+
+function makeTable(headers, rows, emptyText = 'NO DATA') {
+  const head = el('tr', {}, headers.map((h) => el('th', { text: h })));
+  const body = el('tbody', {}, rows.length
+    ? rows
+    : el('tr', { class: 'empty-row' }, el('td', { colspan: headers.length, text: emptyText })));
+  return el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, head), body));
+}
+
+// ---------------------------------------------------------------- overview
+
+function renderTab() {
+  if (!state.authenticated) return;
+  if (state.tab === 'overview') renderOverview();
+  else if (state.tab === 'access') renderAccess();
+  else if (state.tab === 'backends') renderBackends();
+  else if (state.tab === 'logs') renderLogs();
+}
+
+function kpiGrid(m = state.metrics) {
+  const items = [
+    ['Requests · 24h', num(m.requests), 'ALL PROXY CALLS'],
+    ['Errors · 24h', num(m.errors), 'STATUS ≥ 400'],
+    ['Avg latency', `${Number(m.avg_latency_ms || 0).toFixed(1)} ms`, '24H WINDOW'],
+    ['In-flight', num(state.inflight.length), 'ACTIVE STREAMS'],
+    ['Active tokens', num(m.active_tokens), `OF ${num(m.total_tokens)} TOTAL`],
+    ['Active users', num(m.active_users), `OF ${num(m.total_users)} TOTAL`],
+  ];
+  return el('div', { class: 'kpi-grid' }, items.map(([label, value, sub]) =>
+    el('div', { class: 'kpi' },
+      el('div', { class: 'kpi-label', text: label }),
+      el('div', { class: 'kpi-value', text: value }),
+      el('div', { class: 'kpi-sub', text: sub })
+    )
+  ));
+}
+
+function renderOverview() {
+  const m = main();
+  clear(m);
+  m.append(
+    pageHead('Overview', 'LIVE KPIs · IN-FLIGHT REQUESTS · BACKEND HEALTH',
+      el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Refresh', onclick: () => refreshOverview().catch((e) => toast(e.message, 'err')) })
+    ),
+    el('div', { id: 'overview-kpis' }, kpiGrid())
+  );
+
+  const inflightBody = el('div', { class: 'panel-body flush', id: 'inflight-body' });
+  const healthBody = el('div', { class: 'panel-body', id: 'health-body' });
+  const feedBody = el('div', { class: 'panel-body flush', id: 'feed-body' });
+  m.append(
+    panel('In-Flight Requests', inflightBody),
+    panel('Backend Health', healthBody),
+    panel('Live Request Feed', feedBody)
+  );
+  renderInflight();
+  renderHealth();
+  renderFeed();
+  refreshOverview().catch((e) => toast(e.message, 'err'));
+}
+
+function renderInflight() {
+  const host = document.getElementById('inflight-body');
+  if (!host) return;
+  const rows = state.inflight.map((r) => el('tr', {},
+    el('td', { class: 'mono faint', text: shortTime(r.started_ts) }),
+    el('td', { class: 'mono', text: r.user_name || '—' }),
+    el('td', { class: 'mono muted', text: r.token_prefix || '—' }),
+    el('td', { class: 'mono', text: r.backend || '—' }),
+    el('td', { class: 'mono muted truncate', text: r.model || '—' }),
+    el('td', { class: 'mono truncate', text: `${r.method || ''} ${shortPath(r.path)}` })
+  ));
+  clear(host);
+  host.append(makeTable(['Started', 'User', 'Token', 'Backend', 'Model', 'Request'], rows, 'NO IN-FLIGHT REQUESTS'));
+}
+
+function renderHealth() {
+  const host = document.getElementById('health-body');
+  if (!host) return;
+  clear(host);
+  if (!state.backends.length) {
+    host.append(el('div', { class: 'mono faint', text: 'No backends configured.' }));
+    return;
+  }
+  host.append(el('div', { class: 'health-grid' }, state.backends.map((b) =>
+    el('div', { class: 'health-card' },
+      el('div', { class: 'health-name', text: b.name }),
+      b.status === 'up' ? st('UP', 'ok') : b.status === 'down' ? st('DOWN', 'err') : st('DISABLED', 'muted'),
+      el('div', { class: 'health-meta', text: b.latency_ms != null ? `${b.latency_ms} ms · /health` : (b.error || 'not enabled') })
+    )
+  )));
+}
+
+function renderFeed() {
+  const host = document.getElementById('feed-body');
+  if (!host) return;
+  const rows = state.feed.slice(0, 50).map((r) => el('tr', {},
+    el('td', { class: 'mono faint', text: shortTime(r.ts) }),
+    statusGlyph(r.status),
+    el('td', { class: 'mono', text: r.method || '—' }),
+    el('td', { class: 'mono', text: r.backend || '—' }),
+    el('td', { class: 'mono muted truncate', text: r.model || '—' }),
+    el('td', { class: 'mono', text: r.user_name || '—' }),
+    el('td', { class: 'mono', text: `${Number(r.latency_ms || 0).toFixed(1)} ms` }),
+    el('td', { class: 'mono truncate', text: r.error || shortPath(r.path) })
+  ));
+  clear(host);
+  host.append(makeTable(['Time', 'Status', 'Method', 'Backend', 'Model', 'User', 'Latency', 'Detail'], rows, 'WAITING FOR REQUESTS…'));
+}
+
+async function refreshOverview() {
+  const data = await api('/api/admin/overview');
+  state.metrics = data.metrics || state.metrics;
+  state.inflight = data.inflight || [];
+  state.backends = data.backends || [];
+  if (!state.feed.length && Array.isArray(data.recent)) state.feed = data.recent;
+  const k = document.getElementById('overview-kpis');
+  if (k) k.replaceChildren(kpiGrid());
+  renderInflight();
+  renderHealth();
+  renderFeed();
+}
+
+// ---------------------------------------------------------- users & tokens
+
+function renderAccess() {
+  const m = main();
+  clear(m);
+  m.append(
+    pageHead('Users & Tokens', 'SQLITE-BACKED ACCESS CONTROL · HASHED TOKENS ONLY',
+      el('button', { class: 'btn btn-xs', type: 'button', text: '+ New User', onclick: () => userModal() }),
+      el('button', { class: 'btn btn-primary btn-xs', type: 'button', text: '+ New Token', onclick: () => tokenModal() })
+    ),
+    el('div', { id: 'users-panel' }),
+    el('div', { id: 'tokens-panel' })
+  );
+  loadAccess().catch((e) => toast(e.message, 'err'));
+}
+
+async function loadAccess() {
+  const [u, t] = await Promise.all([api('/api/admin/users'), api('/api/admin/tokens')]);
+  state.users = u.items || [];
+  state.tokens = t.items || [];
+  renderUsers();
+  renderTokens();
+}
+
+function renderUsers() {
+  const host = document.getElementById('users-panel');
+  if (!host) return;
+  const rows = state.users.map((u) => el('tr', {},
+    el('td', { class: 'mono faint', text: String(u.id) }),
+    el('td', { class: 'mono', text: u.name }),
+    el('td', { class: 'mono muted truncate', text: u.note || '—' }),
+    u.status === 'active' ? st('ACTIVE', 'ok') : st('BLOCKED', 'err'),
+    el('td', { class: 'mono muted', text: [u.rpm_limit ? `rpm:${u.rpm_limit}` : '', u.burst_limit ? `burst:${u.burst_limit}` : '', u.concurrency_limit ? `conc:${u.concurrency_limit}` : ''].filter(Boolean).join(' ') || 'default' }),
+    el('td', { class: 'mono', text: `${u.active_token_count || 0} / ${u.token_count || 0}` }),
+    el('td', { class: 'mono faint', text: shortDateTime(u.created_at) }),
+    el('td', { class: 'btn-row' },
+      el('button', {
+        class: `btn btn-xs ${u.status === 'active' ? 'btn-warn' : ''}`.trim(), type: 'button',
+        text: u.status === 'active' ? 'Block' : 'Unblock',
+        onclick: async () => {
+          try {
+            await api(`/api/admin/users/${u.id}/status`, { method: 'POST', body: { status: u.status === 'active' ? 'blocked' : 'active' } });
+            toast('User status updated'); await loadAccess();
+          } catch (e) { toast(e.message, 'err'); }
+        },
+      }),
+      el('button', {
+        class: 'btn btn-xs btn-danger', type: 'button', text: 'Delete',
+        onclick: () => confirmDelete(`Delete user "${u.name}" and all their tokens?`, `/api/admin/users/${u.id}`, loadAccess),
+      })
+    )
+  ));
+  clear(host);
+  host.append(panel(`Users (${state.users.length})`, el('div', { class: 'panel-body flush' },
+    makeTable(['ID', 'Name', 'Note', 'Status', 'Limits', 'Tokens', 'Created', 'Actions'], rows, 'NO USERS — CREATE ONE TO ISSUE TOKENS')
+  )));
+}
+
+function renderTokens() {
+  const host = document.getElementById('tokens-panel');
+  if (!host) return;
+  const rows = state.tokens.map((t) => el('tr', {},
+    el('td', { class: 'mono faint', text: String(t.id) }),
+    el('td', { class: 'mono', text: t.label }),
+    el('td', { class: 'mono', text: t.user_name || `#${t.user_id}` }),
+    el('td', { class: 'mono muted', text: t.prefix + '…' }),
+    el('td', { class: 'mono truncate', text: (t.scopes || []).join(', ') }),
+    el('td', { class: 'mono muted truncate', text: (t.allowed_models || []).join(', ') || '*' }),
+    el('td', { class: 'mono', text: `${t.rpm_override || 'default'} / ${t.burst_override || 'default'}` }),
+    el('td', { class: 'mono', text: num(t.request_count) }),
+    el('td', { class: 'mono faint', text: shortDateTime(t.expires_at) }),
+    t.status === 'active' ? st('ACTIVE', 'ok') : t.status === 'blocked' ? st('BLOCKED', 'warn') : st('REVOKED', 'err'),
+    el('td', { class: 'btn-row' },
+      t.status !== 'blocked' ? el('button', {
+        class: 'btn btn-xs btn-warn', type: 'button', text: 'Block',
+        onclick: async () => {
+          try { await api(`/api/admin/tokens/${t.id}/status`, { method: 'POST', body: { status: 'blocked' } }); toast('Token blocked'); await loadAccess(); }
+          catch (e) { toast(e.message, 'err'); }
+        },
+      }) : el('button', {
+        class: 'btn btn-xs', type: 'button', text: 'Unblock',
+        onclick: async () => {
+          try { await api(`/api/admin/tokens/${t.id}/status`, { method: 'POST', body: { status: 'active' } }); toast('Token unblocked'); await loadAccess(); }
+          catch (e) { toast(e.message, 'err'); }
+        },
+      }),
+      t.status !== 'revoked' ? el('button', {
+        class: 'btn btn-xs btn-warn', type: 'button', text: 'Revoke',
+        onclick: async () => {
+          try { await api(`/api/admin/tokens/${t.id}/status`, { method: 'POST', body: { status: 'revoked' } }); toast('Token revoked'); await loadAccess(); }
+          catch (e) { toast(e.message, 'err'); }
+        },
+      }) : null,
+      el('button', {
+        class: 'btn btn-xs btn-danger', type: 'button', text: 'Delete',
+        onclick: () => confirmDelete(`Delete token "${t.label}" permanently?`, `/api/admin/tokens/${t.id}`, loadAccess),
+      })
+    )
+  ));
+  clear(host);
+  host.append(panel(`Tokens (${state.tokens.length})`, el('div', { class: 'panel-body flush' },
+    makeTable(['ID', 'Label', 'User', 'Prefix', 'Scopes', 'Models', 'RPM/Burst', 'Reqs', 'Expires', 'Status', 'Actions'], rows, 'NO TOKENS — PLAINTEXT IS SHOWN ONLY ONCE AT CREATION')
+  )));
+}
+
+function confirmDelete(message, path, onDone) {
+  modal('Confirm deletion', () => el('div', { class: 'alert alert-warn', text: message }),
+    (close) => el('div', { class: 'btn-row' },
+      el('button', { class: 'btn btn-xs', type: 'button', text: 'Cancel', onclick: close }),
+      el('button', {
+        class: 'btn btn-xs btn-danger', type: 'button', text: 'Delete',
+        onclick: async () => {
+          try { await api(path, { method: 'DELETE' }); toast('Deleted'); close(); await onDone(); }
+          catch (e) { toast(e.message, 'err'); }
+        },
+      })
+    )
+  );
+}
+
+function userModal() {
+  const name = input({ placeholder: 'service-name', required: true });
+  const note = input({ placeholder: 'optional description' });
+  const rpm = input({ type: 'number', min: '0', placeholder: 'default' });
+  const burst = input({ type: 'number', min: '0', placeholder: 'default' });
+  const conc = input({ type: 'number', min: '0', placeholder: 'default' });
+  const submit = el('button', { class: 'btn btn-primary btn-xs', type: 'submit', form: 'user-form', text: 'Create user' });
+  const close = modal('New user', () => el('form', {
+    id: 'user-form',
+    onsubmit: submitForm(async () => {
+      submit.disabled = true;
+      try {
+        await api('/api/admin/users', {
+          method: 'POST',
+          body: {
+            name: name.value.trim(), note: note.value.trim(),
+            rpm_limit: rpm.value || null, burst_limit: burst.value || null,
+            concurrency_limit: conc.value || null,
+          },
+        });
+        toast('User created'); close(); await loadAccess();
+      } finally { submit.disabled = false; }
+    }),
+  },
+    field('Name', name),
+    field('Note', note),
+    el('div', { class: 'form-grid' },
+      field('User RPM limit', rpm),
+      field('User burst limit', burst),
+      field('User concurrency limit', conc)
+    ),
+    el('div', { class: 'field-hint', text: 'Leave limits empty to inherit gateway defaults.' })
+  ), (dismiss) => el('div', { class: 'btn-row' },
+    el('button', { class: 'btn btn-xs', type: 'button', text: 'Cancel', onclick: dismiss }),
+    submit
+  ));
+}
+
+function tokenModal() {
+  if (!state.users.length) {
+    toast('Create a user before issuing tokens', 'warn');
+    return;
+  }
+  const userSel = el('select', {}, state.users.map((u) =>
+    el('option', { value: String(u.id), text: `${u.name} (#${u.id})${u.status !== 'active' ? ' — ' + u.status : ''}` })
+  ));
+  const label = input({ placeholder: 'e.g. local-agent', required: true });
+  const scopes = input({ value: '*', placeholder: '* or openvino,colibri' });
+  const models = input({ placeholder: 'empty = any model, or gpt-4o,llama3' });
+  const rpm = input({ type: 'number', min: '0', placeholder: 'default' });
+  const burst = input({ type: 'number', min: '0', placeholder: 'default' });
+  const expires = input({ type: 'datetime-local' });
+  const formId = 'token-form';
+  const submitBtn = el('button', {
+    class: 'btn btn-primary btn-xs', type: 'submit', form: formId, text: 'Generate token',
+  });
+
+  modal('New access token', (close) => el('form', {
+    id: formId,
+    onsubmit: submitForm(async () => {
+      submitBtn.disabled = true;
+      const expVal = expires.value ? new Date(expires.value).toISOString() : null;
+      try {
+        const res = await api('/api/admin/tokens', {
+          method: 'POST',
+          body: {
+            user_id: Number(userSel.value),
+            label: label.value.trim(),
+            scopes: scopes.value.split(',').map((s) => s.trim()).filter(Boolean),
+            allowed_models: models.value.split(',').map((s) => s.trim()).filter(Boolean),
+            rpm_override: rpm.value || null,
+            burst_override: burst.value || null,
+            expires_at: expVal,
+          },
+        });
+        close();
+        await loadAccess();
+        revealToken(res.token, res.label);
+      } finally { submitBtn.disabled = false; }
+    }),
+  },
+    el('div', { class: 'form-grid' }, field('User', userSel), field('Label', label)),
+    field('Backend scopes', scopes, 'Use * for all backends, or a comma-separated list of backend names.'),
+    field('Allowed models', models, 'Optional comma-separated model allowlist; empty allows any model.'),
+    el('div', { class: 'form-grid' },
+      field('RPM override', rpm), field('Burst override', burst), field('Expires at (local)', expires)
+    )
+  ), () => el('div', { class: 'btn-row' }, submitBtn));
+}
+
+function revealToken(token, label) {
+  const code = el('pre', { class: 'term', text: token });
+  const copy = el('button', { class: 'btn btn-primary btn-xs', type: 'button', text: 'Copy token',
+    onclick: async () => {
+      try { await navigator.clipboard.writeText(token); toast('Token copied to clipboard'); }
+      catch (_) { toast('Clipboard unavailable — select and copy manually', 'warn'); }
+    },
+  });
+  modal('One-time token reveal', () => el('div', {},
+    el('div', { class: 'alert alert-warn', text: `Shown ONCE for "${label}". Store it in your vault now — it cannot be retrieved later.` }),
+    code,
+    el('div', { class: 'field-hint', text: 'Only the SHA-256 hash and a short prefix are persisted.' })
+  ), (close) => el('div', { class: 'btn-row' }, copy,
+    el('button', { class: 'btn btn-xs', type: 'button', text: 'Done', onclick: close })
+  ));
+}
+
+// ------------------------------------------------------ backends & settings
+
+function renderBackends() {
+  const m = main();
+  clear(m);
+  m.append(
+    pageHead('Backends & Settings', 'LIVE BACKEND TOGGLES · GLOBAL QUOTAS · STREAMING LIMITS',
+      el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Reload', onclick: () => loadSettings().catch((e) => toast(e.message, 'err')) })
+    ),
+    el('div', { id: 'backend-toggles' }),
+    el('div', { id: 'settings-form' })
+  );
+  loadSettings().catch((e) => toast(e.message, 'err'));
+}
+
+async function loadSettings() {
+  const data = await api('/api/admin/settings');
+  state.settings = data.settings || {};
+  state.backends = data.backends || [];
+  renderBackendToggles();
+  renderSettingsForm();
+}
+
+function renderBackendToggles() {
+  const host = document.getElementById('backend-toggles');
+  if (!host) return;
+  const checks = {};
+  const rows = state.backends.map((b) => {
+    const cb = el('input', { type: 'checkbox', checked: !!b.enabled });
+    checks[b.name] = cb;
+    return el('div', { class: 'toggle-row' },
+      el('div', {},
+        el('span', { class: 'mono', text: b.name }),
+        ' ',
+        b.upstream_url ? st('CONFIGURED', 'ok') : st('NO UPSTREAM', 'muted')
+      ),
+      cb
+    );
+  });
+  clear(host);
+  host.append(panel('Backend Toggles', el('div', { class: 'panel-body' },
+    el('div', {}, rows),
+    el('div', { class: 'btn-row', style: 'margin-top:12px' },
+      el('button', {
+        class: 'btn btn-primary btn-xs', type: 'button', text: 'Save toggles',
+        onclick: async () => {
+          const overrides = {};
+          for (const [name, cb] of Object.entries(checks)) overrides[name] = cb.checked;
+          try {
+            await api('/api/admin/settings', { method: 'PUT', body: { backends_enabled: overrides } });
+            toast('Backend toggles saved'); await loadSettings();
+          } catch (e) { toast(e.message, 'err'); }
+        },
+      })
+    )
+  )));
+}
+
+function renderSettingsForm() {
+  const host = document.getElementById('settings-form');
+  if (!host) return;
+  const s = state.settings;
+  const fields = [
+    ['ip_rpm', 'Global IP RPM', 'Requests/min allowed per client IP'],
+    ['ip_burst', 'Global IP burst', 'Token-bucket burst per client IP'],
+    ['default_token_rpm', 'Default token RPM', 'Used when a token has no override'],
+    ['default_token_burst', 'Default token burst', 'Used when a token has no override'],
+    ['max_body_bytes', 'Max body bytes', 'Maximum request payload size'],
+    ['max_concurrency_per_backend', 'Max concurrency / backend', 'In-flight streams per backend'],
+    ['stream_timeout_sec', 'Stream timeout (sec)', 'Upstream read timeout for SSE'],
+  ];
+  const inputs = {};
+  const body = el('form', {
+    onsubmit: submitForm(async () => {
+      const payload = {};
+      for (const [key, node] of Object.entries(inputs)) payload[key] = Number(node.value);
+      try {
+        await api('/api/admin/settings', { method: 'PUT', body: payload });
+        toast('Settings saved & applied live'); await loadSettings();
+      } catch (e) { toast(e.message, 'err'); }
+    }),
+  },
+    el('div', { class: 'form-grid' }, fields.map(([key, label, hint]) => {
+      const inp = input({ type: 'number', min: '1', value: String(s[key] ?? ''), required: true });
+      inputs[key] = inp;
+      return field(label, inp, hint);
+    })),
+    el('div', { class: 'btn-row' }, el('button', { class: 'btn btn-primary btn-xs', type: 'submit', text: 'Save settings' }))
+  );
+  clear(host);
+  host.append(panel('Global Limits', el('div', { class: 'panel-body' }, body)));
+}
+
+// ------------------------------------------------------------- audit logs
+
+function renderLogs() {
+  const m = main();
+  clear(m);
+  const f = state.logFilters;
+  const user = input({ value: f.user, placeholder: 'user or id' });
+  const backend = el('select', {},
+    el('option', { value: '', text: 'all backends' }),
+    state.backends.map((b) => el('option', { value: b.name, selected: f.backend === b.name, text: b.name }))
+  );
+  const status = el('select', {},
+    el('option', { value: '', text: 'all status' }),
+    el('option', { value: '0', selected: f.status === '0', text: 'errors (4xx/5xx)' }),
+    ['200', '401', '403', '404', '413', '429', '502', '504'].map((c) =>
+      el('option', { value: c, selected: f.status === c, text: c })
+    )
+  );
+  const search = input({ value: f.search, placeholder: 'path / model / error / ip' });
+  const apply = () => {
+    state.logFilters = {
+      user: user.value.trim(), backend: backend.value,
+      status: status.value, search: search.value.trim(),
+    };
+    loadLogs().catch((e) => toast(e.message, 'err'));
+  };
+  const form = el('form', {
+    class: 'filter-bar',
+    onsubmit: (e) => { e.preventDefault(); apply(); },
+  },
+    field('User', user), field('Backend', backend), field('Status', status), field('Search', search),
+    el('button', { class: 'btn btn-primary btn-xs', type: 'submit', text: 'Apply filters' }),
+    el('button', { class: 'btn btn-xs', type: 'button', text: 'Clear', onclick: () => {
+      user.value = ''; backend.value = ''; status.value = ''; search.value = ''; apply();
+    } })
+  );
+  m.append(
+    pageHead('Audit Logs', 'FILTERABLE REQUEST HISTORY · STREAMED LIVE',
+      el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Refresh', onclick: () => loadLogs().catch((e) => toast(e.message, 'err')) })
+    ),
+    panel('Filters', el('div', { class: 'panel-body' }, form)),
+    el('div', { id: 'logs-table' })
+  );
+  loadLogs().catch((e) => toast(e.message, 'err'));
+}
+
+function logsRow(r) {
+  return el('tr', {},
+    el('td', { class: 'mono faint nowrap', text: shortDateTime(r.ts) }),
+    statusGlyph(r.status),
+    el('td', { class: 'mono muted', text: r.client_ip || '—' }),
+    el('td', { class: 'mono', text: r.user_name || '—' }),
+    el('td', { class: 'mono muted', text: r.token_prefix || '—' }),
+    el('td', { class: 'mono', text: r.backend || '—' }),
+    el('td', { class: 'mono muted truncate', text: r.model || '—' }),
+    el('td', { class: 'mono', text: r.method || '—' }),
+    el('td', { class: 'mono truncate', text: shortPath(r.path) }),
+    el('td', { class: 'mono nowrap', text: `${Number(r.latency_ms || 0).toFixed(1)} ms` }),
+    el('td', { class: 'mono truncate', text: r.error || '' })
+  );
+}
+
+function renderLogsTable() {
+  const host = document.getElementById('logs-table');
+  if (!host) return;
+  const rows = state.logs.items.map(logsRow);
+  clear(host);
+  host.append(panel(`Results (${num(state.logs.total)})`, el('div', { class: 'panel-body flush' },
+    makeTable(['Time', 'Status', 'Client IP', 'User', 'Token', 'Backend', 'Model', 'Method', 'Path', 'Latency', 'Error'], rows, 'NO MATCHING LOG ENTRIES')
+  )));
+  if (state.logs.items.length < state.logs.total) {
+    host.append(el('div', { class: 'panel-body' },
+      el('button', {
+        class: 'btn btn-xs', type: 'button', text: 'Load more',
+        onclick: () => loadLogs(true).catch((e) => toast(e.message, 'err')),
+      })
+    ));
+  }
+}
+
+async function loadLogs(append = false) {
+  const f = state.logFilters;
+  const params = new URLSearchParams({ limit: '100', offset: append ? String(state.logs.items.length) : '0' });
+  if (f.user) params.set('user', f.user);
+  if (f.backend) params.set('backend', f.backend);
+  if (f.status) params.set('status', f.status);
+  if (f.search) params.set('search', f.search);
+  const data = await api('/api/admin/logs?' + params.toString());
+  state.logs = {
+    items: append ? [...state.logs.items, ...(data.items || [])] : (data.items || []),
+    total: data.total || 0, limit: data.limit || 100, offset: data.offset || 0,
+  };
+  renderLogsTable();
+}
+
+// --------------------------------------------------------------- live SSE
+
+function connectStream() {
+  disconnectStream();
+  const es = new EventSource('/api/admin/stream');
+  state.stream = es;
+  es.onopen = () => setLive(true);
+  es.onerror = () => setLive(false);
+  es.addEventListener('snapshot', (evt) => {
+    setLive(true);
+    try {
+      const d = JSON.parse(evt.data);
+      if (d.metrics) state.metrics = d.metrics;
+      if (Array.isArray(d.inflight)) state.inflight = d.inflight;
+      if (Array.isArray(d.backends)) state.backends = d.backends;
+      if (state.tab === 'overview') { renderInflight(); renderHealth(); }
+    } catch (_) { /* ignore malformed */ }
+  });
+  es.addEventListener('metrics', (evt) => {
+    try {
+      const d = JSON.parse(evt.data);
+      if (d.metrics) state.metrics = d.metrics;
+      const k = document.getElementById('overview-kpis');
+      if (k) k.replaceChildren(kpiGrid());
+    } catch (_) { /* ignore */ }
+  });
+  es.addEventListener('inflight', (evt) => {
+    try {
+      const d = JSON.parse(evt.data);
+      if (Array.isArray(d.inflight)) state.inflight = d.inflight;
+      const k = document.getElementById('overview-kpis');
+      if (k) k.replaceChildren(kpiGrid());
+      renderInflight();
+    } catch (_) { /* ignore */ }
+  });
+  es.addEventListener('request', (evt) => {
+    let rec;
+    try { rec = JSON.parse(evt.data); } catch (_) { return; }
+    state.feed.unshift(rec);
+    if (state.feed.length > 100) state.feed.length = 100;
+    if (state.tab === 'overview') renderFeed();
+    if (state.tab === 'logs' && noLogFilters()) {
+      state.logs.items.unshift(rec);
+      state.logs.total += 1;
+      renderLogsTable();
+    }
+  });
+}
+
+function noLogFilters() {
+  const f = state.logFilters;
+  return !f.user && !f.backend && !f.status && !f.search;
+}
+
+function disconnectStream() {
+  if (state.stream) {
+    state.stream.close();
+    state.stream = null;
+  }
+  setLive(false);
+}
+
+// ------------------------------------------------------------------- boot
+
+async function boot() {
+  try {
+    const me = await api('/api/admin/me');
+    state.csrf = me.csrf || '';
+    state.authenticated = true;
+    await renderShell();
+    connectStream();
+  } catch (_) {
+    renderLogin('');
+  }
+}
+
+boot();

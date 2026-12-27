@@ -1,4 +1,4 @@
-# Agnostic AI Gateway — Fluid single-writer stack (default: pve-debian, failover: ubuntu, android)
+# Agnostic AI Gateway v2 — Fluid single-writer stack (SQLite state on named volume)
 services:
   ai-gateway:
     build:
@@ -22,9 +22,12 @@ services:
       - .env
     environment:
       - AI_GATEWAY_CONFIG=/app/config.yaml
-      - TZ=Europe/Paris
+      - AI_GATEWAY_DB_PATH=/data/ai_gateway.db
+      - AI_GATEWAY_WWW_DIR=/app/www
+      - TZ=${TZ:-UTC}
     volumes:
       - ./config.yaml:/app/config.yaml:ro
+      - ai_gateway_data:/data
     networks:
       - proxy
     healthcheck:
@@ -49,6 +52,9 @@ services:
       - "traefik.http.middlewares.ai-gateway-ratelimit.ratelimit.average=60"
       - "traefik.http.middlewares.ai-gateway-ratelimit.ratelimit.burst=30"
       - "com.centurylinklabs.watchtower.enable=false"
+
+volumes:
+  ai_gateway_data:
 
 networks:
   proxy:
