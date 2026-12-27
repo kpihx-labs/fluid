@@ -41,6 +41,9 @@ collect() {
     if command -v tailscale >/dev/null; then
         derp=$(timeout 4 tailscale status --json 2>/dev/null | jq -r '.Self.Relay // empty' 2>/dev/null)
     fi
+    if [[ -z $ip ]]; then
+        ip=$(timeout 3 curl -fsS https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n1)
+    fi
     lid=$(awk 'tolower($2) ~ /^(open|closed)$/ {print tolower($2); exit}' /proc/acpi/button/lid/*/state 2>/dev/null)
     read -r uptime _ </proc/uptime || uptime=''
     uptime=${uptime%%.*}

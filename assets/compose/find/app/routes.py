@@ -122,7 +122,7 @@ def propagate_ble(conn, observer, ts, now, beacons, fix):
 
 
 def backfill_witnesses(conn, observer, ts, now, telemetry, fix):
-    if not (telemetry.get("bssids") or telemetry.get("ssid")):
+    if not (telemetry.get("bssids") or telemetry.get("ssid") or telemetry.get("public_ip")):
         return
     phone = {
         "device_id": observer["id"], "name": observer["name"], "ts": ts,
@@ -137,7 +137,7 @@ def backfill_witnesses(conn, observer, ts, now, telemetry, fix):
     for candidate in candidates:
         data = json.loads(candidate["telemetry"])
         macs = {ap["mac"].casefold() for ap in data.get("bssids", [])}
-        if inherited := witness_fix(phone, macs, data.get("ssid"), data.get("network_type")):
+        if inherited := witness_fix(phone, macs, data.get("ssid"), data.get("network_type"), data.get("public_ip")):
             conn.execute("UPDATE reports SET lat=?,lon=?,accuracy_m=?,source=?,attribution=? WHERE id=?",
                          (*fix_values(inherited), candidate["id"]))
             propagate_ble(
@@ -162,6 +162,19 @@ def apply_report(request, db, hashed, channel, report, external=None, extra=None
     ts = report.ts.timestamp() if report.ts is not None else now
     if ts < now - settings.history_days * 86400:
         raise HTTPException(422, "Report is older than the retention window")
+    if report.public_ip is None:
+        raw_ip = (
+            request.headers.get("cf-connecting-ip")
+            or (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        )
+        if raw_ip:
+            try:
+                from ipaddress import ip_address
+                parsed = ip_address(raw_ip)
+                if parsed.is_global:
+                    report = report.model_copy(update={"public_ip": parsed})
+            except ValueError:
+                pass
     telemetry = report.model_dump(
         mode="json", exclude={"device_id", "ts", "lat", "lon", "accuracy_m"}, exclude_none=True,
     )
@@ -177,7 +190,7 @@ def apply_report(request, db, hashed, channel, report, external=None, extra=None
         if inserted and fix:
             observer = conn.execute("SELECT id,name,category FROM devices WHERE id=?", (target,)).fetchone()
             propagate_ble(conn, observer, ts, now, telemetry.get("ble_beacons"), fix)
-            if channel == "checkin" and fix.source == "gps" and observer["category"] in {"phone", "tablet"}:
+            if fix.source == "gps" and observer["category"] in {"phone", "tablet"}:
                 backfill_witnesses(conn, observer, ts, now, telemetry, fix)
         if not inserted:
             saved = conn.execute(

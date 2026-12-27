@@ -48,6 +48,7 @@ def adapt(protocol, data):
         return external, Report(
             lat=data.get("lat"), lon=data.get("lon"), ts=data.get("tst"),
             accuracy_m=data.get("acc"), battery_pct=data.get("batt"),
+            ssid=data.get("SSID") or data.get("ssid"),
             charging={1: False, 2: True, 3: True}.get(data.get("bs")) if isinstance(data.get("bs"), int) else None,
         ), {}
     if protocol == "osmand":

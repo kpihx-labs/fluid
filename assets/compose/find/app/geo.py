@@ -75,17 +75,18 @@ class Resolver:
 
     def witness(self, conn, device_id, ts, report):
         macs = {ap.mac.lower() for ap in report.bssids}
-        if len(macs) < 2 and not report.ssid:
+        pub_ip = str(report.public_ip) if report.public_ip and report.public_ip.is_global else None
+        if len(macs) < 2 and not report.ssid and not pub_ip:
             return None
         rows = conn.execute(
             """SELECT r.*, d.name FROM reports r JOIN devices d ON d.id=r.device_id
-               WHERE r.channel='checkin' AND r.source='gps' AND r.device_id!=?
+               WHERE r.source='gps' AND r.device_id!=?
                AND d.category IN ('phone','tablet') AND r.ts BETWEEN ? AND ?
                ORDER BY ABS(r.ts - ?), r.id DESC""",
             (device_id, ts - 600, ts + 600, ts),
         )
         for row in rows:
-            if fix := witness_fix(row, macs, report.ssid, report.network_type):
+            if fix := witness_fix(row, macs, report.ssid, report.network_type, pub_ip):
                 return fix
         return None
 
@@ -108,16 +109,27 @@ class Resolver:
         return None
 
 
-def witness_fix(phone, macs, ssid, network_type):
+def witness_fix(phone, macs, ssid, network_type, public_ip=None):
     data = json.loads(phone["telemetry"])
     shared = macs.intersection(ap["mac"].lower() for ap in data.get("bssids", []))
-    hotspot = ssid and ssid == data.get("ssid") and (
+    phone_ssid = data.get("ssid")
+    same_ssid = bool(ssid and phone_ssid and ssid == phone_ssid)
+    hotspot = same_ssid and (
         network_type == "hotspot" or data.get("network_type") == "hotspot"
     )
-    if len(shared) >= 2 or hotspot:
-        return Fix(phone["lat"], phone["lon"], max(30, phone["accuracy_m"] or 0), "phone-witness", {
+    phone_ip = data.get("public_ip")
+    same_ip = bool(public_ip and phone_ip and str(public_ip) == str(phone_ip))
+    if len(shared) >= 2 or hotspot or same_ssid or same_ip:
+        matched_by = (
+            "bssids" if len(shared) >= 2
+            else "hotspot" if hotspot
+            else "ssid" if same_ssid
+            else "public_ip"
+        )
+        acc_floor = 30 if matched_by in ("bssids", "hotspot") else 150
+        return Fix(phone["lat"], phone["lon"], max(acc_floor, phone["accuracy_m"] or 0), "phone-witness", {
             "device_id": phone["device_id"], "device_name": phone["name"], "ts": phone["ts"],
-            "matched_by": "bssids" if len(shared) >= 2 else "hotspot",
+            "matched_by": matched_by,
             "shared_bssids": len(shared),
         })
     return None
