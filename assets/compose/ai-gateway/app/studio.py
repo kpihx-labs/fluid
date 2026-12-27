@@ -587,6 +587,103 @@ def _merge_model_info(
     return out
 
 
+# Host-agnostic, concise live-UI guidance for natively introspected backends.
+# No domains, IPs, credentials or host-specific model IDs: only runtime classes
+# and trade-offs derived from the backend's own discovery contract.
+NATIVE_GUIDANCE: dict[str, dict[str, Any]] = {
+    "openvino": {
+        "summary": "GPU-accelerated local LLM/VLM serving with live-discovered models, context lengths and modalities.",
+        "when_to_use": "General chat, reasoning and multimodal prompts on GPU hosts; use ~0.6B-class models for fast replies, 4B/9B-class models for deeper reasoning, and VL-capable checkpoints when images must be read.",
+        "limitations": "Only installed models are available; larger checkpoints use more VRAM and longer context increases prefill time. Reasoning checkpoints may emit <think> blocks.",
+        "speed_hint": "Fast streaming on GPU; first-token latency scales with model size and context length.",
+        "tips": [
+            "Pick a ~0.6B model for latency-sensitive chat, 4B/9B-class for multi-step reasoning, and a VL (text+image) model for visual input.",
+            "Check the live context-length and modality badges before sending long documents or images.",
+            "Reasoning output may contain <think>...</think>; Studio collapses it into the Reasoning block.",
+            "Keep a single in-flight request per GPU model (single-flight) to avoid contention and out-of-memory failures.",
+            "Stream SSE responses for lower perceived latency.",
+        ],
+    },
+    "colibri": {
+        "summary": "Ultra-compact quantized local LLM serving with a low RAM/VRAM footprint and long context windows (e.g. compact 4B-class builds around 64K context).",
+        "when_to_use": "Prefer over OpenVINO when memory is tight, cold start must be quick, or long-context work needs a compact quantized runtime; also serves typed /v1/systemone decisions when enabled.",
+        "limitations": "Quantization trades some reasoning depth for footprint; available checkpoints come from live /v1/models and may be text-only.",
+        "speed_hint": "Fast warm responses with low overhead; long prompts add prefill time.",
+        "tips": [
+            "Compare live context_length and modalities with OpenVINO before choosing a provider.",
+            "Well suited to long-context extraction or constrained hosts where a larger runtime will not fit.",
+            "Use Auto (/v1) to route by model ID when both OpenAI-compatible backends are enabled.",
+            "Keep concurrent requests low so the compact runtime stays responsive.",
+        ],
+    },
+    "ollaya": {
+        "summary": "Zero-thinking System-1 typed decisions: one-shot noul, bool and choice answers with calibrated confidence and ordered multi-infra failover.",
+        "when_to_use": "Triage, routing, spam and eligibility gates that need structured probabilities in ~100ms warm rather than free-form chain-of-thought prose.",
+        "limitations": "Not a chat or multi-turn reasoning engine; it only returns the typed questions supplied. Ambiguous scores must escalate instead of acting.",
+        "speed_hint": "~100ms warm per decision batch; scales with question count and state length.",
+        "tips": [
+            "Act on noul >= 0.8, decline on <= 0.2, and escalate the ambiguous middle band.",
+            "Use choice (enum) with explicit per-option criteria and require >= 0.6 confidence.",
+            "Use bool for crisp true/false flags; keep instructions short and literal.",
+            "Ordered upstream failover keeps decisions available when the first infra node is unreachable.",
+        ],
+    },
+    "qmd": {
+        "summary": "Local markdown knowledge search over live-discovered collections via JSON-RPC MCP: lexical BM25, vector semantic, hybrid rerank and HyDE expansion.",
+        "when_to_use": "Search indexed local markdown notes without cloud transfer; scope to one or more live collections to keep results relevant.",
+        "limitations": "Only indexed markdown collections are searchable; vector modes require a built vector index (see status.hasVectorIndex), and hybrid/HyDE depend on embedding and rerank/LLM availability.",
+        "speed_hint": "Lexical BM25 ~100ms; vector, hybrid and HyDE add embedding and reranking latency.",
+        "tips": [
+            "Start with hybrid (query) for general questions, lex (search) for exact keywords/identifiers, vec (vsearch) for semantic similarity, and hyde for conceptual expansion.",
+            "Select specific live collections instead of searching everything when unrelated notes dilute relevance.",
+            "Use 'Read' on a hit to open the exact document URI with line numbers.",
+        ],
+        "mode_guidance": {
+            "hybrid": {
+                "summary": "Hybrid query: BM25 lexical recall combined with vector similarity and LLM reranking.",
+                "when_to_use": "Default mode for natural-language questions across one or more markdown collections.",
+                "limitations": "Needs a vector index and a working reranker; rerank adds latency and depends on LLM availability.",
+                "speed_hint": "BM25 + vector + rerank; slower than pure lexical search but higher precision.",
+                "tips": [
+                    "Toggle rerank in Advanced Parameters when you want faster recall without the final ranking pass.",
+                    "Combine with collection scoping to avoid diluting candidates.",
+                ],
+            },
+            "lex": {
+                "summary": "Lexical BM25 via search: exact keyword and identifier matching.",
+                "when_to_use": "Known symbols, error strings, config keys, file names or rare exact terms.",
+                "limitations": "No semantic expansion; misses paraphrases and synonyms.",
+                "speed_hint": "~100ms for local BM25 over indexed markdown.",
+                "tips": [
+                    "Search for literals such as identifiers, flags or log messages.",
+                    "Use short queries; add collections to narrow exact matches further.",
+                ],
+            },
+            "vec": {
+                "summary": "Vector semantic search via vsearch: embedding-based similarity.",
+                "when_to_use": "Conceptual questions where the wording differs from the documents.",
+                "limitations": "Requires a built vector index; can return loosely related passages for exact identifier lookups.",
+                "speed_hint": "Embedding the query plus vector scan; typically faster than hybrid rerank.",
+                "tips": [
+                    "Check status.hasVectorIndex before relying on vector modes.",
+                    "Use natural-language phrasing of the concept rather than exact symbols.",
+                ],
+            },
+            "hyde": {
+                "summary": "HyDE expansion: generates a hypothetical answer and searches against it.",
+                "when_to_use": "Exploratory or abstract questions when useful keywords are unknown.",
+                "limitations": "Depends on a generating model and vector index; hypothetical phrasing can bias recall.",
+                "speed_hint": "Slower than lex/vec because of the extra generation step.",
+                "tips": [
+                    "Provide an optional intent to disambiguate broad conceptual questions.",
+                    "Fall back to hybrid or lex when an exact answer string is already known.",
+                ],
+            },
+        },
+    },
+}
+
+
 async def introspect_openvino(cfg: dict[str, Any]) -> dict[str, Any]:
     """Live OpenAI /v1/models + LiteLLM /v1/model/info (context length, modalities)."""
     (models_raw, _), (info_raw, _) = await asyncio.gather(
@@ -601,7 +698,7 @@ async def introspect_openvino(cfg: dict[str, Any]) -> dict[str, Any]:
         [{"id": _model_id(item), **item} if _model_id(item) else item for item in candidates],
         info_items,
     )
-    return {"models": models, "model_info": info_items}
+    return {"models": models, "model_info": info_items, "guidance": NATIVE_GUIDANCE["openvino"]}
 
 
 async def introspect_colibri(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -632,7 +729,7 @@ async def introspect_colibri(cfg: dict[str, Any]) -> dict[str, Any]:
         if mid and mid not in seen:
             seen.add(mid)
             models.append({**item, "id": mid})
-    return {"models": models}
+    return {"models": models, "guidance": NATIVE_GUIDANCE["colibri"]}
 
 
 async def introspect_ollaya(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -652,7 +749,11 @@ async def introspect_ollaya(cfg: dict[str, Any]) -> dict[str, Any]:
             "description": item.get("description") or "",
             "release_date": item.get("release_date"),
         })
-    return {"models": models, "default_model": models[0]["id"] if models else ""}
+    return {
+        "models": models,
+        "default_model": models[0]["id"] if models else "",
+        "guidance": NATIVE_GUIDANCE["ollaya"],
+    }
 
 
 async def introspect_capabilities(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -758,6 +859,7 @@ async def introspect_qmd(cfg: dict[str, Any]) -> dict[str, Any]:
             {"value": "vec", "label": "Vector Semantic (vsearch · embeddings)"},
             {"value": "hyde", "label": "HyDE Expansion (hypothetical answer)"},
         ],
+        "guidance": NATIVE_GUIDANCE["qmd"],
         "serverInfo": init_result.get("serverInfo") if isinstance(init_result, dict) else None,
         "instructions": init_result.get("instructions") if isinstance(init_result, dict) else None,
         "transport": "mcp",

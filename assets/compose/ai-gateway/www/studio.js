@@ -74,6 +74,76 @@ function advanced(title = 'Advanced Parameters', hint = '', ...children) {
   return el('details', { class: 'st-advanced' }, summary, el('div', { class: 'st-advanced-body' }, ...children));
 }
 
+// Self-documenting, collapsed-by-default live guidance accordion.
+// Renders ONLY fields present on the live /studio/schema entry; returns null
+// (gracefully hidden) when no guidance exists. options: { title, marker, dataPrefix, speedBadge }.
+function guidanceAccordion(entry, options = {}) {
+  const g = entry && typeof entry === 'object' ? entry : null;
+  const description = String(g?.summary || g?.description || '').trim();
+  const when = String(g?.when_to_use || '').trim();
+  const limitations = String(g?.limitations || '').trim();
+  const speed = String(g?.speed_hint || '').trim();
+  const tips = Array.isArray(g?.tips) ? g.tips.map((t) => String(t || '').trim()).filter(Boolean) : [];
+  if (!description && !when && !limitations && !speed && !tips.length) return null;
+
+  const attrs = { class: 'st-guide' };
+  if (options.marker) attrs[options.marker] = '';
+  const rowAttrs = (key) => {
+    const out = { class: 'st-guide-row', [`data-guide-${key}`]: '' };
+    if (options.dataPrefix) out[`data-${options.dataPrefix}-${key}`] = '';
+    return out;
+  };
+  const addRow = (label, text, key) => text
+    ? el('div', rowAttrs(key),
+        el('span', { class: 'st-guide-label', text: label }),
+        el('span', { class: 'st-guide-text', text }))
+    : null;
+
+  const title = String(options.title || 'Guide');
+  const speedChip = speed && options.speedBadge !== false
+    ? el('span', { class: 'st-guide-speed' }, badge(speed, 'accent')) : null;
+  const summary = el('summary', { class: 'st-guide-summary' },
+    el('span', { class: 'st-guide-caret', text: '▸' }),
+    el('span', { class: 'st-guide-icon', text: 'ⓘ' }),
+    el('span', { text: `Guide · ${title}` }),
+    speedChip
+  );
+  const rows = [
+    addRow('Description', description, 'description'),
+    addRow('When to use', when, 'when'),
+    addRow('Limitations', limitations, 'limitations'),
+    addRow('Speed', speed, 'speed'),
+    tips.length ? el('div', rowAttrs('tips'),
+      el('span', { class: 'st-guide-label', text: 'Tips' }),
+      el('ul', { class: 'st-guide-tips' }, tips.map((t) => el('li', { text: t })))) : null,
+  ];
+  return el('details', attrs, summary, el('div', { class: 'st-guide-body' }, ...rows));
+}
+
+// Merge live guidance objects (e.g. Auto /v1 or a selected mode/backend override).
+function mergeGuidance(...entries) {
+  const list = entries.filter((g) => g && typeof g === 'object');
+  if (!list.length) return null;
+  const collect = (key, sep = ' ') => list.map((g) => g[key]).filter(Boolean).join(sep);
+  const tips = list.flatMap((g) => Array.isArray(g.tips) ? g.tips : []);
+  return {
+    summary: collect('summary'),
+    when_to_use: collect('when_to_use'),
+    limitations: collect('limitations'),
+    speed_hint: collect('speed_hint', ' · '),
+    tips,
+  };
+}
+
+// Selected live mode/backend guidance overrides the general guidance fields,
+// retaining general tips when the specific entry has none.
+function overlayGuidance(base, overlay) {
+  if (!base && !overlay) return null;
+  const out = { ...(base || {}), ...(overlay || {}) };
+  if (overlay && !overlay.tips && base?.tips) out.tips = base.tips;
+  return out;
+}
+
 // Live-discovered chip group (single selection) with description/latency hints.
 function chipGroup(items, initial, onSelect, hintFn = null) {
   const bar = el('div', { class: 'st-chips' });
@@ -670,6 +740,7 @@ function buildChat(app) {
   const providerSel = select([], { onchange: () => { refreshModels(); app.refreshInspector(); } });
   const modelSel = select([['', 'auto / first live model']], { onchange: () => { renderModelBadges(); app.refreshInspector(); } });
   const modelBadges = el('div', { class: 'st-badge-row' });
+  const guideHost = el('div', { class: 'st-guide-host' });
   const promptIn = textarea({ rows: '3', placeholder: 'Ask anything…' });
   promptIn.value = 'Explain in three short bullets why streaming responses feel faster.';
   const systemIn = textarea({ rows: '2', placeholder: 'Optional system prompt…' });
@@ -698,6 +769,15 @@ function buildChat(app) {
           labelFn: (m) => `${m.id}${m.context_length ? ' · ' + ctxLabel(m.context_length) : ''}` });
     setSelectOptions(modelSel, opts, cur);
     renderModelBadges();
+    renderGuide();
+  }
+  function renderGuide() {
+    clear(guideHost);
+    const b = providerSel.value || 'v1';
+    const entry = b === 'v1'
+      ? mergeGuidance(...PROVIDERS.map((p) => app.backend(p).guidance))
+      : app.backend(b).guidance;
+    guideHost.append(guidanceAccordion(entry, { title: b === 'v1' ? 'Auto (/v1)' : b }));
   }
   function refreshAll() {
     setSelectOptions(providerSel, providerOptions(), providerSel.value);
@@ -719,6 +799,7 @@ function buildChat(app) {
       field('Model', modelSel)
     ),
     modelBadges,
+    guideHost,
     field('Your prompt', promptIn),
     advanced('Advanced Parameters', 'system prompt · sampling · streaming',
       field('System prompt', systemIn),
@@ -872,6 +953,7 @@ function buildSystemOne(app) {
   const backendSel = select([], { onchange: () => { refreshModels(); app.refreshInspector(); } });
   const modelSel = select([['', 'auto / first live model']]);
   const modelHint = el('div', { class: 'st-hint' });
+  const guideHost = el('div', { class: 'st-guide-host' });
   const stateIn = textarea({ rows: '3', placeholder: 'Describe the state to evaluate…' });
   stateIn.value = 'Customer says: I was charged twice and want a refund.';
   const questionsHost = el('div', { class: 'st-form-stack' });
@@ -894,6 +976,11 @@ function buildSystemOne(app) {
       ? (models.find((m) => m.id === modelSel.value)?.description || `${models.length} live decision models discovered`)
       : 'No live decision models discovered for this provider.';
     if (sel) sel.title = modelHint.textContent;
+    renderGuide();
+  }
+  function renderGuide() {
+    clear(guideHost);
+    guideHost.append(guidanceAccordion(app.backend('ollaya').guidance, { title: 'System-1 · ollaya' }));
   }
   function refreshAll() {
     setSelectOptions(backendSel, providerOptions(), backendSel.value || 'ollaya');
@@ -965,6 +1052,7 @@ function buildSystemOne(app) {
   const node = el('div', { class: 'st-form-stack' },
     el('div', { class: 'st-form-grid' }, field('Provider', backendSel), field('Live model', modelSel)),
     modelHint,
+    guideHost,
     presetBar,
     field('State / context', stateIn),
     el('div', { class: 'st-card-head' },
@@ -973,7 +1061,7 @@ function buildSystemOne(app) {
     ),
     questionsHost,
     advanced('Advanced Parameters', 'decision gates',
-      el('div', { class: 'st-notice', text: 'Gates: noul ≥ 0.8 / ≤ 0.2 to act, enum/choice ≥ 0.6. Ambiguous scores should escalate.' })
+      el('div', { class: 'st-hint', text: 'All questions are submitted in a single typed request.' })
     )
   );
 
@@ -1065,6 +1153,7 @@ function buildAudioId(app) {
   const rec = recorderWidget(app, 'audio-id', () => app.refreshInspector());
   const modeSel = select([], { onchange: () => { renderModeHint(); app.refreshInspector(); } });
   const modeHint = el('div', { class: 'st-hint' });
+  const guideHost = el('div', { class: 'st-guide-host' });
   const defaults = () => app.optionsFor('web', 'audio').defaults || {};
   const offsetIn = input({ type: 'number', step: '0.1', min: '0', value: String(defaults().offset ?? 0) });
   const durationIn = input({ type: 'number', step: '1', min: '1', value: String(defaults().duration ?? 12) });
@@ -1073,6 +1162,16 @@ function buildAudioId(app) {
     const modes = app.optionsFor('web', 'audio').modes || [];
     const hit = modes.find((m) => (m.value ?? m.id) === modeSel.value);
     modeHint.textContent = hit?.description || '';
+    renderGuide();
+  }
+  function renderGuide() {
+    clear(guideHost);
+    const audio = app.optionsFor('web', 'audio');
+    const hit = (audio.modes || []).find((m) => (m.value ?? m.id) === modeSel.value);
+    const tips = [...(Array.isArray(audio.guidance?.tips) ? audio.guidance.tips : [])];
+    if (hit?.description && !tips.includes(hit.description)) tips.push(hit.description);
+    const entry = audio.guidance ? { ...audio.guidance, tips } : null;
+    guideHost.append(guidanceAccordion(entry, { title: `Shazam Audio ID · ${modeSel.value || 'mode'}` }));
   }
   function refreshAll() {
     const modes = app.optionsFor('web', 'audio').modes || [];
@@ -1090,6 +1189,7 @@ function buildAudioId(app) {
     rec.node,
     field('Recognition mode', modeSel),
     modeHint,
+    guideHost,
     advanced('Advanced Parameters', 'clip window',
       el('div', { class: 'st-form-grid' },
         field('Offset (s)', offsetIn),
@@ -1139,6 +1239,7 @@ function buildAudioId(app) {
 function buildVoice(app) {
   let subtab = 'tts';
   const host = el('div');
+  const guideHost = el('div', { class: 'st-guide-host' });
   const ttsText = textarea({ rows: '4', placeholder: 'Text to synthesize…' });
   ttsText.value = 'Hello from the agnostic AI Gateway Studio.';
   const langSel = select([['', 'All languages']]);
@@ -1241,7 +1342,15 @@ function buildVoice(app) {
       rateIn.placeholder = `${s.rate.default || '+0%'} · ${s.rate.format} (${s.rate.min}..${s.rate.max})`;
       pitchIn.placeholder = `${s.pitch?.default || '+0Hz'} · ${s.pitch?.format || ''} (${s.pitch?.min ?? -100}..${s.pitch?.max ?? 100})`;
     }
+    renderGuide();
     app.refreshInspector();
+  }
+  function renderGuide() {
+    clear(guideHost);
+    guideHost.append(guidanceAccordion(
+      subtab === 'tts' ? ttsSchema().guidance : sttSchema().guidance,
+      { title: subtab === 'tts' ? 'TTS · Text → Speech' : 'STT · Speech → Text' }
+    ));
   }
 
   langSel.addEventListener('change', () => { refreshVoices(); app.refreshInspector(); });
@@ -1251,6 +1360,7 @@ function buildVoice(app) {
     clear(host);
     if (subtab === 'tts') {
       host.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Text', ttsText),
         field('Language', langSel),
         el('div', { class: 'st-field' },
@@ -1269,6 +1379,7 @@ function buildVoice(app) {
       ));
     } else {
       host.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         rec.node,
         el('div', { class: 'st-form-grid' },
           field('Engine', sttBackend),
@@ -1277,6 +1388,7 @@ function buildVoice(app) {
         field('Language', sttLang)
       ));
     }
+    renderGuide();
     app.refreshInspector();
   }
   const tabs = subtabs([['tts', 'TTS · Text → Speech'], ['stt', 'STT · Speech → Text']], subtab, (id) => { subtab = id; renderSub(); });
@@ -1362,7 +1474,7 @@ function buildVision(app) {
   const nobgFgThreshold = input({ placeholder: '0.0 – 1.0 (optional)' });
   const nobgStrict = el('input', { type: 'checkbox' });
   const nobgTrim = el('input', { type: 'checkbox' });
-  const nobgGuide = el('div', { class: 'st-card st-nobg-guide', 'data-nobg-guide': '' });
+  const guideHost = el('div', { class: 'st-guide-host' });
   const nobgAdvancedHost = el('div');
   const ocrDrop = dropzoneWidget('image/*', 'PNG, JPG, WebP · drag, drop or paste', () => app.refreshInspector());
   const ocrBackend = select([]);
@@ -1387,31 +1499,24 @@ function buildVision(app) {
   }
 
   function renderNobgGuide() {
-    clear(nobgGuide);
-    const meta = nobgMeta();
-    const id = meta.id || nobgBackend.value || 'auto';
-    const rows = [];
-    const addRow = (label, text, key) => {
-      if (!text) return;
-      rows.push(el('div', { class: 'st-nobg-guide-row', [`data-nobg-${key}`]: '' },
-        el('span', { class: 'st-nobg-guide-label', text: label }),
-        el('span', { class: 'st-nobg-guide-text', text })
-      ));
-    };
-    addRow('Description', meta.description, 'description');
-    addRow('When to use', meta.when_to_use, 'when');
-    addRow('Limitations', meta.limitations, 'limitations');
-    addRow('Speed', meta.speed_hint, 'speed');
-    nobgGuide.append(
-      el('div', { class: 'st-card-head' },
-        el('span', { class: 'st-card-title', text: `Backend guidance · ${meta.label || id}` }),
-        el('div', { class: 'st-badge-row' },
-          badge(`BACKEND ${id}`, 'violet'),
-          meta.speed_hint ? badge(`SPEED ${meta.speed_hint}`, 'accent') : null
-        )
-      ),
-      el('div', { class: 'st-nobg-guide-body' }, ...rows)
-    );
+    renderGuide();
+  }
+  function renderGuide() {
+    clear(guideHost);
+    if (subtab === 'nobg') {
+      const meta = nobgMeta();
+      const id = meta.id || nobgBackend.value || 'auto';
+      const tips = Array.isArray(nobgSchema().guidance?.tips) ? nobgSchema().guidance.tips : [];
+      guideHost.append(guidanceAccordion({ ...meta, tips }, {
+        title: `Remove Background · ${meta.label || id}`,
+        marker: 'data-nobg-guide',
+        dataPrefix: 'nobg',
+      }));
+    } else if (subtab === 'generate') {
+      guideHost.append(guidanceAccordion(imgSchema().guidance, { title: 'Generate' }));
+    } else {
+      guideHost.append(guidanceAccordion(ocrSchema().guidance, { title: 'OCR' }));
+    }
   }
 
   function renderNobgControls() {
@@ -1485,7 +1590,7 @@ function buildVision(app) {
       empty: null,
       labelFn: (b) => `${b.label || b.id}${b.speed_hint ? ` · ${b.speed_hint}` : ''}`,
     }), nobgBackend.value || defaultBackend);
-    renderNobgGuide();
+    renderGuide();
     renderNobgControls();
     const os = ocrSchema();
     setSelectOptions(ocrLang, toOptions([...(os.languages || []), ...(os.combos || [])], { empty: null }), ocrLang.value || os.default_lang || '');
@@ -1513,6 +1618,7 @@ function buildVision(app) {
     clear(container);
     if (subtab === 'generate') {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Prompt', promptIn),
         el('div', { class: 'st-form-grid' },
           field('Model / Checkpoint', modelSel),
@@ -1531,14 +1637,15 @@ function buildVision(app) {
       renderGallery();
     } else if (subtab === 'nobg') {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Source image', nobgDrop.node),
         field('Backend', nobgBackend),
-        nobgGuide,
         nobgAdvancedHost,
         el('div', { class: 'st-notice', text: 'After removal, drag the divider to compare original vs transparent PNG.' })
       ));
     } else {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Image', ocrDrop.node),
         el('div', { class: 'st-form-grid' },
           field('Language', ocrLang),
@@ -1546,6 +1653,7 @@ function buildVision(app) {
         )
       ));
     }
+    renderGuide();
     app.refreshInspector();
   }
   const tabs = subtabs([['generate', 'Generate'], ['nobg', 'Remove Background'], ['ocr', 'OCR']], subtab, (id) => { subtab = id; renderSub(); });
@@ -1626,6 +1734,7 @@ function buildVision(app) {
 function buildDocuments(app) {
   let subtab = 'extract';
   const container = el('div');
+  const guideHost = el('div', { class: 'st-guide-host' });
   const pdfExtractDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · fast, OCR or rich mode');
   const pdfAuditDrop = dropzoneWidget('application/pdf,.pdf', 'PDF document · metadata, fonts and scan detection');
   const videoDrop = dropzoneWidget('video/*,.mp4,.mkv,.mov,.webm', 'Video file · async 202 job with live polling');
@@ -1640,9 +1749,30 @@ function buildDocuments(app) {
   const pdfSchema = () => app.schemaFor('k-ais', 'pdf');
   const videoSchema = () => app.schemaFor('k-ais', 'video');
 
+  function renderGuide() {
+    clear(guideHost);
+    if (subtab === 'extract') {
+      const pdf = pdfSchema();
+      const mode = modeChips.value();
+      guideHost.append(guidanceAccordion(
+        overlayGuidance(pdf.guidance, pdf.mode_metadata?.[mode]),
+        { title: `PDF Extract · ${mode || 'mode'}` }
+      ));
+    } else if (subtab === 'audit') {
+      guideHost.append(guidanceAccordion(pdfSchema().guidance, { title: 'PDF Audit' }));
+    } else {
+      const vs = videoSchema();
+      guideHost.append(guidanceAccordion(
+        overlayGuidance(vs.guidance, vs.sampling_mode_metadata?.[samplingSel.value]),
+        { title: `Video Digest · ${samplingSel.value || 'sampling'}` }
+      ));
+    }
+  }
+  samplingSel.addEventListener('change', () => { renderGuide(); app.refreshInspector(); });
+
   function refreshLiveOptions() {
     const modes = pdfSchema().extract_modes || [];
-    const rebuilt = chipGroup(modes, modeChips.value() || modes[0] || '', () => app.refreshInspector(),
+    const rebuilt = chipGroup(modes, modeChips.value() || modes[0] || '', () => { renderGuide(); app.refreshInspector(); },
       (m) => typeof m === 'object' ? `${m.id || m} extraction` : `${m} extraction`);
     modeChips.node.replaceWith(rebuilt.node);
     Object.assign(modeChips, { node: rebuilt.node, value: rebuilt.value, select: rebuilt.select });
@@ -1652,6 +1782,7 @@ function buildDocuments(app) {
     setSelectOptions(asrSel, toOptions(vs.asr_models || [], { empty: null }), asrSel.value || vs.default_asr_model || '');
     setSelectOptions(samplingSel, toOptions(vs.sampling_modes || [], { empty: null }), samplingSel.value);
     ocrKeyframes.checked = vs.ocr_keyframes !== false;
+    renderGuide();
     app.refreshInspector();
   }
 
@@ -1659,6 +1790,7 @@ function buildDocuments(app) {
     clear(container);
     if (subtab === 'extract') {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('PDF file', pdfExtractDrop.node),
         el('div', { class: 'st-field' },
           el('label', { text: 'Extract mode' }),
@@ -1669,9 +1801,13 @@ function buildDocuments(app) {
         )
       ));
     } else if (subtab === 'audit') {
-      container.append(field('PDF file', pdfAuditDrop.node));
+      container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
+        field('PDF file', pdfAuditDrop.node)
+      ));
     } else {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Video file', videoDrop.node),
         el('div', { class: 'st-form-grid' },
           field('Sampling mode', samplingSel),
@@ -1683,6 +1819,7 @@ function buildDocuments(app) {
         progressHost
       ));
     }
+    renderGuide();
     app.refreshInspector();
   }
   const tabs = subtabs([['extract', 'PDF Extract'], ['audit', 'PDF Audit'], ['video', 'Video Digest']], subtab, (id) => { subtab = id; renderSub(); });
@@ -1808,6 +1945,7 @@ function buildDetectors(app) {
   const textIn = textarea({ rows: '5', placeholder: 'Paste text to analyze…' });
   textIn.value = 'The cat sat on the mat. It was a quiet afternoon and the light moved slowly across the floor.';
   const hint = el('div', { class: 'st-hint' });
+  const guideHost = el('div', { class: 'st-guide-host' });
   const chips = chipGroup([], '', () => { renderHint(); app.refreshInspector(); });
 
   function liveBackends() {
@@ -1818,6 +1956,11 @@ function buildDetectors(app) {
     hint.textContent = hit && typeof hit === 'object'
       ? [hit.description, hit.latency_ms != null ? `~${hit.latency_ms} ms` : ''].filter(Boolean).join(' · ')
       : '';
+    clear(guideHost);
+    guideHost.append(guidanceAccordion(
+      overlayGuidance(app.schemaFor('k-ais', 'detect').guidance, hit && typeof hit === 'object' ? hit : null),
+      { title: `Detector · ${chips.value() || 'live'}` }
+    ));
   }
   function refreshAll() {
     const items = liveBackends();
@@ -1837,6 +1980,7 @@ function buildDetectors(app) {
     field('Text to analyze', textIn),
     el('div', { class: 'st-field' }, el('label', { text: 'Detector backend' }), chips.node),
     hint,
+    guideHost,
     advanced('Advanced Parameters', 'detector diagnostics',
       el('div', { class: 'st-hint', text: 'Scores are produced by the selected live detector; analyzer breakdowns appear in the response.' })
     )
@@ -1881,13 +2025,14 @@ function buildDetectors(app) {
   }
   return { node, preview, renderResult, requiresFile: () => false, ensureFile: () => true, applyRaw: (p) => {
     if (p.text !== undefined) textIn.value = p.text;
-    if (p.backend) chips.select(p.backend);
+    if (p.backend) { chips.select(p.backend); renderHint(); }
   } };
 }
 
 function buildResearch(app) {
   let subtab = 'search';
   const container = el('div');
+  const guideHost = el('div', { class: 'st-guide-host' });
   const qIn = input({ placeholder: 'Search query…' });
   qIn.value = 'open source local inference server';
   const catSel = select([]);
@@ -1908,6 +2053,22 @@ function buildResearch(app) {
   const searchOpts = () => app.optionsFor('web', 'search');
   const mapOpts = () => app.optionsFor('web', 'map');
 
+  function renderGuide() {
+    clear(guideHost);
+    if (subtab === 'map') {
+      const m = mapOpts().guidance || {};
+      guideHost.append(guidanceAccordion(
+        overlayGuidance(m, m.actions?.[mapAction.value]),
+        { title: `Map · ${mapAction.value || 'action'}` }
+      ));
+    } else {
+      guideHost.append(guidanceAccordion(
+        app.optionsFor('web', subtab).guidance,
+        { title: subtab.charAt(0).toUpperCase() + subtab.slice(1) }
+      ));
+    }
+  }
+
   function refreshSearch() {
     const o = searchOpts();
     setSelectOptions(catSel, toOptions(o.categories || [], { empty: '', emptyLabel: 'All categories' }), catSel.value);
@@ -1917,6 +2078,7 @@ function buildResearch(app) {
     if (!pagesIn.value) pagesIn.value = String(app.schemaFor('web', 'search').fields?.pages?.default ?? 1);
     const top = o.top_engines || [];
     engineHint.textContent = `${o.active_engines_count ?? '?'} active / ${o.total_engines_count ?? '?'} total engines · sample: ${top.slice(0, 6).join(', ')}`;
+    renderGuide();
   }
 
   function renderMapFields() {
@@ -1951,6 +2113,7 @@ function buildResearch(app) {
       }
     }
     mapHint.textContent = action.notes || mapOpts().attribution || '';
+    renderGuide();
     app.refreshInspector();
   }
 
@@ -1964,6 +2127,7 @@ function buildResearch(app) {
     clear(container);
     if (subtab === 'search') {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Query', qIn),
         el('div', { class: 'st-form-grid' }, field('Category', catSel), field('Language', langSel)),
         field('Time range', timeSel),
@@ -1974,12 +2138,14 @@ function buildResearch(app) {
       ));
     } else if (subtab === 'fetch') {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Public URL', urlIn),
         field('CSS selector (optional)', selectorIn),
         el('div', { class: 'st-notice warn', text: 'SSRF guard: private, loopback, link-local and credential-bearing URLs are refused by the upstream service.' })
       ));
     } else if (subtab === 'map') {
       container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
         field('Action', mapAction),
         mapHint,
         mapHost,
@@ -1988,8 +2154,12 @@ function buildResearch(app) {
         )
       ));
     } else {
-      container.append(field('URL to check in Wayback Machine', archiveUrl));
+      container.append(el('div', { class: 'st-form-stack' },
+        guideHost,
+        field('URL to check in Wayback Machine', archiveUrl)
+      ));
     }
+    renderGuide();
     app.refreshInspector();
   }
   mapAction.addEventListener('change', renderMapFields);
@@ -2125,6 +2295,7 @@ function buildQmd(app) {
   const handshake = el('input', { type: 'checkbox', checked: true });
 
   const colChipHost = el('div', { class: 'st-inline', style: { 'flex-wrap': 'wrap', gap: '6px' } });
+  const guideHost = el('div', { class: 'st-guide-host' });
   const bodyHost = el('div', { class: 'st-form-stack' });
 
   function renderCollectionChips() {
@@ -2155,11 +2326,22 @@ function buildQmd(app) {
     }
   }
 
+  function renderGuide() {
+    clear(guideHost);
+    const g = qmdBackend().guidance;
+    guideHost.append(guidanceAccordion(
+      subtab === 'query' ? overlayGuidance(g, g?.mode_guidance?.[searchMode.value]) : g,
+      { title: subtab === 'query' ? `QMD · ${searchMode.value || 'mode'}` : `QMD · ${subtab}` }
+    ));
+  }
+  searchMode.addEventListener('change', () => { renderGuide(); app.refreshInspector(); });
+
   function renderSub() {
     clear(bodyHost);
     renderCollectionChips();
     if (subtab === 'query') {
       bodyHost.append(
+        guideHost,
         field('Search query', queryInput),
         field('Search mode (QMD CLI parity)', searchMode),
         field('Collections (live-discovered · multi-select)', colChipHost),
@@ -2172,6 +2354,7 @@ function buildQmd(app) {
       );
     } else if (subtab === 'get') {
       bodyHost.append(
+        guideHost,
         field('Document URI / path', fileInput, 'Example: qmd://agents/AGENTS.md (or click "Read" on any search hit)'),
         advanced('Advanced Parameters', 'line range · line numbers',
           el('div', { class: 'st-grid-2' }, field('From line', fromLineInput), field('Max lines', maxLinesInput)),
@@ -2180,6 +2363,7 @@ function buildQmd(app) {
       );
     } else if (subtab === 'multi_get') {
       bodyHost.append(
+        guideHost,
         field('Glob / pattern', patternInput, 'Fetch multiple documents matching a pattern'),
         advanced('Advanced Parameters', 'maxLines · line numbers',
           field('Max lines per file', maxLinesInput),
@@ -2188,14 +2372,17 @@ function buildQmd(app) {
       );
     } else if (subtab === 'metadata') {
       bodyHost.append(
+        guideHost,
         field('Collections (live-discovered)', colChipHost),
         field('Key filter (optional)', metaMatchInput)
       );
     } else {
       bodyHost.append(
+        guideHost,
         el('div', { class: 'st-notice', text: 'Queries live QMD index health, document count, vector index state, and all indexed collections.' })
       );
     }
+    renderGuide();
     app.refreshInspector();
   }
 
@@ -2213,6 +2400,7 @@ function buildQmd(app) {
       setSelectOptions(searchMode, modes.map((m) => [m.value, m.label]), searchMode.value || 'hybrid');
     }
     renderCollectionChips();
+    renderGuide();
   }
 
   function rpc(id, method, params = undefined) {

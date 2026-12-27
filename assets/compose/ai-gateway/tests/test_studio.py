@@ -871,6 +871,21 @@ def test_studio_token_simulation_real_scopes_models_and_limits(gw):
 
 # ------------------------------------------------------- Studio v4 /studio/schema
 
+# Agnostic live-guidance shape mirrored from upstream /capabilities contracts.
+_GUIDANCE_STUB = {
+    "summary": "Live backend summary.",
+    "when_to_use": "Live when-to-use guidance.",
+    "limitations": "Live limitations.",
+    "speed_hint": "~1ms",
+    "tips": ["Live tip one.", "Live tip two."],
+}
+
+
+def _with_guidance(sections):
+    return {name: {**cfg, "guidance": dict(_GUIDANCE_STUB, summary=f"Live {name} summary.")}
+            for name, cfg in sections.items()}
+
+
 @contextmanager
 def _studio_schema_app(tmp_path, monkeypatch):
     """Six distinct mock upstreams exposing their real live introspection contracts."""
@@ -922,17 +937,33 @@ def _studio_schema_app(tmp_path, monkeypatch):
                 if self.server.backend == "web":
                     return self._send(200, {
                         "version": "2.4.0",
-                        "options": {"search": {"categories": ["general", "news"], "active_engines_count": 85,
-                                               "languages": ["auto", "en"], "time_ranges": ["", "day"]},
-                                    "audio": {"modes": [{"value": "recording"}, {"value": "hum"}],
-                                              "defaults": {"offset": 0, "duration": 12}},
-                                    "map": {"actions": {"search": {"fields": ["query", "limit"]},
-                                                        "query": {"fields": ["query"]},
-                                                        "route": {"fields": ["vertices", "profile"]}}}},
+                        "options": _with_guidance({
+                            "search": {"categories": ["general", "news"], "active_engines_count": 85,
+                                       "languages": ["auto", "en"], "time_ranges": ["", "day"]},
+                            "audio": {"modes": [{"value": "recording"}, {"value": "hum"}],
+                                      "defaults": {"offset": 0, "duration": 12}},
+                            "fetch": {"fields": {}},
+                            "map": {"actions": {"search": {"fields": ["query", "limit"]},
+                                                "query": {"fields": ["query"]},
+                                                "route": {"fields": ["vertices", "profile"]}}},
+                            "archive": {"fields": {}},
+                            "crawl": {"fields": {}},
+                            "similar": {"fields": {}},
+                        }) | {"map": {
+                            **_with_guidance({"map": {"actions": {
+                                "search": {"fields": ["query", "limit"]},
+                                "query": {"fields": ["query"]},
+                                "route": {"fields": ["vertices", "profile"]},
+                            }}})["map"],
+                            "guidance": dict(_GUIDANCE_STUB, summary="Live map summary.",
+                                             actions={"search": dict(_GUIDANCE_STUB, summary="Live map search summary."),
+                                                      "query": dict(_GUIDANCE_STUB, summary="Live map query summary."),
+                                                      "route": dict(_GUIDANCE_STUB, summary="Live map route summary.")}),
+                        }},
                         "schema": {"search": {"fields": {"limit": {"default": 10}}}},
                     })
                 return self._send(200, {
-                    "schema": {
+                    "schema": _with_guidance({
                         "stt": {"engines": ["hex"], "models": [{"id": "orukeet", "label": "Orukeet"}],
                                 "default_model": "orukeet", "languages": ["auto", "en", "fr"]},
                         "tts": {"voices": [{"id": "en-US-AriaNeural", "label": "Aria", "locale": "en-US"}],
@@ -945,11 +976,25 @@ def _studio_schema_app(tmp_path, monkeypatch):
                         "detect": {"backends": [{"id": "auto", "label": "Auto", "description": "First available"},
                                                 {"id": "uncanny", "label": "Uncanny", "description": "Local detector"}],
                                    "default_backend": "auto"},
-                        "pdf": {"extract_modes": ["fast", "ocr", "rich"], "pages_pattern": "^[0-9]+(-[0-9]+)?$"},
+                        "pdf": {"extract_modes": ["fast", "ocr", "rich"], "pages_pattern": "^[0-9]+(-[0-9]+)?$",
+                                "mode_metadata": {"fast": dict(_GUIDANCE_STUB, summary="Live fast PDF summary."),
+                                                  "ocr": dict(_GUIDANCE_STUB, summary="Live ocr PDF summary."),
+                                                  "rich": dict(_GUIDANCE_STUB, summary="Live rich PDF summary.")}},
                         "video": {"asr_models": ["whisper_turbo"], "default_asr_model": "whisper_turbo",
-                                  "sampling_modes": ["scene", "fixed"], "ocr_keyframes": True},
-                        "nobg": {"devices": ["auto", "cpu", "cuda"], "default_device": "auto"},
-                    },
+                                  "sampling_modes": ["scene", "fixed"], "ocr_keyframes": True,
+                                  "sampling_mode_metadata": {"scene": dict(_GUIDANCE_STUB, summary="Live scene summary."),
+                                                             "fixed": dict(_GUIDANCE_STUB, summary="Live fixed summary.")}},
+                        "nobg": {"devices": ["auto", "cpu", "cuda"], "default_device": "auto",
+                                 "default_backend": "bgone",
+                                 "backends": [{"id": "bgone", "label": "bgone", "available": True,
+                                               **dict(_GUIDANCE_STUB, summary="Live bgone summary.")}]},
+                    }) | {"detect": {
+                        **_with_guidance({"detect": {}})["detect"],
+                        "backends": [{"id": "auto", "label": "Auto", "description": "First available",
+                                      **dict(_GUIDANCE_STUB, summary="Live auto detector summary.")},
+                                     {"id": "uncanny", "label": "Uncanny", "description": "Local detector",
+                                      **dict(_GUIDANCE_STUB, summary="Live uncanny detector summary.")}],
+                    }},
                     "options": {"stt": {"engines": ["hex"]}},
                     "capabilities": {"pdf_fast": True},
                     "tools": {"stt": {"hex": {"available": True}}, "ocr": {"tesseract": {"available": True}}},
@@ -1042,6 +1087,38 @@ def test_studio_schema_live_introspection_admin_cache_refresh(tmp_path, monkeypa
         assert [t["name"] for t in backends["qmd"]["tools"]] == ["query", "get"]
         assert backends["qmd"]["serverInfo"]["name"] == "qmd"
         assert "api_key" not in json.dumps(payload)
+
+        # Native introspectors expose concise, host-agnostic live guidance.
+        for name in ("openvino", "colibri", "ollaya", "qmd"):
+            g = backends[name]["guidance"]
+            assert set(g) >= {"summary", "when_to_use", "limitations", "speed_hint", "tips"}
+            assert all(isinstance(g[k], str) and g[k] for k in
+                       ("summary", "when_to_use", "limitations", "speed_hint"))
+            assert isinstance(g["tips"], list) and len(g["tips"]) >= 3
+        assert "<think>" in backends["openvino"]["guidance"]["limitations"]
+        assert "single-flight" in backends["openvino"]["guidance"]["tips"][3]
+        assert "64K" in backends["colibri"]["guidance"]["summary"]
+        assert "~100ms" in backends["ollaya"]["guidance"]["speed_hint"]
+        assert "0.8" in backends["ollaya"]["guidance"]["tips"][0]
+        assert set(backends["qmd"]["guidance"]["mode_guidance"]) == {"hybrid", "lex", "vec", "hyde"}
+        assert "~100ms" in backends["qmd"]["guidance"]["mode_guidance"]["lex"]["speed_hint"]
+        for mode in ("hybrid", "lex", "vec", "hyde"):
+            mg = backends["qmd"]["guidance"]["mode_guidance"][mode]
+            assert {"summary", "when_to_use", "limitations", "speed_hint", "tips"} <= set(mg)
+
+        # k-ais (all 8 sections) and web (all 7 sections + map.guidance.actions)
+        # pass straight through /studio/schema intact.
+        assert len(k_ais["schema"]) == 8
+        for section in k_ais["schema"]:
+            assert k_ais["schema"][section]["guidance"]["summary"] == f"Live {section} summary."
+        web_opts = backends["web"]["options"]
+        assert len(web_opts) == 7
+        for section in web_opts:
+            assert web_opts[section]["guidance"]["summary"] == f"Live {section} summary."
+        assert set(web_opts["map"]["guidance"]["actions"]) == {"search", "query", "route"}
+        for action, ag in web_opts["map"]["guidance"]["actions"].items():
+            assert ag["summary"] == f"Live map {action} summary."
+        assert "Live map summary." in web_opts["map"]["guidance"]["summary"]
 
         # 30s TTL cache, bypassed by ?refresh=true
         cached = client.get("/studio/schema", headers=headers).json()
@@ -1452,4 +1529,346 @@ def test_studio_execute_file_gates_and_ensure_file_regression():
     assert runner["legacyNoRequiresFile"] == {"calls": 1, "toasts": []}
     # Upstream rmbg CLI crashes with device=auto; prefer live-discovered CPU.
     assert "nsDevices.includes('cpu')" in (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+
+
+# ---------------- Self-documenting guidance across ALL 9 capabilities (Node)
+
+# Runs the REAL shipped builders + guidanceAccordion() from www/studio.js against
+# a live-shaped /studio/schema fixture. No hardcoded guidance prose in studio.js.
+_NODE_GUIDANCE_HARNESS = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+class FakeNode {
+  constructor(tag = 'div') {
+    this.tagName = String(tag).toUpperCase();
+    this.nodeType = 1;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.attributes = {};
+    this.listeners = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.placeholder = '';
+    this.checked = false;
+    this.files = null;
+    this.style = { setProperty(k, v) { this[k] = v; } };
+    const classes = new Set();
+    this.classList = {
+      add: (c) => classes.add(c), remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => {
+        const on = force === undefined ? !classes.has(c) : !!force;
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    };
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get selectedOptions() { return [{ title: '' }]; }
+  setAttribute(k, v) {
+    const s = String(v);
+    this.attributes[k] = s;
+    if (['value', 'placeholder', 'min', 'max', 'title', 'type', 'accept', 'src', 'rows'].includes(k)) this[k] = s;
+  }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  append(...items) {
+    for (const it of items.flat(Infinity)) {
+      if (it === null || it === undefined || it === false) continue;
+      const n = (it && typeof it === 'object' && it.nodeType)
+        ? it : { nodeType: 3, textContent: String(it), parentNode: this };
+      n.parentNode = this;
+      this.childNodes.push(n);
+    }
+  }
+  removeChild(n) {
+    const i = this.childNodes.indexOf(n);
+    if (i >= 0) this.childNodes.splice(i, 1);
+    n.parentNode = null;
+    return n;
+  }
+  replaceChild(n, old) {
+    const i = this.childNodes.indexOf(old);
+    if (i < 0) return this.append(n);
+    this.childNodes[i] = n; n.parentNode = this; old.parentNode = null;
+    return old;
+  }
+  replaceWith(n) { if (this.parentNode) this.parentNode.replaceChild(n, this); }
+  remove() { if (this.parentNode) this.parentNode.removeChild(n); }
+  addEventListener(t, f) { (this.listeners[t] ||= []).push(f); }
+  dispatch(t, ev = {}) {
+    for (const f of (this.listeners[t] || [])) f({ preventDefault() {}, target: this, ...ev });
+  }
+  getContext() {
+    return { clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+             getByteTimeDomainData(a) { a.fill(128); } };
+  }
+  click() { this.dispatch('click'); }
+}
+class FakeInput extends FakeNode {}
+class FakeSelect extends FakeNode {}
+class FakeTextArea extends FakeNode {}
+
+const document = {
+  createElement(tag) {
+    const t = String(tag).toLowerCase();
+    if (t === 'input') return new FakeInput(t);
+    if (t === 'select') return new FakeSelect(t);
+    if (t === 'textarea') return new FakeTextArea(t);
+    return new FakeNode(t);
+  },
+  createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+  getElementById() { return null; },
+  addEventListener() {},
+};
+const window = { innerWidth: 1400, addEventListener() {} };
+const location = { origin: 'https://studio.test' };
+const navigator = {};
+const sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+const URLStub = { createObjectURL: () => 'blob:test', revokeObjectURL() {} };
+
+const clean = src.replace(/\nconst standaloneRoot = document\.getElementById\('studio-root'\);[\s\S]*$/, '\n')
+                .replace(/^export /gm, '');
+const mod = new Function(
+  'document', 'window', 'location', 'navigator', 'sessionStorage', 'URL',
+  'Node', 'HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
+  'MediaRecorder', 'requestAnimationFrame', 'cancelAnimationFrame',
+  clean + '\nreturn { BUILDERS, CAP_META, guidanceAccordion };',
+)(document, window, location, navigator, sessionStorage, URLStub,
+  FakeNode, FakeInput, FakeSelect, FakeTextArea, undefined, () => 1, () => {});
+
+function walk(node, fn) {
+  if (!node || typeof node !== 'object') return;
+  fn(node);
+  for (const child of node.childNodes || []) walk(child, fn);
+}
+function hasClass(node, name) {
+  return typeof node.className === 'string' && node.className.split(/\s+/).includes(name);
+}
+function textOf(node) {
+  if (!node) return '';
+  return node.textContent || (node.childNodes || []).map(textOf).join('');
+}
+function guides(node) {
+  const out = [];
+  walk(node, (n) => {
+    if (hasClass(n, 'st-guide')) {
+      const summary = (n.childNodes || []).find((c) => hasClass(c, 'st-guide-summary'));
+      const body = (n.childNodes || []).find((c) => hasClass(c, 'st-guide-body'));
+      const rows = [];
+      walk(body, (r) => { if (hasClass(r, 'st-guide-row')) rows.push(textOf(r)); });
+      out.push({
+        open: Object.prototype.hasOwnProperty.call(n.attributes, 'open'),
+        summary: textOf(summary),
+        body: textOf(body),
+        rows,
+        dataNobgGuide: Object.prototype.hasOwnProperty.call(n.attributes, 'data-nobg-guide'),
+      });
+    }
+  });
+  return out;
+}
+const g = (tag, extra = {}) => ({
+  summary: `LIVE ${tag} summary`, when_to_use: `LIVE ${tag} when`,
+  limitations: `LIVE ${tag} limits`, speed_hint: `LIVE ${tag} speed`,
+  tips: [`LIVE ${tag} tip`], ...extra,
+});
+
+const sections = ['stt', 'tts', 'ocr', 'image', 'detect', 'pdf', 'video', 'nobg'];
+const webSections = ['search', 'audio', 'fetch', 'map', 'archive', 'crawl', 'similar'];
+const kSchema = Object.fromEntries(sections.map((s) => [s, {}]));
+kSchema.pdf.extract_modes = ['fast', 'ocr', 'rich'];
+kSchema.pdf.mode_metadata = { fast: g('pdf-fast'), ocr: g('pdf-ocr'), rich: g('pdf-rich') };
+kSchema.video.sampling_modes = ['scene', 'fixed'];
+kSchema.video.sampling_mode_metadata = { scene: g('video-scene'), fixed: g('video-fixed') };
+kSchema.detect.default_backend = 'auto';
+kSchema.detect.backends = [
+  { id: 'auto', label: 'Auto', ...g('det-auto') },
+  { id: 'uncanny', label: 'Uncanny', ...g('det-uncanny') },
+];
+kSchema.nobg.default_backend = 'auto';
+kSchema.nobg.devices = ['auto', 'cpu'];
+kSchema.nobg.backends = [
+  { id: 'auto', label: 'Auto', available: true, ...g('nobg-auto') },
+  { id: 'bgone', label: 'bgone', available: true, ...g('nobg-bgone') },
+];
+for (const s of sections) kSchema[s].guidance = g(s);
+kSchema.nobg.guidance = g('nobg', { tips: ['LIVE nobg shared tip'] });
+
+const webOptions = Object.fromEntries(webSections.map((s) => [s, { guidance: g(`web-${s}`) }]));
+webOptions.audio.modes = [{ value: 'recording', description: 'LIVE recording mode' },
+                          { value: 'hum', description: 'LIVE hum mode' }];
+webOptions.audio.defaults = { offset: 0, duration: 12 };
+webOptions.map.actions = {
+  search: { fields: ['query', 'limit'] }, query: { fields: ['query'] },
+  route: { fields: ['vertices', 'profile', 'params'] },
+};
+webOptions.map.guidance = g('web-map', {
+  actions: { search: g('map-search'), query: g('map-query'), route: g('map-route') },
+});
+
+const schema = {
+  backends: {
+    openvino: { enabled: true, status: 'up', models: [{ id: 'ov-chat-1' }], guidance: g('openvino') },
+    colibri: { enabled: true, status: 'up', models: [{ id: 'colibri-1' }], guidance: g('colibri') },
+    ollaya: { enabled: true, status: 'up', default_model: 'ollaya-1',
+              models: [{ id: 'ollaya-1' }], guidance: g('ollaya') },
+    'k-ais': { enabled: true, status: 'up', schema: kSchema, options: {},
+               tools: { tts: { edge: { available: true } }, ocr: { tesseract: { available: true } }, nobg: {} } },
+    web: { enabled: true, status: 'up', schema: { search: { fields: { limit: { default: 10 } } } }, options: webOptions },
+    qmd: { enabled: true, status: 'up', collections: [{ name: 'docs', documents: 5 }], guidance: g('qmd', {
+      mode_guidance: { hybrid: g('qmd-hybrid'), lex: g('qmd-lex'), vec: g('qmd-vec'), hyde: g('qmd-hyde') },
+    }) },
+  },
+};
+const withGuidance = process.argv[2] !== 'noguidance';
+if (!withGuidance) {
+  for (const b of Object.values(schema.backends)) delete b.guidance;
+  const strip = (o) => {
+    if (!o || typeof o !== 'object') return;
+    delete o.guidance; delete o.mode_guidance; delete o.mode_metadata;
+    delete o.sampling_mode_metadata;
+    if (o.id) {
+      delete o.summary; delete o.when_to_use; delete o.limitations;
+      delete o.speed_hint; delete o.tips;
+    }
+    for (const v of Object.values(o)) strip(v);
+  };
+  strip(schema.backends);
+}
+const app = {
+  state: { capability: 'chat', simulation: false },
+  cleanups: [], onSchemaRefresh: null,
+  backend: (n) => schema.backends[n] || {},
+  schemaFor: (n, s) => ({ ...(schema.backends[n]?.schema?.[s] || {}), ...(schema.backends[n]?.options?.[s] || {}) }),
+  optionsFor: (n, s) => app.schemaFor(n, s),
+  modelsFor: (n) => n === 'v1'
+    ? [...schema.backends.openvino.models, ...schema.backends.colibri.models]
+    : (schema.backends[n]?.models || []),
+  modelMeta: () => ({}),
+  refreshInspector() {},
+  rawFetch: async () => ({ text: '{}', json: {}, headers: {} }),
+};
+
+const report = { initial: {}, subtabs: {}, dynamic: {}, noguidance: null };
+for (const [id, build] of Object.entries(mod.BUILDERS)) {
+  const inst = build(app);
+  report.initial[id] = guides(inst.node);
+  const subButtons = [];
+  walk(inst.node, (n) => { if (hasClass(n, 'st-subtab')) subButtons.push(n); });
+  report.subtabs[id] = {};
+  for (const b of subButtons) {
+    b.dispatch('click');
+    report.subtabs[id][b.textContent] = guides(inst.node);
+  }
+  // Dynamic selection updates on the first/default subtab.
+  const selects = (root) => { const out = []; walk(root, (n) => { if (n.tagName === 'SELECT') out.push(n); }); return out; };
+  const buttons = (root) => { const out = []; walk(root, (n) => { if (n.tagName === 'BUTTON') out.push(n); }); return out; };
+  const setSelect = (sel, v) => { sel.value = v; sel.dispatch('change'); };
+  if (id === 'chat' && withGuidance) {
+    const prov = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'colibri'));
+    report.dynamic.chatV1 = guides(inst.node);
+    setSelect(prov, 'openvino'); report.dynamic.chatOpenVino = guides(inst.node);
+    setSelect(prov, 'colibri'); report.dynamic.chatColibri = guides(inst.node);
+  }
+  if (id === 'audio-id' && withGuidance) {
+    const mode = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'hum'));
+    setSelect(mode, 'hum'); report.dynamic.audioHum = guides(inst.node);
+  }
+  if (id === 'documents' && withGuidance) {
+    const setChip = (label) => { const b = buttons(inst.node).find((x) => textOf(x) === label); if (b) b.click(); };
+    setChip('PDF Extract');
+    setChip('ocr'); report.dynamic.pdfOcr = guides(inst.node);
+    walk(inst.node, (n) => { if (hasClass(n, 'st-subtab') && textOf(n) === 'Video Digest') n.click(); });
+    const sampling = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'fixed'));
+    setSelect(sampling, 'fixed'); report.dynamic.videoFixed = guides(inst.node);
+  }
+  if (id === 'detectors' && withGuidance) {
+    const b = buttons(inst.node).find((x) => textOf(x) === 'Uncanny');
+    if (b) b.click();
+    report.dynamic.detUncanny = guides(inst.node);
+  }
+  if (id === 'vision' && withGuidance) {
+    walk(inst.node, (n) => { if (hasClass(n, 'st-subtab') && textOf(n) === 'Remove Background') n.click(); });
+    const backend = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'bgone'));
+    setSelect(backend, 'bgone'); report.dynamic.nobgBgone = guides(inst.node);
+  }
+  if (id === 'research' && withGuidance) {
+    walk(inst.node, (n) => { if (hasClass(n, 'st-subtab') && textOf(n) === 'Map') n.click(); });
+    const action = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'route'));
+    setSelect(action, 'route'); report.dynamic.mapRoute = guides(inst.node);
+  }
+  if (id === 'qmd' && withGuidance) {
+    walk(inst.node, (n) => { if (hasClass(n, 'st-subtab') && textOf(n) === 'Search / Query') n.click(); });
+    const mode = selects(inst.node).find((s) => (s.childNodes || []).some((o) => o.attributes.value === 'lex'));
+    setSelect(mode, 'lex'); report.dynamic.qmdLex = guides(inst.node);
+  }
+}
+if (!withGuidance) report.noguidance = Object.values(report.initial).flat().length +
+  Object.values(report.subtabs).flatMap((s) => Object.values(s).flat()).length;
+console.log(JSON.stringify(report));
+"""
+
+
+def _node_guidance(mode="live"):
+    out = subprocess.run(
+        ["node", "-e", _NODE_GUIDANCE_HARNESS, "--", str(ROOT / "www" / "studio.js"), mode],
+        capture_output=True, text=True, check=True,
+    )
+    return json.loads(out.stdout)
+
+
+def test_studio_js_guidance_all_9_capabilities_and_live_updates():
+    """Every capability renders a collapsed <details class='st-guide'> driven by live schema."""
+    report = _node_guidance("live")
+    js = (ROOT / "www" / "studio.js").read_text(encoding="utf-8")
+    assert "function guidanceAccordion(entry, options = {})" in js
+    assert "el('details', attrs, summary, el('div', { class: 'st-guide-body' }, ...rows))" in js
+
+    all9 = {"chat", "systemone", "audio-id", "voice", "vision",
+            "documents", "detectors", "research", "qmd"}
+    assert set(report["initial"]) == all9
+    for cap, gs in report["initial"].items():
+        assert len(gs) == 1, (cap, gs)
+        guide = gs[0]
+        assert guide["open"] is False, f"{cap} guide must be collapsed by default"
+        assert "ⓘ" in guide["summary"] and "Guide · " in guide["summary"]
+        for label in ("Description", "When to use", "Limitations", "Speed", "Tips"):
+            assert label in guide["body"], (cap, label)
+        assert "LIVE " in guide["body"], (cap, guide)
+        assert "LIVE " in guide["summary"], (cap, guide)  # live speed badge in summary
+
+    # Every subtab of every capability also has exactly one collapsed live guide.
+    for cap, subtabs in report["subtabs"].items():
+        for label, gs in subtabs.items():
+            assert len(gs) == 1, (cap, label, gs)
+            assert gs[0]["open"] is False, (cap, label)
+            assert "LIVE " in gs[0]["body"], (cap, label)
+
+    # Dynamic live updates on provider / mode / detector / action / backend changes.
+    assert "LIVE openvino summary" in report["dynamic"]["chatOpenVino"][0]["body"]
+    assert "LIVE colibri summary" in report["dynamic"]["chatColibri"][0]["body"]
+    assert "LIVE openvino speed" in report["dynamic"]["chatV1"][0]["summary"]
+    assert "LIVE colibri speed" in report["dynamic"]["chatV1"][0]["summary"]
+    assert "LIVE openvino summary" in report["dynamic"]["chatV1"][0]["body"]
+    assert "LIVE colibri summary" in report["dynamic"]["chatV1"][0]["body"]
+    assert "LIVE hum mode" in report["dynamic"]["audioHum"][0]["body"]
+    assert "LIVE pdf-ocr summary" in report["dynamic"]["pdfOcr"][0]["body"]
+    assert "LIVE video-fixed summary" in report["dynamic"]["videoFixed"][0]["body"]
+    assert "LIVE det-uncanny summary" in report["dynamic"]["detUncanny"][0]["body"]
+    assert report["dynamic"]["nobgBgone"][0]["dataNobgGuide"] is True
+    assert "LIVE nobg-bgone summary" in report["dynamic"]["nobgBgone"][0]["body"]
+    assert "LIVE nobg shared tip" in report["dynamic"]["nobgBgone"][0]["body"]
+    assert "LIVE map-route summary" in report["dynamic"]["mapRoute"][0]["body"]
+    assert "LIVE qmd-lex summary" in report["dynamic"]["qmdLex"][0]["body"]
+
+    # Gracefully hidden when no live guidance exists in the schema.
+    assert _node_guidance("noguidance")["noguidance"] == 0
+
+    # Zero hardcoded guidance prose in studio.js (all prose comes from /studio/schema).
+    for forbidden in ("GPU-accelerated local LLM", "single-flight", "noul >= 0.8",
+                      "ultra-compact quantized", "~100ms warm", "Ordered upstream failover",
+                      "LIVE openvino summary", "Guide · QMD"):
+        assert forbidden not in js, f"hardcoded guidance leaked into studio.js: {forbidden}"
 
