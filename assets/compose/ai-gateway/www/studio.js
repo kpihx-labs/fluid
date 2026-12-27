@@ -1606,7 +1606,8 @@ function buildDocuments(app) {
           return;
         }
         const md = result.markdown || result.transcript || '';
-        const zipPath = result.archive_url || `/k-ais/jobs/${jobId}/archive`;
+        const rawZip = result.archive_url || `/jobs/${jobId}/archive`;
+        const zipPath = rawZip.startsWith('/k-ais/') ? rawZip : `/k-ais${rawZip.startsWith('/') ? rawZip : '/' + rawZip}`;
         const zipRes = await app.rawFetch({ method: 'GET', path: zipPath, expectBinary: true });
         const zipBlob = zipRes.blob || new Blob([zipRes.buffer]);
         clear(resHost);
@@ -1648,7 +1649,10 @@ function buildDocuments(app) {
       data.page_count != null ? badge(`${data.page_count} PAGES`) : null,
       data.classification ? badge(`CLASS ${data.classification}`, 'accent') : null,
       data.font_count != null ? badge(`${data.font_count} FONTS`) : null,
-      data.archive_url ? button('↓ Download archive', () => app.rawFetch({ method: 'GET', path: data.archive_url, expectBinary: true }).then((r) => downloadBlob(r.blob || new Blob([r.buffer]), 'document-archive.zip')), 'sm') : null,
+      data.archive_url ? button('↓ Download archive', () => {
+        const aPath = data.archive_url.startsWith('/k-ais/') ? data.archive_url : `/k-ais${data.archive_url.startsWith('/') ? data.archive_url : '/' + data.archive_url}`;
+        return app.rawFetch({ method: 'GET', path: aPath, expectBinary: true }).then((r) => downloadBlob(r.blob || new Blob([r.buffer]), 'document-archive.zip'));
+      }, 'sm') : null,
       copyButton(() => content)
     );
     let details = null;
