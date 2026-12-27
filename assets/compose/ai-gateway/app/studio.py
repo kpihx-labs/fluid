@@ -685,7 +685,7 @@ async def execute_studio_request(
             if not str(form_data.get("asr_engine") or "").strip():
                 form_data["asr_engine"] = "auto"
             data = form_data
-    elif "application/json" in content_type or not content_type:
+    elif "application/json" in content_type or not content_type or "text/plain" in content_type:
         try:
             payload = await request.json()
         except (ValueError, UnicodeDecodeError):

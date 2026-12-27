@@ -2262,20 +2262,37 @@ function buildDocuments(app) {
       cancelBtn.textContent = 'CLOSED';
     };
 
+    let consecutiveErrors = 0;
     while (Date.now() - started < 600000 && !pollCancelled) {
       await wait(1500);
       if (pollCancelled) return;
       let job;
       try {
         const r = await app.rawFetch({ method: 'GET', path: `/k-ais/jobs/${encodeURIComponent(jobId)}` });
+        if (!r.ok) {
+          const detail = (r.json && (r.json.detail || r.json.error)) || r.text || `HTTP ${r.status}`;
+          throw new Error(`HTTP ${r.status}: ${String(detail).slice(0, 160)}`);
+        }
         job = r.json || {};
+        consecutiveErrors = 0;
       } catch (err) {
         if (pollCancelled) return;
-        statusEl.replaceChildren(badge('POLL ERROR', 'err'), el('span', { class: 'st-muted', text: err.message }));
+        consecutiveErrors += 1;
+        statusEl.replaceChildren(badge('POLL ERROR', 'err'), el('span', { class: 'st-muted', text: `${err.message} (${consecutiveErrors}/3)` }));
+        if (consecutiveErrors >= 3) {
+          finish();
+          return;
+        }
         continue;
       }
       if (pollCancelled) return;
       const status = String(job.status || 'running');
+      if (status === 'cancelled') {
+        finish();
+        bar.firstChild.style.width = '0%';
+        statusEl.replaceChildren(badge('CANCELLED', 'warn'), el('span', { class: 'st-hint', text: `Job ${jobId} cancelled.` }));
+        return;
+      }
       const pct = status === 'completed' ? 100 : status === 'failed' ? 100 : 25 + Math.min(65, Math.round(Number(job.elapsed_s || 0) * 2));
       bar.firstChild.style.width = `${pct}%`;
       statusEl.replaceChildren(
@@ -3569,6 +3586,7 @@ class StudioApp {
         return { url: path, init: { method, headers, body: bodyBytes, credentials: 'same-origin' }, sim, envelope: false, body: preview.body };
       }
       headers['X-CSRF-Token'] = this.csrf;
+      headers['Content-Type'] = 'application/json';
       return {
         url: '/api/admin/studio/execute',
         init: { method: 'POST', headers, body: JSON.stringify({ method, path, headers: preview.headers || {}, body: preview.body }), credentials: 'same-origin' },
@@ -3580,6 +3598,7 @@ class StudioApp {
       return { url: path, init: { method, headers, credentials: 'same-origin' }, sim, envelope: false };
     }
     headers['X-CSRF-Token'] = this.csrf;
+    headers['Content-Type'] = 'application/json';
     return {
       url: '/api/admin/studio/execute',
       init: { method: 'POST', headers, body: JSON.stringify({ method, path, headers: preview.headers || {} }), credentials: 'same-origin' },
