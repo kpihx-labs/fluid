@@ -319,6 +319,36 @@ def test_watch_keeps_manual_recovery_out_of_auto_adoption() -> None:
     place.assert_called_once_with("automatic", force=True, yes=True)
 
 
+def test_watch_skips_zombie_stop_on_api_lookup_failure() -> None:
+    carrier = "node-a"
+    stacks = {"stacks": {
+        "find": {"placement": "single-writer", "carriers": [carrier], "auto_adopt": False},
+    }}
+
+    def api(method, path, payload=None, timeout=5.0):
+        if path == "/health":
+            return 200, {"auto_enabled": True}
+        if path == "/leases":
+            return 200, {}
+        return 0, {"error": "timed out"}
+
+    with (
+        mock.patch.object(placement, "current_infra", return_value=carrier),
+        mock.patch.object(placement, "load_fluid_config", return_value={"sync": {"auto_adopt": True}}),
+        mock.patch.object(placement, "load_all_stacks", return_value=stacks),
+        mock.patch.object(placement, "prune_external_stacks", return_value=[]),
+        mock.patch.object(placement, "running_compose_projects", return_value=set()),
+        mock.patch.object(placement, "compose_is_up", return_value=True),
+        mock.patch.object(placement, "_api_request", side_effect=api),
+        mock.patch.object(placement, "compose_down", return_value=0) as down,
+        mock.patch.object(fluid_notify, "send_event"),
+        mock.patch("fluid.ops.setup.snapshot_stacks", return_value=[]),
+        mock.patch("fluid.ops.setup.prune_stale_snapshot_units", return_value=[]),
+    ):
+        assert placement.cmd_watch() == 0
+    down.assert_not_called()
+
+
 def main() -> int:
     tests = [
         test_keep_when_we_are_holder,
@@ -336,6 +366,7 @@ def main() -> int:
         test_cmd_watch_aborts_mass_stop_with_one_error_alert,
         test_cmd_watch_no_abort_when_local_leases_not_running_fresh,
         test_watch_keeps_manual_recovery_out_of_auto_adoption,
+        test_watch_skips_zombie_stop_on_api_lookup_failure,
     ]
     for t in tests:
         t()
