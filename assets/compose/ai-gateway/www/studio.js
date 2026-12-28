@@ -1059,13 +1059,14 @@ function buildChat(app) {
 
   const PROVIDERS = ['openvino', 'colibri'];
   function providerOptions() {
-    const list = [['v1', 'Auto (/v1) · route by live model']];
+    const live = [];
     for (const name of PROVIDERS) {
       const b = app.backend(name);
       const models = app.modelsFor(name);
-      if (b.enabled !== false && models.length) list.push([name, `${name} · ${models.length} live models`]);
+      if (b.enabled !== false && models.length) live.push([name, `${name} · ${models.length} live models`]);
     }
-    return list;
+    if (live.length === 1) return live;
+    return [['v1', 'Auto (/v1) · route by live model'], ...live];
   }
   function refreshModels() {
     const cur = modelSel.value;

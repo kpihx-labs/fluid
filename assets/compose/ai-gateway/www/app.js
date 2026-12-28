@@ -136,18 +136,25 @@ function statusBadge(status) {
   return badge('DISABLED', 'muted');
 }
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, timeoutMs = 20000 } = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (!['GET', 'HEAD'].includes(method) && state.csrf) headers['X-CSRF-Token'] = state.csrf;
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   let resp;
   try {
     resp = await fetch(path, {
       method, headers, credentials: 'same-origin',
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctrl ? ctrl.signal : undefined,
     });
   } catch (err) {
-    throw new Error('Network error: ' + err.message);
+    throw new Error(err && err.name === 'AbortError'
+      ? `Request timed out (${Math.round(timeoutMs / 1000)}s): ${path}`
+      : 'Network error: ' + err.message);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   let data = {};
   try { data = await resp.json(); } catch (_) { /* empty body */ }
@@ -1513,11 +1520,13 @@ async function boot() {
     if (state.sidebarOpen) closeSidebarDrawer();
   });
   window.addEventListener('resize', syncSidebar);
+  window.addEventListener('beforeunload', disconnectStream);
+  window.addEventListener('pagehide', disconnectStream);
   window.addEventListener('ai-gw-meta-config-changed', () => {
     if (state.tab === 'backends') loadMetaOverview().catch((e) => toast(e.message, 'err'));
   });
   try {
-    const me = await api('/api/admin/me');
+    const me = await api('/api/admin/me', { timeoutMs: 12000 });
     state.csrf = me.csrf || '';
     state.authenticated = true;
     await renderShell();

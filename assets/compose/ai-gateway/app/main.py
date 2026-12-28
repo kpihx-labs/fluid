@@ -144,7 +144,7 @@ def _parse_upstreams(value: Any) -> list[str]:
 
 BACKEND_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 FAILOVER_STATUS_CODES = {502, 503, 504}
-CATALOG_TTL_SEC = 15.0
+CATALOG_TTL_SEC = 60.0
 
 
 def _client_ip(request: Request) -> str:
@@ -1068,6 +1068,13 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         if cached and now - cached[0] < CATALOG_TTL_SEC:
             return cached[1]["items"]
         items, err = await _fetch_catalog(cfg)
+        if err and cached and cached[1].get("items"):
+            # Stale-while-error: never poison known live models with [] on transient timeout.
+            gw.catalog_cache[name] = (now - CATALOG_TTL_SEC + 10.0, {
+                "items": cached[1]["items"],
+                "catalog_error": err,
+            })
+            return cached[1]["items"]
         gw.catalog_cache[name] = (now, {"items": items, "catalog_error": err})
         return items
 
