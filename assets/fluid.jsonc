@@ -73,8 +73,12 @@
     "snapshot_accuracy": "30s",
     "backup_on_boot": "5min",
     "backup_accuracy": "1min",
-    // Cap restart storms for failing oneshot services (Restart=on-failure / RestartSec=5s)
+    // Cap restart storms for failing oneshot services (Restart=on-failure / RestartSec=5s).
+    // restart_burst is the floor; StartLimitBurst is derived per timer as
+    // max(restart_burst, ceil(restart_interval_sec / trigger_interval_sec) + restart_burst_margin)
+    // so healthy high-frequency timer activations never hit the start limit.
     "restart_burst": 3,
+    "restart_burst_margin": 3,
     "restart_interval_sec": 300
   },
   "deploy": {

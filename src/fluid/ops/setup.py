@@ -107,29 +107,89 @@ def _inject_section_settings(
     return [*lines[: start + 1], *inject, *lines[start + 1 :]]
 
 
+def _set_section_settings(
+    lines: list[str], section: str, settings: list[str]
+) -> list[str]:
+    """Replace (or add) key=value lines in-place in a unit section, idempotently."""
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == f"[{section}]"), None)
+    if start is None:
+        return [f"[{section}]", *settings, "", *lines]
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")),
+        len(lines),
+    )
+    by_key = {setting.split("=", 1)[0]: setting for setting in settings}
+    seen: set[str] = set()
+    section_lines: list[str] = []
+    for ln in lines[start + 1 : end]:
+        match = re.match(r"^[ \t]*([A-Za-z0-9_.-]+)[ \t]*=", ln)
+        key = match.group(1) if match else None
+        if key in by_key:
+            if key not in seen:
+                section_lines.append(by_key[key])
+                seen.add(key)
+            continue
+        section_lines.append(ln)
+    for key, setting in by_key.items():
+        if key not in seen:
+            section_lines.append(setting)
+    return [*lines[: start + 1], *section_lines, *lines[end:]]
+
+
+def derived_start_limit_burst(
+    cfg: dict,
+    trigger_interval_sec: int,
+    *,
+    window_sec: int | None = None,
+) -> int:
+    """Burst for a timer-driven oneshot derived from its firing rate, not a fixed magic number.
+
+    Systemd counts every timer activation toward StartLimitBurst regardless of exit
+    code. In one StartLimitIntervalSec window a healthy timer fires
+    `ceil(window_sec / trigger_interval_sec)` times; adding the configured margin
+    keeps healthy high-frequency runs below the limit while the configured floor
+    (`setup.restart_burst`) still bounds genuine low-frequency restart storms.
+    """
+    interval = int(window_sec if window_sec is not None else require(cfg, "setup.restart_interval_sec"))
+    if trigger_interval_sec <= 0 or interval <= 0:
+        raise SystemExit("FAIL: start-limit derivation requires positive intervals")
+    floor = int(require(cfg, "setup.restart_burst"))
+    margin = int(require(cfg, "setup.restart_burst_margin"))
+    return max(floor, math.ceil(interval / trigger_interval_sec) + margin)
+
+
 def with_restart_policy(
     body: str,
     restart_sec: str = "5s",
     *,
     burst: int | None = None,
     interval_sec: int | None = None,
+    trigger_interval_sec: int | None = None,
+    cfg: dict | None = None,
 ) -> str:
     """Ensure a oneshot service can recover from transient failures without manual reset.
 
     A failed oneshot otherwise leaves its monotonic timer `active (elapsed)` with
     no next elapse once `OnBootSec` has passed. StartLimit* bounds permanent
-    failures so they cannot loop every RestartSec forever, while `fluid watch`
-    can still re-arm elapsed timers after the burst window. Idempotent, additive.
+    failures so they cannot loop every RestartSec forever, while healthy timer
+    activations are accounted for via `derived_start_limit_burst`. Idempotent, additive.
     """
-    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
-    limit_burst = int(burst if burst is not None else require(cfg, "setup.restart_burst"))
+    config = cfg if cfg is not None else load_jsonc(ROOT / "assets" / "fluid.jsonc")
     limit_interval = int(
-        interval_sec if interval_sec is not None else require(cfg, "setup.restart_interval_sec")
+        interval_sec if interval_sec is not None else require(config, "setup.restart_interval_sec")
     )
+    if burst is not None:
+        limit_burst = int(burst)
+    elif trigger_interval_sec is not None:
+        limit_burst = derived_start_limit_burst(
+            config, trigger_interval_sec, window_sec=limit_interval
+        )
+    else:
+        limit_burst = int(require(config, "setup.restart_burst"))
     lines = body.splitlines()
     if not any(ln.strip() == "[Service]" for ln in lines):
         return body
-    lines = _inject_section_settings(
+    lines = _set_section_settings(
         lines,
         "Unit",
         [
@@ -146,13 +206,25 @@ def with_restart_policy(
     return out if out.endswith("\n") else out + "\n"
 
 
-def copy_service(name: str) -> Path:
+def copy_service(
+    name: str,
+    *,
+    cfg: dict | None = None,
+    trigger_interval_sec: int | None = None,
+) -> Path:
     src = SYSTEMD_SRC / name
     if not src.is_file():
         raise SystemExit(f"FAIL: missing unit template {src}")
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     dst = UNIT_DIR / name
-    dst.write_text(with_restart_policy(src.read_text(encoding="utf-8")), encoding="utf-8")
+    dst.write_text(
+        with_restart_policy(
+            src.read_text(encoding="utf-8"),
+            cfg=cfg,
+            trigger_interval_sec=trigger_interval_sec,
+        ),
+        encoding="utf-8",
+    )
     return dst
 
 
@@ -506,7 +578,7 @@ def apply_plan(
         f"OnBootSec={plan['watch_on_boot']}"
     )
     if not dry_run:
-        copy_service("fluid-watch.service")
+        copy_service("fluid-watch.service", cfg=cfg, trigger_interval_sec=plan["watch_sec"])
         write_unit(
             "fluid-watch.timer",
             timer_body(
@@ -524,7 +596,7 @@ def apply_plan(
         f"OnBootSec={plan['continuous_on_boot']}"
     )
     if not dry_run:
-        copy_service("fluid-continuous.service")
+        copy_service("fluid-continuous.service", cfg=cfg, trigger_interval_sec=plan["continuous_sec"])
         write_unit(
             "fluid-continuous.timer",
             timer_body(
@@ -544,7 +616,7 @@ def apply_plan(
         f"stacks={plan['snapshot_stacks']}"
     )
     if not dry_run:
-        copy_service("fluid-snapshot@.service")
+        copy_service("fluid-snapshot@.service", cfg=cfg, trigger_interval_sec=plan["snapshot_sec"])
         write_unit(
             "fluid-snapshot@.timer",
             timer_body(
@@ -580,7 +652,10 @@ def apply_plan(
                     else:
                         lines.append(line)
                 svc = "\n".join(lines) + "\n"
-            write_unit("fluid-backup.service", with_restart_policy(svc))
+            write_unit(
+                "fluid-backup.service",
+                with_restart_policy(svc, cfg=cfg, trigger_interval_sec=plan["backup_sec"]),
+            )
             write_unit(
                 "fluid-backup.timer",
                 timer_body(

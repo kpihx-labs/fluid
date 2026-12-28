@@ -459,8 +459,11 @@ def should_abort_zombie_sweep(
 
 
 WATCH_TIMER_REARM_MAX = 16
+WATCH_SERVICE_RESET_MAX = 16
 FLUID_TIMER_RE = re.compile(r"^fluid-[A-Za-z0-9_.@-]+\.timer$")
 FLUID_TIMER_TEMPLATE_RE = re.compile(r"^fluid-[^@]+@\.timer$")
+FLUID_SERVICE_RE = re.compile(r"^fluid-[A-Za-z0-9_.@-]+\.service$")
+FLUID_SERVICE_TEMPLATE_RE = re.compile(r"^fluid-[^@]+@\.service$")
 
 
 def _systemctl_user(*args: str) -> subprocess.CompletedProcess[str]:
@@ -549,8 +552,83 @@ def rearm_elapsed_timers(
     return rearmed
 
 
+def discover_fluid_services(
+    unit_dir: Path | None = None,
+    systemctl: Any = None,
+) -> list[str]:
+    """Discover installed fluid-*.service units (on-disk + systemd), never hardcoded names."""
+    sysctl = systemctl or _systemctl_user
+    names: set[str] = set()
+    base = unit_dir or (Path.home() / ".config" / "systemd" / "user")
+    if base.is_dir():
+        for path in base.glob("fluid-*.service"):
+            if FLUID_SERVICE_RE.fullmatch(path.name) and not FLUID_SERVICE_TEMPLATE_RE.fullmatch(path.name):
+                names.add(path.name)
+    try:
+        out = sysctl("list-units", "fluid-*.service", "--all", "--no-legend").stdout or ""
+        for line in out.splitlines():
+            for token in line.split():
+                if FLUID_SERVICE_RE.fullmatch(token) and not FLUID_SERVICE_TEMPLATE_RE.fullmatch(token):
+                    names.add(token)
+    except Exception as exc:  # noqa: BLE001 — discovery is best-effort
+        fluidlog.warning("watch service discovery failed: %s", exc)
+    return sorted(names)
+
+
+def service_show_fields(service: str, systemctl: Any) -> dict[str, str]:
+    out = systemctl(
+        "show",
+        service,
+        "-p", "Result",
+        "-p", "ActiveState",
+        "-p", "SubState",
+    ).stdout or ""
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def is_start_limit_hit(fields: dict[str, str]) -> bool:
+    return fields.get("Result") == "start-limit-hit"
+
+
+def reset_start_limit_hit_services(
+    *,
+    unit_dir: Path | None = None,
+    systemctl: Any = None,
+    max_units: int = WATCH_SERVICE_RESET_MAX,
+) -> list[str]:
+    """Clear `Result=start-limit-hit` on fluid-*.service units (bounded, generic, non-blocking).
+
+    Clearing the failed state lets the next timer activation run again instead of
+    staying wedged until a manual `systemctl --user reset-failed`.
+    """
+    sysctl = systemctl or _systemctl_user
+    reset: list[str] = []
+    for service in discover_fluid_services(unit_dir, sysctl)[:max_units]:
+        try:
+            if not is_start_limit_hit(service_show_fields(service, sysctl)):
+                continue
+            r = sysctl("reset-failed", service)
+            if r.returncode != 0:
+                fluidlog.warning(
+                    "watch reset start-limit-hit service=%s failed rc=%s", service, r.returncode
+                )
+                continue
+            fluidlog.notice("watch reset start-limit-hit service=%s", service)
+            reset.append(service)
+        except Exception as exc:  # noqa: BLE001 — never block watch
+            fluidlog.warning("watch reset start-limit-hit error service=%s: %s", service, exc)
+    return reset
+
+
 def cmd_watch() -> int:
-    # 0. Self-heal installed fluid-*.timer units silently stuck in `elapsed`.
+    # 0. Self-heal fluid-*.service units wedged in `start-limit-hit` and installed
+    # fluid-*.timer units silently stuck in `elapsed`.
+    try:
+        reset = reset_start_limit_hit_services()
+        if reset:
+            fluidlog.notice("watch reset start-limit-hit services=%s", ",".join(reset))
+    except Exception as exc:  # noqa: BLE001 — fail-closed, watch duties continue
+        fluidlog.warning("watch start-limit self-heal skipped: %s", exc)
     try:
         rearmed = rearm_elapsed_timers()
         if rearmed:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -21,8 +22,14 @@ def _res(stdout: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
 
 
 class FakeSystemctl:
-    def __init__(self, timers: dict[str, dict[str, str]], enabled: dict[str, bool] | None = None):
+    def __init__(
+        self,
+        timers: dict[str, dict[str, str]],
+        enabled: dict[str, bool] | None = None,
+        services: dict[str, dict[str, str]] | None = None,
+    ):
         self.timers = timers
+        self.services = services or {}
         self.enabled = enabled or {}
         self.calls: list[tuple[str, ...]] = []
         self.restarted: set[str] = set()
@@ -33,13 +40,16 @@ class FakeSystemctl:
         op = args[0]
         if op == "list-unit-files":
             return _res("\n".join(f"{name} enabled enabled" for name in sorted(self.timers)))
+        if op == "list-units":
+            names = self.services if "service" in (args[1] if len(args) > 1 else "") else self.timers
+            return _res("\n".join(name for name in sorted(names)))
         if op == "is-enabled":
             name = args[1]
             enabled = self.enabled.get(name, True)
             return _res("enabled" if enabled else "disabled", 0 if enabled else 1)
         if op == "show":
             name = args[1]
-            fields = dict(self.timers[name])
+            fields = dict(self.timers.get(name) or self.services.get(name) or {})
             return _res("\n".join(f"{k}={v}" for k, v in fields.items()))
         if op == "restart":
             name = args[1]
@@ -50,6 +60,9 @@ class FakeSystemctl:
             self.timers[name] = {**self.timers[name], "SubState": "waiting", "NextElapseUSecMonotonic": "15s"}
             return _res("", 0)
         if op == "reset-failed":
+            for name in args[1:]:
+                if name in self.services:
+                    self.services[name] = {**self.services[name], "Result": "success"}
             return _res("", 0)
         return _res("", 0)
 
@@ -212,6 +225,74 @@ def test_rearm_elapsed_timers_rearms_only_enabled_stuck_units() -> None:
         assert ("restart", "fluid-snapshot@beta.timer") not in sysctl.calls
 
 
+def test_start_limit_burst_derived_from_configured_timer_interval() -> None:
+    cfg = setup.load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    watch_sec = int(setup.require(cfg, "sync.watch_sec"))
+    window = int(setup.require(cfg, "setup.restart_interval_sec"))
+    margin = int(setup.require(cfg, "setup.restart_burst_margin"))
+    floor = int(setup.require(cfg, "setup.restart_burst"))
+    expected_watch = max(floor, math.ceil(window / watch_sec) + margin)
+
+    base = "[Unit]\nDescription=Test\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n"
+    patched = setup.with_restart_policy(base, cfg=cfg, trigger_interval_sec=watch_sec)
+    assert f"StartLimitBurst={expected_watch}" in patched.split("[Service]")[0]
+    assert f"StartLimitIntervalSec={window}" in patched.split("[Service]")[0]
+    assert "Restart=on-failure" in patched and "RestartSec=5s" in patched
+    assert setup.with_restart_policy(patched, cfg=cfg, trigger_interval_sec=watch_sec) == patched
+
+    # Slower timer intervals keep the small configured floor/margin burst.
+    for slow_sec in (
+        int(setup.require(cfg, "continuous.resync_interval_sec")),
+        int(setup.require(cfg, "snapshot.interval_sec")),
+        int(setup.require(cfg, "backup.interval_sec")),
+    ):
+        slow = setup.with_restart_policy(base, cfg=cfg, trigger_interval_sec=slow_sec)
+        assert f"StartLimitBurst={max(floor, math.ceil(window / slow_sec) + margin)}" in slow
+        assert int(slow.split("StartLimitBurst=")[1].splitlines()[0]) <= expected_watch
+
+    # Installed unit templates get their static burst replaced, not duplicated.
+    for name, trigger in (
+        ("fluid-watch.service", watch_sec),
+        ("fluid-continuous.service", int(setup.require(cfg, "continuous.resync_interval_sec"))),
+        ("fluid-snapshot@.service", int(setup.require(cfg, "snapshot.interval_sec"))),
+        ("fluid-backup.service", int(setup.require(cfg, "backup.interval_sec"))),
+    ):
+        body = setup.with_restart_policy(
+            (ROOT / "assets" / "systemd" / name).read_text(encoding="utf-8"),
+            cfg=cfg,
+            trigger_interval_sec=trigger,
+        )
+        unit_section = body.split("[Service]")[0]
+        assert unit_section.count("StartLimitBurst=") == 1, name
+        assert unit_section.count("StartLimitIntervalSec=") == 1, name
+        expected = max(floor, math.ceil(window / trigger) + margin)
+        assert f"StartLimitBurst={expected}" in unit_section, name
+
+
+def test_reset_start_limit_hit_services_generic_and_bounded() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        unit_dir = Path(td)
+        (unit_dir / "fluid-watch.service").write_text("[Service]\n", encoding="utf-8")
+        (unit_dir / "fluid-snapshot@.service").write_text("[Service]\n", encoding="utf-8")
+        sysctl = FakeSystemctl(
+            {},
+            services={
+                "fluid-watch.service": {"Result": "start-limit-hit", "ActiveState": "failed"},
+                "fluid-continuous.service": {"Result": "success", "ActiveState": "inactive"},
+                "fluid-snapshot@alpha.service": {"Result": "start-limit-hit", "ActiveState": "failed"},
+                "fluid-backup.service": {"Result": "timeout", "ActiveState": "failed"},
+            },
+        )
+        with mock.patch.object(placement.fluidlog, "notice"), mock.patch.object(placement.fluidlog, "warning"):
+            reset = placement.reset_start_limit_hit_services(unit_dir=unit_dir, systemctl=sysctl)
+        assert reset == ["fluid-snapshot@alpha.service", "fluid-watch.service"], reset
+        assert ("reset-failed", "fluid-watch.service") in sysctl.calls
+        assert ("reset-failed", "fluid-snapshot@alpha.service") in sysctl.calls
+        assert ("reset-failed", "fluid-continuous.service") not in sysctl.calls
+        assert ("reset-failed", "fluid-backup.service") not in sysctl.calls
+        assert sysctl.services["fluid-watch.service"]["Result"] == "success"
+
+
 def main() -> int:
     tests = [
         test_timer_body_has_no_persistent_for_monotonic,
@@ -222,7 +303,9 @@ def main() -> int:
         test_timer_has_next_accepts_finite_monotonic_and_realtime,
         test_timer_needs_rearm_with_elapsed_and_infinity,
         test_service_unit_bounds_restart_storms,
+        test_start_limit_burst_derived_from_configured_timer_interval,
         test_rearm_elapsed_timers_rearms_only_enabled_stuck_units,
+        test_reset_start_limit_hit_services_generic_and_bounded,
     ]
     for t in tests:
         t()

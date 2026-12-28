@@ -239,7 +239,70 @@ def test_marker_falls_back_to_declared_container_on_permission_denied() -> None:
         assert any(cmd[:2] == ["docker", "exec"] for cmd in calls)
 
 
-def test_marker_fail_closed_when_direct_and_container_fallback_both_fail() -> None:
+def test_marker_generic_helper_on_absent_declared_container() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        marker = ".stfolder"
+        container = "app-container"
+        stack = {"health": {"type": "docker", "container": container}}
+        stat = os.stat(data)
+        calls: list[list[str]] = []
+        env = dict(os.environ)
+        env.pop(continuous.MARKER_HELPER_IMAGE_ENV, None)
+
+        def fake_run(cmd: list[str], **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 1, "", f"No such container: {container}")
+            if cmd[:2] == ["docker", "exec"]:
+                return subprocess.CompletedProcess(cmd, 1, "", f"No such container: {container}")
+            if cmd[:2] == ["docker", "run"]:
+                assert "--rm" in cmd
+                assert cmd[cmd.index("--label") + 1] == "fluid.helper=true"
+                assert cmd[cmd.index("--user") + 1] == f"{stat.st_uid}:{stat.st_gid}"
+                assert cmd[cmd.index("-v") + 1] == f"{data}:/data"
+                assert cmd[cmd.index("sh") + 2] == f'mkdir -p "/data/{marker}"'
+                assert cmd[cmd.index("sh") + 1] == "-c"
+                os.mkdir(data / marker)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected command {cmd}")
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            Path, "mkdir", _deny_marker_mkdir(marker)
+        ), mock.patch.object(continuous.subprocess, "run", side_effect=fake_run):
+            assert continuous.ensure_folder_marker(
+                data, marker, stack=stack, stack_name="alpha"
+            ) is True
+        assert (data / marker).is_dir()
+        assert any(cmd[:2] == ["docker", "exec"] for cmd in calls)
+        helper = [cmd for cmd in calls if cmd[:2] == ["docker", "run"]]
+        assert len(helper) == 1
+        assert helper[0][helper[0].index("-v") + 2] == continuous.DEFAULT_MARKER_HELPER_IMAGE
+
+
+def test_marker_helper_image_env_override() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        marker = ".stfolder"
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw):
+            calls.append(cmd)
+            os.mkdir(data / marker)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.dict(
+            os.environ, {continuous.MARKER_HELPER_IMAGE_ENV: "busybox:stable"}
+        ), mock.patch.object(Path, "mkdir", _deny_marker_mkdir(marker)), mock.patch.object(
+            continuous.subprocess, "run", side_effect=fake_run
+        ):
+            assert continuous.ensure_folder_marker(data, marker) is True
+        assert calls[0][calls[0].index("-v") + 2] == "busybox:stable"
+
+
+def test_marker_fail_closed_when_all_three_paths_fail() -> None:
     with tempfile.TemporaryDirectory() as td:
         data = Path(td) / "data"
         data.mkdir()
@@ -251,12 +314,16 @@ def test_marker_fail_closed_when_direct_and_container_fallback_both_fail() -> No
                 "replication": {"mode": "continuous", "data_path": str(data)},
             }
         }
+        calls: list[list[str]] = []
 
         def fake_run(cmd: list[str], **_kw):
+            calls.append(cmd)
             if cmd[:2] == ["docker", "inspect"]:
                 return subprocess.CompletedProcess(cmd, 0, "[]", "")
             if cmd[:2] == ["docker", "exec"]:
                 return subprocess.CompletedProcess(cmd, 1, "", "exec failed")
+            if cmd[:2] == ["docker", "run"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "helper failed")
             raise AssertionError(f"unexpected command {cmd}")
 
         with mock.patch.object(Path, "mkdir", _deny_marker_mkdir(marker)), mock.patch.object(
@@ -266,8 +333,10 @@ def test_marker_fail_closed_when_direct_and_container_fallback_both_fail() -> No
                 continuous.ensure_folder_markers(cont, {}, Path(td) / "config")
             except RuntimeError as exc:
                 assert "alpha" in str(exc) and str(data) in str(exc)
+                assert "helper failed" in str(exc)
             else:
                 raise AssertionError("expected fail-closed RuntimeError")
+        assert any(cmd[:2] == ["docker", "run"] for cmd in calls)
 
 
 def test_existing_marker_needs_no_docker_call() -> None:
@@ -288,7 +357,9 @@ def main() -> int:
     tests = [
         test_marker_creation_is_idempotent_and_preserves_data,
         test_marker_falls_back_to_declared_container_on_permission_denied,
-        test_marker_fail_closed_when_direct_and_container_fallback_both_fail,
+        test_marker_generic_helper_on_absent_declared_container,
+        test_marker_helper_image_env_override,
+        test_marker_fail_closed_when_all_three_paths_fail,
         test_existing_marker_needs_no_docker_call,
         test_marker_name_from_config,
         test_apikey_generation_persists_and_is_idempotent,

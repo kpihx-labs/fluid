@@ -242,6 +242,9 @@ def folder_id(stack: str) -> str:
 
 
 DEFAULT_MARKER_NAME = ".stfolder"
+DEFAULT_MARKER_HELPER_IMAGE = "alpine:latest"
+MARKER_HELPER_IMAGE_ENV = "FLUID_MARKER_HELPER_IMAGE"
+MARKER_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def active_config_path(config_dir: Path) -> Path:
@@ -395,6 +398,59 @@ def _create_marker_in_container(
     return False, f"marker still missing at {marker_path} after docker exec {container}"
 
 
+def _valid_marker(marker: str) -> bool:
+    """Reject empty, traversal, separator or shell-unsafe marker names."""
+    return bool(marker) and marker not in (".", "..") and bool(MARKER_SAFE_NAME_RE.fullmatch(marker))
+
+
+def _create_marker_in_helper(path: Path, marker: str) -> tuple[bool, str]:
+    """Create the marker via a minimal helper container running as the directory owner.
+
+    Universal fallback when the host user cannot write a container-owned data_path
+    and the stack's declared application container is not present on this peer
+    (e.g. a receiveonly successor). Never deletes or modifies existing user data.
+    """
+    if not _valid_marker(marker):
+        return False, "invalid marker name"
+    try:
+        stat = os.stat(path)
+    except OSError as exc:
+        return False, f"stat {path}: {exc}"
+    image = (os.environ.get(MARKER_HELPER_IMAGE_ENV) or "").strip() or DEFAULT_MARKER_HELPER_IMAGE
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--label",
+        "fluid.helper=true",
+        "--user",
+        f"{stat.st_uid}:{stat.st_gid}",
+        "-v",
+        f"{path}:/data",
+        image,
+        "sh",
+        "-c",
+        f'mkdir -p "/data/{marker}"',
+    ]
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        reason = (r.stderr or r.stdout or "").strip()
+        if r.returncode != 0:
+            return False, f"docker run helper: {reason or f'rc={r.returncode}'}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"docker run helper: {exc}"
+    marker_path = path / marker
+    if marker_path.exists() or marker_path.is_symlink():
+        return True, ""
+    return False, f"marker still missing at {marker_path} after docker run helper"
+
+
 def ensure_folder_marker(
     path: Path,
     marker: str = DEFAULT_MARKER_NAME,
@@ -404,11 +460,12 @@ def ensure_folder_marker(
 ) -> bool:
     """Idempotently create the Syncthing folder marker; never removes user data.
 
-    When the host user cannot write a container-owned data_path, fall back to the
-    stack's declared container via generic mount mapping. Fail closed with
-    RuntimeError if neither path can create the marker (no silent zero-file sync).
+    Fallback order when the host user cannot write a container-owned data_path:
+    1. the stack's declared container (generic mount mapping — preserves app ownership),
+    2. a minimal helper container running with the directory's uid/gid.
+    Fail closed with RuntimeError if all paths fail (no silent zero-file sync).
     """
-    if not marker or marker in (".", "..") or "/" in marker or "\\" in marker:
+    if not _valid_marker(marker):
         return False
     target = path / marker
     try:
@@ -425,6 +482,7 @@ def ensure_folder_marker(
             marker,
             direct_exc,
         )
+    reasons: list[str] = []
     ok, reason = _create_marker_in_container(path, marker, stack)
     if ok:
         fluidlog.info(
@@ -434,9 +492,20 @@ def ensure_folder_marker(
             marker,
         )
         return True
+    reasons.append(reason)
+    ok, reason = _create_marker_in_helper(path, marker)
+    if ok:
+        fluidlog.info(
+            "syncthing folder marker created via helper container stack=%s path=%s marker=%s",
+            stack_name,
+            path,
+            marker,
+        )
+        return True
+    reasons.append(reason)
     raise RuntimeError(
         f"{stack_name or 'unknown stack'}: cannot create Syncthing folder marker "
-        f"{marker} at {path}: {reason}"
+        f"{marker} at {path}: {'; '.join(reasons)}"
     )
 
 

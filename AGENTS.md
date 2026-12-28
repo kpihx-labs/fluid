@@ -129,10 +129,12 @@ compose stopped here — no exception, no waiting for manual `release --force`.
 
 - Enforced every `fluid watch` cycle (timer `fluid-watch` ≈ `sync.watch_sec`):
   0. **Self-heal + debris prune** at the start of each cycle, **before** zombie
-     sweep: generic bounded `reset-failed` + `restart` for elapsed `fluid-*.timer`
+     sweep: generic bounded `reset-failed` for `fluid-*.service` units stuck in
+     `Result=start-limit-hit` and `reset-failed` + `restart` for elapsed `fluid-*.timer`
      units (monotonic `OnUnitInactiveSec` timers no longer set `Persistent=true`;
      `assets/systemd/fluid-*.service` carry `Restart=on-failure` /
-     `RestartSec=5s`), and prune stale snapshot `*.partial` dirs older than
+     `RestartSec=5s` and `StartLimitBurst` derived from their configured timer
+     interval), and prune stale snapshot `*.partial` dirs older than
      `2 * snapshot.interval_sec`.
   1. `fluid_sweep_zombies` **before** take/wait
   2. orphan take/wait as configured
@@ -158,7 +160,9 @@ compose stopped here — no exception, no waiting for manual `release --force`.
 - **`FLUID_DEPLOY_TOKEN`** in `assets/.env` only (never `fluid.jsonc`). When set: required on all mutations via `X-Fluid-Token`. When absent/empty: auth **disabled**, comms unsecured (warning logged).
 - Replication: `snapshot` | `native` | `continuous` (Syncthing sendonly→receiveonly).
   `continuous apply` idempotently ensures `.stfolder` markers in every `data_path`
-  and generates/persists a non-empty Syncthing GUI `apikey`;
+  (direct host write → declared container → generic helper container running as
+  the directory's uid/gid from `FLUID_MARKER_HELPER_IMAGE`) and generates/persists
+  a non-empty Syncthing GUI `apikey`;
   `continuous/<stack>.json` and `fluid continuous status` are computed from
   `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`,
   `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`,

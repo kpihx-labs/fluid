@@ -144,7 +144,7 @@ fluid setup       # sole installer: fluid-watch / continuous / snapshot@ / backu
 `src/fluid/replication/continuous.py` + `src/fluid/ops/syncthing.py`:
 
 1. Scan stacks with `mode=continuous`.
-2. Idempotently ensure `.stfolder` markers in every `data_path` and generate/persist a non-empty Syncthing GUI `apikey`.
+2. Idempotently ensure `.stfolder` markers in every `data_path` (direct host write → declared container → generic helper container running as the directory's uid/gid via `FLUID_MARKER_HELPER_IMAGE`) and generate/persist a non-empty Syncthing GUI `apikey`.
 3. Render/update one Syncthing `config.xml` (shared home).
 4. Share each folder with the current holder’s **K window** (add/remove peers automatically).
 5. Probe `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%); write status JSON → `continuous/<stack>.json` / API `GET /continuous/{stack}` (latency / real DB completion per successor).
