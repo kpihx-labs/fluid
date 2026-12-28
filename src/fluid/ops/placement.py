@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +28,14 @@ from fluid.core.compose import (
     stack_meta,
     stack_order,
 )
-from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config, load_infras, load_root_env
+from fluid.core.paths import (
+    ROOT,
+    expand_path,
+    load_all_stacks,
+    load_fluid_config,
+    load_infras,
+    load_root_env,
+)
 from fluid.ops.edge_resilience import (
     should_ensure_local_edge,
     sync_traefik_acme_from_peer,
@@ -450,7 +458,106 @@ def should_abort_zombie_sweep(
     )
 
 
+WATCH_TIMER_REARM_MAX = 16
+FLUID_TIMER_RE = re.compile(r"^fluid-[A-Za-z0-9_.@-]+\.timer$")
+FLUID_TIMER_TEMPLATE_RE = re.compile(r"^fluid-[^@]+@\.timer$")
+
+
+def _systemctl_user(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["systemctl", "--user", *args], check=False, capture_output=True, text=True
+    )
+
+
+def discover_fluid_timers(
+    unit_dir: Path | None = None,
+    systemctl: Any = None,
+) -> list[str]:
+    """Discover installed fluid-*.timer units (on-disk + systemd), never hardcoded names."""
+    sysctl = systemctl or _systemctl_user
+    names: set[str] = set()
+    base = unit_dir or (Path.home() / ".config" / "systemd" / "user")
+    if base.is_dir():
+        for path in base.glob("fluid-*.timer"):
+            if FLUID_TIMER_RE.fullmatch(path.name) and not FLUID_TIMER_TEMPLATE_RE.fullmatch(path.name):
+                names.add(path.name)
+    try:
+        out = sysctl("list-unit-files", "fluid-*.timer", "--no-legend").stdout or ""
+        for line in out.splitlines():
+            for token in line.split():
+                if FLUID_TIMER_RE.fullmatch(token) and not FLUID_TIMER_TEMPLATE_RE.fullmatch(token):
+                    names.add(token)
+    except Exception as exc:  # noqa: BLE001 — discovery is best-effort
+        fluidlog.warning("watch timer discovery failed: %s", exc)
+    return sorted(names)
+
+
+def timer_show_fields(timer: str, systemctl: Any) -> dict[str, str]:
+    out = systemctl(
+        "show",
+        timer,
+        "-p", "ActiveState",
+        "-p", "SubState",
+        "-p", "NextElapseUSecRealtime",
+        "-p", "NextElapseUSecMonotonic",
+        "-p", "Unit",
+    ).stdout or ""
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def is_elapsed_without_next(fields: dict[str, str]) -> bool:
+    from fluid.ops.setup import timer_has_next
+
+    return fields.get("SubState") == "elapsed" and not timer_has_next(fields)
+
+
+def rearm_elapsed_timers(
+    *,
+    unit_dir: Path | None = None,
+    systemctl: Any = None,
+    max_units: int = WATCH_TIMER_REARM_MAX,
+) -> list[str]:
+    """Generic self-heal for installed fluid-*.timer units stuck `active (elapsed)`.
+
+    A monotonic oneshot timer can end up elapsed with no next elapse after a
+    user-manager restart or a failed oneshot. Bounded, idempotent, skips
+    disabled/masked units, and never raises into watch's core duties.
+    """
+    sysctl = systemctl or _systemctl_user
+    rearmed: list[str] = []
+    for timer in discover_fluid_timers(unit_dir, sysctl)[:max_units]:
+        try:
+            enabled = sysctl("is-enabled", timer)
+            state = (enabled.stdout or "").strip()
+            if enabled.returncode != 0 or state in ("disabled", "masked", "masked-runtime"):
+                continue
+            fields = timer_show_fields(timer, sysctl)
+            if not is_elapsed_without_next(fields):
+                continue
+            service = fields.get("Unit") or timer[: -len(".timer")] + ".service"
+            sysctl("reset-failed", timer, service)
+            r = sysctl("restart", timer)
+            if r.returncode != 0 or is_elapsed_without_next(timer_show_fields(timer, sysctl)):
+                fluidlog.warning(
+                    "watch rearm elapsed timer failed timer=%s rc=%s", timer, r.returncode
+                )
+                continue
+            fluidlog.notice("watch rearm elapsed timer=%s", timer)
+            rearmed.append(timer)
+        except Exception as exc:  # noqa: BLE001 — never block watch
+            fluidlog.warning("watch rearm elapsed timer error timer=%s: %s", timer, exc)
+    return rearmed
+
+
 def cmd_watch() -> int:
+    # 0. Self-heal installed fluid-*.timer units silently stuck in `elapsed`.
+    try:
+        rearmed = rearm_elapsed_timers()
+        if rearmed:
+            fluidlog.notice("watch rearmed elapsed timers=%s", ",".join(rearmed))
+    except Exception as exc:  # noqa: BLE001 — fail-closed, watch duties continue
+        fluidlog.warning("watch elapsed timer self-heal skipped: %s", exc)
+
     infra = current_infra()
     cfg = load_fluid_config()
     stacks = load_all_stacks().get("stacks") or {}
@@ -460,6 +567,20 @@ def cmd_watch() -> int:
 
     # 0. Prune staged app dirs for external stacks removed after grace.
     prune_external_stacks()
+
+    # 0a. Prune stale .partial snapshot debris (age from snapshot.interval_sec).
+    try:
+        from fluid.replication.snapshot import prune_partial
+
+        snap_cfg = cfg.get("snapshot") or {}
+        snap_root_raw = os.environ.get("FLUID_SNAPSHOT_ROOT") or snap_cfg.get("root")
+        interval = snap_cfg.get("interval_sec")
+        if snap_root_raw and interval:
+            removed = prune_partial(expand_path(str(snap_root_raw)), 2 * int(interval))
+            if removed:
+                fluidlog.notice("watch pruned stale partial snapshots=%s", len(removed))
+    except Exception as exc:  # noqa: BLE001 — never block watch
+        fluidlog.warning("watch partial snapshot prune skipped: %s", exc)
 
     # 0b. Reconcile fluid-snapshot@* timers with the effective manifest (auto-prune).
     try:

@@ -1,11 +1,10 @@
 [Unit]
-Description=Timer: Fluid continuous Syncthing reconcile (default 30s)
+Description=Timer: Fluid continuous Syncthing reconcile (interval from fluid.jsonc continuous.resync_interval_sec — default 3600s)
 
 [Timer]
 OnBootSec=1min
 OnUnitInactiveSec=30s
 AccuracySec=5s
-Persistent=true
 Unit=fluid-continuous.service
 
 [Install]

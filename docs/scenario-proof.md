@@ -7,8 +7,8 @@ full-carrier pull.
 Legend: **OK** = intended safe outcome with current code · **OK\*** = OK with
 documented residual · **OPS** = requires operator action (not a silent auto-heal).
 
-Code anchors: `scripts/api/app.py`, `scripts/ops/p2p.py`,
-`scripts/core/lib.sh`, `scripts/cli/fluid.sh`.
+Code anchors: `src/fluid/api/v1.py`, `src/fluid/ops/p2p.py`,
+`src/fluid/core/compose.py`, `src/fluid/cli.py`.
 
 ---
 
@@ -17,9 +17,9 @@ Code anchors: `scripts/api/app.py`, `scripts/ops/p2p.py`,
 | Step | What runs | Expected |
 |------|-----------|----------|
 | 1 | Tailscale up; clone skill; set `FLUID_IDENTITY`; set `FLUID_DEPLOY_TOKEN` in `assets/.env` | Token non-empty (`expected_api_token`) |
-| 2 | `fluid.sh place --soft fluid` → `fluid_compose_up fluid` | API :7676, HEALTHCHECK `/health` green |
-| 3 | `fluid.sh place --soft <stack>` → `fluid_place --soft` → `p2p.py pull-upstream` | Loops **all** `carriers`; no remote `source=local` → `action=start` |
-| 4 | `p2p.py hold` → `mesh_max_epoch` → `next_fence_epoch` → `POST /hold` | `State.hold`: `epoch > max_epoch` (or refresh); persist `held` + `max_epoch` |
+| 2 | `fluid place --soft fluid` → `fluid_compose_up fluid` | API :7676, HEALTHCHECK `/health` green |
+| 3 | `fluid place --soft <stack>` → `fluid_place --soft` → `src/fluid/ops/p2p.py pull-upstream` | Loops **all** `carriers`; no remote `source=local` → `action=start` |
+| 4 | `src/fluid/ops/p2p.py hold` → `mesh_max_epoch` → `next_fence_epoch` → `POST /hold` | `State.hold`: `epoch > max_epoch` (or refresh); persist `held` + `max_epoch` |
 | 5 | `fluid_compose_up` → `hold --status running` | Lease `running` |
 
 **Résultat :** first carrier to succeed owns the stack. Dual cold race still possible
@@ -33,7 +33,7 @@ if two nodes start before either heartbeats (residual). Prefer sequential bootst
 | Step | What runs | Expected |
 |------|-----------|----------|
 | 1 | Holder isolated; successors stop receiving `/signal` | Local signal `fresh=false` after TTL (`State` heartbeat age) |
-| 2 | `fluid_watch` → `p2p.py watch-successor` → `confirm_orphan` | First living peer in K-window gets `action=take` |
+| 2 | `fluid_watch` → `src/fluid/ops/p2p.py watch-successor` → `confirm_orphan` | First living peer in K-window gets `action=take` |
 | 3 | If `sync.auto_adopt=true` → `fluid_place --force` | Soft quorum via `pull-upstream` (rc 10) if another still `source=local` |
 | 4 | Soft path passes → `hold starting` with `mesh_max+1` → compose → `running` | New `max_epoch` persisted |
 | 5 | Partition heals; old holder heartbeats `/signal` | Peers **soft-reject** (`accepted=false`, `action=step_down_required`, HTTP 200) — fencing unchanged (signal not applied) |
@@ -109,11 +109,11 @@ compose cleanup if containers up without `running`.
 
 | Step | What runs | Expected |
 |------|-----------|----------|
-| 1 | `continuous apply` / timer without lease `running` | May `mkdir` empty `data_path`; self as sendonly |
-| 2 | `build_config_xml` with empty/wrong `holder_of` | Wrong folder type risk |
+| 1 | `continuous apply` / timer without lease `running` | Idempotently ensures `.stfolder` markers in every `data_path` and generates/persists a non-empty Syncthing GUI `apikey`; may `mkdir` empty `data_path`; self as sendonly |
+| 2 | `build_config_xml` with empty/wrong `holder_of` | Wrong folder type risk; probes `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%) for `continuous/<stack>.json` + `fluid continuous status` |
 | 3 | Real holder later carries | Must re-apply continuous; conflict if dual sendonly |
 
-**Résultat :** continuous is **not** gated on lease=`running`. Operator: apply only after place.  
+**Résultat :** continuous is **not** gated on lease=`running`, but `continuous apply` ensures markers + GUI `apikey` and reports real DB completion from `/rest/db/status` instead of inventing 100% (exit 1 on unhealthy). Operator: apply only after place.
 **Statut :** OPS
 
 ---
@@ -193,9 +193,9 @@ compose cleanup if containers up without `running`.
 |------|-----------|----------|
 | 1 | `fluid snapshot <stack>` writes `$ts.partial/` | Staging dir |
 | 2 | HTTP upload fails (ENOSPC / 413) | `failed=1`, partial **not** renamed to complete |
-| 3 | Exit non-zero | No false COMPLETE marker |
+| 3 | `.partial` dir cleaned in `try/finally` on failure; exit non-zero | No persistent partial debris, no false COMPLETE marker; stale `*.partial` older than `2 * snapshot.interval_sec` also pruned by `fluid watch` |
 
-**Résultat :** incomplete snapshots stay `.partial`.  
+**Résultat :** failed snapshots clean their `.partial` dir in `try/finally`, and `fluid watch` prunes any stale `*.partial` (`2 * snapshot.interval_sec`) — no persistent partial debris, no false COMPLETE marker. SQLite snapshots also resolve the DB-bearing Docker volume generically from the live DB path (`sqlite_live_path`/`sqlite_db`) via `docker inspect`, tolerating extra volumes.
 **Statut :** OK
 
 ---
@@ -217,12 +217,13 @@ compose cleanup if containers up without `running`.
 
 | Step | What runs | Expected |
 |------|-----------|----------|
-| 1 | Compose `restart: unless-stopped` + HEALTHCHECK `GET /health` | Unhealthy visible in `docker ps` |
+| 1 | Compose `restart: unless-stopped` + HEALTHCHECK `GET /health`; `assets/systemd/fluid-*.service` carry `Restart=on-failure` / `RestartSec=5s` | Unhealthy visible in `docker ps`; failed user services auto-restart |
 | 2 | Bad JSONC mount / crash in `main` | Process exits; Docker backoff restart |
 | 3 | State volume mount | `held` / `max_epoch` survive across restarts (`_load`) |
-| 4 | After fix | API green; leases restored; stacks still need separate place if down |
+| 4 | Elapsed `fluid-*.timer` (no `Persistent=true` on monotonic `OnUnitInactiveSec` timers) | `fluid watch` self-heals with generic bounded `reset-failed` + `restart` |
+| 5 | After fix | API green; leases restored; stacks still need separate place if down |
 
-**Résultat :** loop diagnosable; lease fencing state survives.  
+**Résultat :** loop diagnosable; lease fencing state survives; elapsed monotonic timers self-heal on the next `fluid watch` cycle (services restart on failure).
 **Statut :** OK
 
 ---
@@ -232,7 +233,7 @@ compose cleanup if containers up without `running`.
 | Fix | Path | Verdict |
 |-----|------|---------|
 | Fencing `max_epoch` | `state.json` ← `_save`/`_load` → `hold`/`apply_signal`/`lease_for` → client `mesh_max_epoch` + `POST /hold` | **Verified** (server accepts `epoch > max_epoch` for mesh catch-up) |
-| `auto_adopt` | `fluid.sh watch` → `fluid_watch` → `action=take` → `fluid_place --force` (hold+compose) | **Verified** (+ soft quorum inside place --force) |
+| `auto_adopt` | `fluid watch` → `fluid_watch` → `action=take` → `fluid_place --force` (hold+compose) | **Verified** (+ soft quorum inside place --force) |
 | Token 401 | `require_mutation_auth` / `check_token` on hold/release/signal/sync/reload/deploy | **Verified** |
 | Deploy git fail | `handle_deploy`: place only if `git_ok`; else skip + `ok=false` | **Verified** |
 | Pull all carriers | `cmd_pull_upstream` loops all carriers for `source=local` | **Verified** |

@@ -4,7 +4,7 @@
 Guarantee: a single-writer stack must not keep compose running on a node that is
 not the active local holder (source=local, status running|starting, holder=self).
 
-Used by fluid.sh watch (fluid_sweep_zombies) and unit tests.
+Used by fluid watch (fluid_sweep_zombies) and unit tests.
 """
 
 from __future__ import annotations

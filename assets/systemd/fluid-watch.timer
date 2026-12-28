@@ -1,12 +1,11 @@
 [Unit]
-Description=Timer: Fluid orphan watch (interval from fluid.jsonc sync.watch_sec — default 5s)
+Description=Timer: Fluid orphan watch (interval from fluid.jsonc sync.watch_sec — default 15s; fluid watch self-heals elapsed timers)
 
 [Timer]
 # Placeholder; `fluid setup` rewrites OnUnitInactiveSec from fluid.jsonc
 OnBootSec=30s
 OnUnitInactiveSec=5s
 AccuracySec=1s
-Persistent=true
 Unit=fluid-watch.service
 
 [Install]

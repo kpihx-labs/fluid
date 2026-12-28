@@ -11,8 +11,8 @@ services:
       - proxy
     # Bind DNS to this node's tailnet IP (injected, safe default); admin 3000:80 unchanged.
     ports:
-      - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:53:53/tcp"
-      - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:53:53/udp"
+      - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:53:53/tcp"
+      - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:53:53/udp"
       - "3000:80/tcp"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/login.html || exit 1"]

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -89,10 +90,152 @@ def first_volume(names: list[str]) -> tuple[str, Path]:
     raise FileNotFoundError(f"no docker volume among {names}")
 
 
-def rotate_keep(dest: Path, prefix: str, keep: int) -> None:
-    files = sorted(dest.glob(f"{prefix}_*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in files[keep:]:
-        old.unlink(missing_ok=True)
+MIN_BACKUP_BYTES = 64  # Smaller compressed archives are empty dumps, not backups.
+
+TRASH_DIR_NAMES = frozenset({".Trash", ".rclone-trash"})
+TRASH_DIR_PREFIX = ".Trash-"
+TRASH_INFO_SUFFIX = ".trashinfo"
+STAMP_RE = re.compile(r"(?<!\d)(\d{8}_\d{6})(?!\d)")
+
+
+@dataclass(frozen=True)
+class RetentionItem:
+    """One backup copy (live or trashed, local or remote) subject to retention."""
+
+    name: str
+    mtime: float
+    size: int | None
+    trashed: bool
+    ref: Path | str  # Path for local mounts, rclone path for remote mounts
+
+    @property
+    def sort_key(self) -> tuple[float, str]:
+        return (self.mtime, self.name)
+
+
+def _name_mtime(name: str) -> float:
+    """Fallback ordering key from a timestamp embedded in the backup filename."""
+    m = STAMP_RE.search(name)
+    if not m:
+        return 0.0
+    try:
+        return datetime.strptime(m.group(1), "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def enforce_keep(
+    items: list[RetentionItem],
+    keep: int,
+    delete_fn,
+    *,
+    protected_name: str | None = None,
+) -> list[RetentionItem]:
+    """Single retention primitive shared by local backup mounts and remote mounts.
+
+    Orders the union of live + trashed copies of one backup prefix by mtime with a
+    deterministic name tie-break, permanently deletes suspiciously small existing
+    archives and every copy beyond `keep`. `delete_fn` must delete directly (no
+    trash wrapper, no global trash purge). Never deletes `protected_name`.
+    """
+    if keep < 1:
+        raise ValueError("keep must be >= 1")
+    bad_ids = {id(it) for it in items if it.size is not None and it.size < MIN_BACKUP_BYTES}
+    for it in items:
+        if id(it) in bad_ids and it.name != protected_name:
+            delete_fn(it)
+    ordered = sorted(
+        (it for it in items if id(it) not in bad_ids),
+        key=lambda it: it.sort_key,
+        reverse=True,
+    )
+    for old in ordered[keep:]:
+        if old.name != protected_name:
+            delete_fn(old)
+    return ordered[:keep]
+
+
+def configured_trash_dirs(bcfg: dict) -> list[Path]:
+    """Extra local trash / --backup-dir destinations configured for the backup mount."""
+    raw: list = []
+    for key in ("trash_dirs", "backup_dir"):
+        val = bcfg.get(key)
+        if isinstance(val, (list, tuple)):
+            raw.extend(val)
+        elif isinstance(val, str) and val.strip():
+            raw.append(val)
+    return [Path(expand(str(v))) for v in raw if str(v).strip()]
+
+
+def _local_trash_dirs(dest: Path, trash_dirs: tuple[Path, ...] | list[Path]) -> list[Path]:
+    """Colocated trash dirs of this backup mount only (never ~/.local/share/Trash)."""
+    found: set[Path] = set()
+    for extra in trash_dirs:
+        p = Path(expand(str(extra)))
+        if p.is_dir():
+            found.add(p)
+            if p.name == "files" and (p.parent / "info").is_dir():
+                found.add(p.parent / "info")
+    if dest.is_dir():
+        for p in dest.rglob("*"):
+            if p.is_dir() and (p.name in TRASH_DIR_NAMES or p.name.startswith(TRASH_DIR_PREFIX)):
+                found.add(p)
+    return sorted(found, key=str)
+
+
+def _trashinfo_for(path: Path) -> Path | None:
+    """FreeDesktop .trashinfo sidecar for a file inside <trash>/files/."""
+    if path.parent.name == "files" and path.parent.parent.name.startswith(TRASH_DIR_PREFIX):
+        return path.parent.parent / "info" / f"{path.name}{TRASH_INFO_SUFFIX}"
+    return None
+
+
+def rotate_keep(
+    dest: Path,
+    prefix: str,
+    keep: int,
+    *,
+    trash_dirs: tuple[Path, ...] | list[Path] = (),
+) -> list[RetentionItem]:
+    """Cap live + colocated-trash copies of `<prefix>_*` on one backup mount at `keep`.
+
+    Scanning stays strictly inside `dest` and explicitly configured trash dirs, and
+    only matches this backup prefix — unrelated files in trash are never touched.
+    """
+    if keep < 1:
+        raise ValueError("keep must be >= 1")
+    pattern = f"{prefix}_*"
+    candidates: list[RetentionItem] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path, trashed: bool) -> None:
+        if path in seen or not path.is_file() or path.suffix == TRASH_INFO_SUFFIX:
+            return
+        seen.add(path)
+        st = path.stat()
+        candidates.append(RetentionItem(path.name, st.st_mtime, st.st_size, trashed, path))
+
+    if dest.is_dir():
+        for p in dest.rglob(pattern):
+            rel_parts = p.relative_to(dest).parts
+            in_trash = any(
+                part in TRASH_DIR_NAMES or part.startswith(TRASH_DIR_PREFIX)
+                for part in rel_parts
+            )
+            _add(p, in_trash)
+    for tdir in _local_trash_dirs(dest, trash_dirs):
+        for p in tdir.rglob(pattern):
+            _add(p, True)
+
+    def _delete_local(it: RetentionItem) -> None:
+        p = it.ref
+        assert isinstance(p, Path)
+        p.unlink(missing_ok=True)
+        info = _trashinfo_for(p)
+        if info is not None:
+            info.unlink(missing_ok=True)
+
+    return enforce_keep(candidates, keep, _delete_local)
 
 
 def maybe_encrypt(archive: Path, bcfg: dict) -> Path:
@@ -134,6 +277,90 @@ def maybe_encrypt(archive: Path, bcfg: dict) -> Path:
     return out
 
 
+def _rclone(args: list[str], conf: str, *, capture: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run rclone with the configured config file (never a global trash purge)."""
+    return subprocess.run(
+        ["rclone", "--config", conf, *args],
+        check=False,
+        capture_output=capture,
+        text=True,
+    )
+
+
+def _rclone_lines(args: list[str], conf: str) -> list[str]:
+    r = _rclone(args, conf)
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"rclone {args[0]} failed (rc={r.returncode}): {(r.stderr or '').strip()}"
+        )
+    return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+
+
+def _parse_rclone_time(value: str) -> float:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _rclone_metadata(target: str, conf: str, extra: tuple[str, ...] = ()) -> dict[str, tuple[float, int]]:
+    """Optional mtime/size via `rclone lsjson`; returns {} when unsupported."""
+    r = _rclone(["lsjson", target, *extra], conf)
+    if r.returncode != 0:
+        return {}
+    try:
+        data = json.loads(r.stdout or "[]")
+    except (ValueError, TypeError):
+        return {}
+    out: dict[str, tuple[float, int]] = {}
+    for entry in data if isinstance(data, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("Path"), str):
+            continue
+        size = entry.get("Size")
+        out[entry["Path"]] = (
+            _parse_rclone_time(str(entry.get("ModTime") or "")),
+            int(size) if isinstance(size, (int, float)) else 0,
+        )
+    return out
+
+
+def _remote_trash_scopes(remote: str, subdir: str, rc: dict) -> list[tuple[str, str]]:
+    """Scoped (rclone_root, include) pairs for trashed copies of this backup prefix."""
+    scopes: list[tuple[str, str]] = []
+    if ":" in remote:
+        rname, _, rpath = remote.partition(":")
+        prefix = "/".join(
+            p.strip("/") for p in (rpath.strip("/"), subdir.strip("/")) if p.strip("/")
+        )
+        if prefix:
+            scopes.append((f"{rname}:", f"{prefix}/**"))
+    backup_dir = rc.get("backup_dir")
+    if backup_dir and ":" in str(backup_dir):
+        bname, _, bpath = str(backup_dir).rstrip("/").partition(":")
+        inc = "/".join(
+            p.strip("/") for p in (bpath.strip("/"), subdir.strip("/")) if p.strip("/")
+        )
+        if inc:
+            scopes.append((f"{bname}:", f"{inc}/**"))
+    return scopes
+
+
+def _purge_remote_trash(conf: str, scope_root: str, include: str) -> None:
+    """Pre-upload permanent purge of trashed copies under this backup prefix only.
+
+    Non-fatal by design (frees quota without aborting the backup); never calls
+    `rclone cleanup <remote>:` which would empty the whole Drive trash.
+    """
+    r = _rclone(
+        ["delete", scope_root, "--drive-trashed-only", "--drive-use-trash=false", "--include", include],
+        conf,
+    )
+    if r.returncode != 0:
+        msg = f"pre-upload remote trash purge failed (rc={r.returncode}, scope={include}): {(r.stderr or '').strip()}"
+        print(f"warn: {msg}", file=sys.stderr)
+        fluidlog.warning("backup %s", msg)
+
+
 def maybe_rclone(archive: Path, bcfg: dict, subdir: str) -> None:
     rc = bcfg.get("rclone") or {}
     if not rc.get("enabled"):
@@ -144,14 +371,59 @@ def maybe_rclone(archive: Path, bcfg: dict, subdir: str) -> None:
         print("warn: rclone enabled but config/remote incomplete — skip upload")
         fluidlog.warning("rclone enabled but config/remote incomplete — skip")
         return
+    if "keep" not in bcfg:
+        raise RuntimeError("backup.keep required for remote retention")
+    keep = int(bcfg["keep"])
+    if keep < 1:
+        raise ValueError("backup.keep must be >= 1")
     dest = f"{remote.rstrip('/')}/{subdir.strip('/')}/"
+    scopes = _remote_trash_scopes(remote, subdir, rc)
+    for scope_root, include in scopes:
+        _purge_remote_trash(conf, scope_root, include)
     fluidlog.step("backup rclone upload archive=%s dest=%s", archive.name, dest)
-    res = subprocess.run(
-        ["rclone", "--config", conf, "copy", str(archive), dest, "--stats-one-line"],
-        check=False,
-    )
+    res = _rclone(["copy", str(archive), dest, "--stats-one-line"], conf, capture=False)
     if res.returncode != 0:
         raise RuntimeError(f"rclone upload failed for {archive.name} → {dest} (rc={res.returncode})")
+    # Post-upload retention: union of live + trashed copies of this backup prefix.
+    live_names = [ln.rstrip("/") for ln in _rclone_lines(["lsf", dest, "--files-only"], conf)]
+    live_meta = _rclone_metadata(dest, conf)
+    items: list[RetentionItem] = []
+    for name in live_names:
+        if name.endswith("/") or not name:
+            continue
+        mt, size = live_meta.get(name, (0.0, None))
+        if mt == 0.0:
+            mt = _name_mtime(name)
+        items.append(RetentionItem(name, mt, size, False, f"{dest.rstrip('/')}/{name}"))
+    for scope_root, include in scopes:
+        trashed = _rclone_lines(
+            ["lsf", scope_root, "--files-only", "--drive-trashed-only", "--include", include],
+            conf,
+        )
+        trash_meta = _rclone_metadata(scope_root, conf, ("--drive-trashed-only", "--include", include))
+        for rel in trashed:
+            rel = rel.rstrip("/")
+            if not rel or rel.endswith("/"):
+                continue
+            name = rel.rsplit("/", 1)[-1]
+            mt, size = trash_meta.get(rel, (0.0, None))
+            if mt == 0.0:
+                mt = _name_mtime(name)
+            items.append(RetentionItem(name, mt, size, True, f"{scope_root}{rel.lstrip('/')}"))
+
+    def _delete_remote(it: RetentionItem) -> None:
+        target = it.ref
+        assert isinstance(target, str)
+        args = ["deletefile", target, "--drive-use-trash=false"]
+        if it.trashed:
+            args.append("--drive-trashed-only")
+        r = _rclone(args, conf)
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"rclone permanent delete failed for {target} (rc={r.returncode}): {(r.stderr or '').strip()}"
+            )
+
+    enforce_keep(items, keep, _delete_remote, protected_name=archive.name)
 
 
 def tar_dir(src: Path, archive: Path) -> None:
@@ -184,7 +456,6 @@ def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str
             encrypted = maybe_encrypt(staged, bcfg)
             target = dest / encrypted.name
             encrypted.replace(target)
-        maybe_rclone(target, bcfg, spec.get("rclone_subdir") or name)
         return target
     if not os.access(mp, os.R_OK | os.X_OK):
         tar_docker_volume(vol, archive)
@@ -219,7 +490,6 @@ def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str
             shutil.rmtree(tmp, ignore_errors=True)
     if spec.get("encrypt"):
         archive = maybe_encrypt(archive, bcfg)
-    maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
     return archive
 
 
@@ -260,7 +530,6 @@ def backup_pg_dump(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg
         raise RuntimeError(f"{name}: pg_dumpall produced empty archive")
     if spec.get("encrypt"):
         archive = maybe_encrypt(archive, bcfg)
-    maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
     return archive
 
 
@@ -273,7 +542,6 @@ def backup_docker_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str
         tar_dir(mp, archive)
     if spec.get("encrypt"):
         archive = maybe_encrypt(archive, bcfg)
-    maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
     return archive
 
 
@@ -303,7 +571,6 @@ def backup_paths(name: str, st: dict, spec: dict, dest: Path, stamp: str, bcfg: 
         shutil.rmtree(tmp, ignore_errors=True)
     if spec.get("encrypt"):
         archive = maybe_encrypt(archive, bcfg)
-    maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
     return archive
 
 
@@ -313,9 +580,6 @@ METHODS = {
     "docker-volume": backup_docker_volume,
     "paths": backup_paths,
 }
-
-
-MIN_BACKUP_BYTES = 64  # Smaller compressed archives are empty dumps, not backups.
 
 
 def run_backup(target: str) -> int:
@@ -328,7 +592,7 @@ def run_backup(target: str) -> int:
     if "enabled" not in bcfg:
         raise SystemExit("FAIL: fluid.jsonc backup.enabled required")
     if not bcfg.get("enabled") and target != "force":
-        print("backup.enabled=false in fluid.jsonc — skip (use: fluid.sh backup force)")
+        print("backup.enabled=false in fluid.jsonc — skip (use: fluid backup force)")
         fluidlog.notice("backup skipped: enabled=false (use force)")
         return 0
     if not bcfg.get("dir"):
@@ -342,6 +606,7 @@ def run_backup(target: str) -> int:
     keep = int(bcfg["keep"])
     if keep < 1:
         raise SystemExit("FAIL: fluid.jsonc backup.keep must be >= 1")
+    local_trash_dirs = configured_trash_dirs(bcfg)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     selected = backup_stacks(stacks)
     if target not in ("all", "force", ""):
@@ -378,7 +643,9 @@ def run_backup(target: str) -> int:
                 raise RuntimeError(
                     f"empty/suspiciously small archive ({size} bytes < {MIN_BACKUP_BYTES})"
                 )
-            rotate_keep(dest, name, keep)
+            # Integrity gate passed: upload then enforce keep=2 on every destination/mount.
+            maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
+            rotate_keep(dest, name, keep, trash_dirs=local_trash_dirs)
             print(f"OK {name} -> {archive}")
             fluidlog.info("backup ok stack=%s archive=%s", name, archive.name)
         except Exception as e:

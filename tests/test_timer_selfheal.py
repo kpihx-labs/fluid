@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""A2: monotonic timer generation + generic elapsed-timer self-heal in watch."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from fluid.ops import placement, setup  # noqa: E402
+
+
+def _res(stdout: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(["systemctl"], rc, stdout, "")
+
+
+class FakeSystemctl:
+    def __init__(self, timers: dict[str, dict[str, str]], enabled: dict[str, bool] | None = None):
+        self.timers = timers
+        self.enabled = enabled or {}
+        self.calls: list[tuple[str, ...]] = []
+        self.restarted: set[str] = set()
+        self.failed_restart: set[str] = set()
+
+    def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
+        self.calls.append(args)
+        op = args[0]
+        if op == "list-unit-files":
+            return _res("\n".join(f"{name} enabled enabled" for name in sorted(self.timers)))
+        if op == "is-enabled":
+            name = args[1]
+            enabled = self.enabled.get(name, True)
+            return _res("enabled" if enabled else "disabled", 0 if enabled else 1)
+        if op == "show":
+            name = args[1]
+            fields = dict(self.timers[name])
+            return _res("\n".join(f"{k}={v}" for k, v in fields.items()))
+        if op == "restart":
+            name = args[1]
+            if name in self.failed_restart:
+                return _res("", 1)
+            self.restarted.add(name)
+            # Simulate a monotonic timer re-armed with a next elapse.
+            self.timers[name] = {**self.timers[name], "SubState": "waiting", "NextElapseUSecMonotonic": "15s"}
+            return _res("", 0)
+        if op == "reset-failed":
+            return _res("", 0)
+        return _res("", 0)
+
+
+def test_timer_body_has_no_persistent_for_monotonic() -> None:
+    body = setup.timer_body(
+        description="Test",
+        on_boot="30s",
+        on_active="15s",
+        accuracy="1s",
+        unit="fluid-watch.service",
+    )
+    assert "OnUnitInactiveSec=15s" in body
+    assert "Persistent=" not in body
+    assert "Unit=fluid-watch.service" in body
+    cal = setup.timer_body(
+        description="Test",
+        on_boot="30s",
+        on_active="15s",
+        accuracy="1s",
+        unit="fluid-watch.service",
+        persistent=True,
+    )
+    assert "Persistent=true" in cal
+
+
+def test_service_restart_policy_is_additive_and_idempotent() -> None:
+    base = "[Unit]\nDescription=Test\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n"
+    patched = setup.with_restart_policy(base)
+    assert "Restart=on-failure" in patched
+    assert "RestartSec=5s" in patched
+    assert "ExecStart=/bin/true" in patched
+    assert setup.with_restart_policy(patched) == patched
+    for unit in (ROOT / "assets" / "systemd").glob("*.service"):
+        assert "Restart=on-failure" in unit.read_text(encoding="utf-8"), unit.name
+    for unit in (ROOT / "assets" / "systemd").glob("*.timer"):
+        assert "Persistent=" not in unit.read_text(encoding="utf-8"), unit.name
+
+
+def test_discover_fluid_timers_excludes_templates() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        unit_dir = Path(td)
+        (unit_dir / "fluid-watch.timer").write_text("[Timer]\n", encoding="utf-8")
+        (unit_dir / "fluid-snapshot@.timer").write_text("[Timer]\n", encoding="utf-8")
+        (unit_dir / "fluid-snapshot@alpha.timer").write_text("[Timer]\n", encoding="utf-8")
+        (unit_dir / "unrelated.timer").write_text("[Timer]\n", encoding="utf-8")
+        sysctl = FakeSystemctl({"fluid-backup.timer": {}, "fluid-snapshot@beta.timer": {}})
+        found = placement.discover_fluid_timers(unit_dir, sysctl)
+        assert found == [
+            "fluid-backup.timer",
+            "fluid-snapshot@alpha.timer",
+            "fluid-snapshot@beta.timer",
+            "fluid-watch.timer",
+        ], found
+
+
+def test_is_elapsed_without_next() -> None:
+    assert placement.is_elapsed_without_next(
+        {"SubState": "elapsed", "NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": ""}
+    )
+    assert not placement.is_elapsed_without_next(
+        {"SubState": "elapsed", "NextElapseUSecMonotonic": "15s"}
+    )
+    assert not placement.is_elapsed_without_next(
+        {"SubState": "waiting", "NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": ""}
+    )
+
+
+def test_rearm_elapsed_timers_rearms_only_enabled_stuck_units() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        unit_dir = Path(td)
+        (unit_dir / "fluid-watch.timer").write_text("[Timer]\n", encoding="utf-8")
+        sysctl = FakeSystemctl(
+            {
+                "fluid-watch.timer": {"SubState": "elapsed", "NextElapseUSecMonotonic": "", "Unit": "fluid-watch.service"},
+                "fluid-continuous.timer": {"SubState": "elapsed", "NextElapseUSecMonotonic": "", "Unit": "fluid-continuous.service"},
+                "fluid-backup.timer": {"SubState": "waiting", "NextElapseUSecMonotonic": "1h", "Unit": "fluid-backup.service"},
+                "fluid-snapshot@alpha.timer": {"SubState": "elapsed", "NextElapseUSecMonotonic": "", "Unit": "fluid-snapshot@alpha.service"},
+                "fluid-snapshot@beta.timer": {"SubState": "elapsed", "NextElapseUSecMonotonic": "", "Unit": "fluid-snapshot@beta.service"},
+            },
+            enabled={"fluid-continuous.timer": False, "fluid-snapshot@beta.timer": False},
+        )
+        sysctl.failed_restart.add("fluid-snapshot@alpha.timer")
+        with mock.patch.object(placement.fluidlog, "notice"), mock.patch.object(placement.fluidlog, "warning"):
+            rearmed = placement.rearm_elapsed_timers(unit_dir=unit_dir, systemctl=sysctl)
+        assert rearmed == ["fluid-watch.timer"], rearmed
+        assert ("reset-failed", "fluid-watch.timer", "fluid-watch.service") in sysctl.calls
+        assert ("restart", "fluid-watch.timer") in sysctl.calls
+        assert ("restart", "fluid-continuous.timer") not in sysctl.calls
+        assert ("restart", "fluid-backup.timer") not in sysctl.calls
+        assert ("restart", "fluid-snapshot@beta.timer") not in sysctl.calls
+
+
+def main() -> int:
+    tests = [
+        test_timer_body_has_no_persistent_for_monotonic,
+        test_service_restart_policy_is_additive_and_idempotent,
+        test_discover_fluid_timers_excludes_templates,
+        test_is_elapsed_without_next,
+        test_rearm_elapsed_timers_rearms_only_enabled_stuck_units,
+    ]
+    for t in tests:
+        t()
+        print(f"PASS {t.__name__}")
+    print(json.dumps({"ok": True, "n": len(tests)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

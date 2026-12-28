@@ -127,7 +127,7 @@ deploy:
           "compose_file": cfile,
           "project_name": proj,
           "health": {"type": "docker", "container": hcont},
-          "replication": {"mode": "snapshot", "interval_sec": 300, "keep": 3},
+          "replication": {"mode": "snapshot", "interval_sec": 300, "keep": 2},
           "backup": False,
       }
       p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

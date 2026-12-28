@@ -1,5 +1,5 @@
 # Portainer CE — live was docker run (not a Portainer stack). Fluid owns compose.
-# Inspect-only GUI; deploy path remains fluid.sh + compose.
+# Inspect-only GUI; deploy path remains fluid + compose.
 services:
   portainer:
     image: portainer/portainer-ce:latest

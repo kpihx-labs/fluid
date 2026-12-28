@@ -6,7 +6,7 @@ Doctrine (stacks.jsonc):
   - Cloudflare Tunnel ingress (live SOT) = https://traefik:443 noTLSVerify on Docker proxy
   - Multi-connector cloudflared only helps if each connector has a local Traefik
 
-Used by fluid.sh watch (ensure local edge) and unit tests.
+Used by fluid watch (ensure local edge) and unit tests.
 """
 
 from __future__ import annotations

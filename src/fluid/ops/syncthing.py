@@ -83,10 +83,11 @@ def continuous_needed(stacks: dict) -> bool:
     return False
 
 
-def syncthing_reachable(addr: str, timeout: float = 2.0) -> bool:
+def syncthing_reachable(addr: str, timeout: float = 2.0, apikey: str = "") -> bool:
     base = addr if "://" in addr else f"http://{addr}"
+    headers = {"X-API-Key": apikey} if apikey else {}
     try:
-        urllib.request.urlopen(base + "/", timeout=timeout)
+        urllib.request.urlopen(urllib.request.Request(base + "/", headers=headers), timeout=timeout)
         return True
     except Exception:
         return False
@@ -176,10 +177,10 @@ def start_docker_syncthing(home: Path, *, root: Path, gui: str) -> bool:
     return True
 
 
-def wait_gui(addr: str, seconds: float = 25.0) -> bool:
+def wait_gui(addr: str, seconds: float = 25.0, apikey: str = "") -> bool:
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if syncthing_reachable(addr):
+        if syncthing_reachable(addr, apikey=apikey):
             return True
         time.sleep(1.0)
     return False
@@ -199,7 +200,21 @@ def ensure(*, force_docker: bool = False) -> int:
     droot = data_root(cfg)
     ensure_host_keys(home)
 
-    if syncthing_reachable(gui):
+    # Keep the local GUI API key usable and every configured folder marker present,
+    # even if the continuous apply timer is late or config.xml was rewritten with an empty key.
+    from fluid.replication.continuous import (
+        active_config_path,
+        config_apikey,
+        continuous_stacks,
+        ensure_apikey,
+        ensure_folder_markers,
+    )
+
+    ensure_apikey(active_config_path(home))
+    apikey = config_apikey(home) or ""
+    ensure_folder_markers(continuous_stacks(load_all_stacks(), cfg), cfg, home)
+
+    if syncthing_reachable(gui, apikey=apikey):
         print(json.dumps({"ok": True, "already_up": True, "gui": gui, "home": str(home)}))
         return 0
 
@@ -226,7 +241,7 @@ def ensure(*, force_docker: bool = False) -> int:
         )
         return 1
 
-    up = wait_gui(gui)
+    up = wait_gui(gui, apikey=apikey)
     out = {
         "ok": up,
         "mode": mode,

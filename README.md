@@ -8,7 +8,7 @@ P2P meta-placement orchestrator for Docker Compose stacks across Tailscale nodes
 - `assets/infras.json` — Carrier node inventory.
 - `assets/ci-templates/docker-compose.yml` — Shared GitLab CI template for external app stacks.
 - `fluid-board/` — Git submodule for the Fluid P2P dashboard UI.
-- `scripts/` — CLI (`fluid.sh`), P2P API (`api/app.py`), replication, backup, and ops helpers.
+- `src/fluid/` — CLI (`fluid` / `src/fluid/cli.py`), P2P API (`src/fluid/api/`), replication, backup, and ops helpers.
 - `docs/` — Architecture, failover, and deployment guides.
 - `tests/` — Unit and contract test suite (`make check`).
 
@@ -75,6 +75,6 @@ curl -s https://ai.kpihx-labs.com/ready     # {"status":"ready","backends_config
 - **Add a backend:** add `<NAME>` to `config.yaml` (`enabled`, `upstream_url`/`upstreams`, `discovery_path`, `test_path`, `verify_tls`, `max_concurrency`, `timeout_sec`) + `<NAME>_*` vars in `.env`, `fluid place ai-gateway`, then verify in Dashboard → Backends & Settings and scope a token.
 - **Tokens:** Dashboard → Users & Tokens → create user + New Token (label, scopes `*` or backend names, optional `allowed_models`, rpm/burst overrides, expiry). Plaintext `sk-ai-…` shown **once** → store as `K_AI_API_KEY` in `$HOME/.agents/.env`; block/unblock is reversible, revoke is permanent. Call with `with-env curls -p k-ai https://ai.kpihx-labs.com/<backend>/...` (`POST` = tmux HITL).
 - **OpenCode:** providers `openvino-kai` (`…/openvino/v1`) and `colibri-kai` (`…/colibri/v1`) in `k-opencode/assets/opencode.jsonc`; authenticate with `opencode --standalone auth login`, verify `opencode auth list` + `opencode models`.
-- **Backups / replication:** `stacks.jsonc` snapshot replication (300 s, keep 3) + encrypted `sqlite-volume` backup of `fluid-ai-gateway_ai_gateway_data` / `ai_gateway.db` → `AI-Gateway`.
+- **Backups / replication:** `stacks.jsonc` snapshot replication (300 s, keep 2) + encrypted `sqlite-volume` backup of `fluid-ai-gateway_ai_gateway_data` / `ai_gateway.db` → `AI-Gateway`. The SQLite DB-bearing volume is resolved generically from the live DB path (`sqlite_live_path`/`sqlite_db`) via `docker inspect`, tolerating extra volumes instead of failing on cardinality mismatch. Retention caps every backup at 2 copies across the local backup dir + colocated `.Trash-*`/`.rclone-trash`/configured `backup_dir` + remote rclone live/trashed union, using direct permanent deletion (`Path.unlink`, `rclone deletefile ... --drive-use-trash=false`, `rclone delete --drive-trashed-only --drive-use-trash=false --include "<backup_prefix>/**"`) — never emptying general user trash.
 
 Full human/agent handbook (architecture diagram, exact examples + response formats for OpenVINO, Colibri, Ollaya, k-ais TTS/STT/OCR/nobg/detect/image, QMD): **`$HOME/.agents/skills/k-ai/references/ai-gateway.md`**; gateway internals: `assets/compose/ai-gateway/README.md`.

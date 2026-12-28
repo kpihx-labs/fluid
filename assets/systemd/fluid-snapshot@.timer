@@ -7,7 +7,6 @@ OnBootSec=2min
 OnUnitInactiveSec=5min
 AccuracySec=30s
 RandomizedDelaySec=120s
-Persistent=true
 Unit=fluid-snapshot@%i.service
 
 [Install]

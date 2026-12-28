@@ -56,8 +56,9 @@ anciennes infra » — every peer in `carriers` stays synchronized and respected
 1. **No debris (Durability of cleanliness)**  
    No command may leave leftovers: no dual-node running compose for a
    `single-writer` stack, no orphan leases, no orphan volumes, no abandoned
-   temp/partial files (e.g. snapshot `*.partial` left only on explicit failure
-   paths that refuse to promote).
+   temp/partial files: snapshot `*.partial` dirs are cleaned in `try/finally`
+   on failure and stale `*.partial` dirs are pruned by `fluid watch`
+   (`2 * snapshot.interval_sec`), so failure paths never promote or leave debris.
 
 2. **Transactional / atomic (Atomicity)**  
    Any placement or destructive action is all-or-nothing. Either the whole
@@ -72,17 +73,17 @@ anciennes infra » — every peer in `carriers` stays synchronized and respected
 
 4. **Post-action verification (Isolation of truth)**  
    After every command that mutates a stack’s placement/lease, confirm
-   **compose↔lease alignment** across concerned peers (`p2p.py mesh-align`).
+   **compose↔lease alignment** across concerned peers (`src/fluid/ops/p2p.py mesh-align`).
    Misalignment → fail + rollback (or last-resort remote step-down, then fail).
 
 5. **Place vs mesh probing**  
-   **`fluid.sh place`** post-checks **`--scope local` only** (this host’s API on
+   **`fluid place`** post-checks **`--scope local` only** (this host’s API on
    `127.0.0.1`): lease expect=self, ports via `fluid_check`. Unreachable remote
    carriers **never** roll back a place (warn only if `--scope mesh` is used).
    Inter-infra probing is for **failover / takeover** (`mesh-align --scope mesh`):
    dual-writer still fails; unreachable peers are warnings, not dirty.
    **Peer URL resolution:** MagicDNS first, then Tailscale IPs
-   (`scripts/core/peer_url.py` + `try_get_peer`). No `FLUID_MESH_ALLOW_UNREACHABLE`
+   (`src/fluid/core/peer_url.py` + `try_get_peer`). No `FLUID_MESH_ALLOW_UNREACHABLE`
    escape hatch — place does not depend on other infras being online.
    `fluid_verify_peer_clean` still uses three outcomes for a **named** peer
    (0 clean / 1 dirty / 2 unknown) during migrate step-down verification.
@@ -95,8 +96,8 @@ anciennes infra » — every peer in `carriers` stays synchronized and respected
 
 Helpers: `fluid_place`, `fluid_hitl_confirm`, `fluid_rollback_local`,
 `fluid_acquire_transactional`, `fluid_mesh_align`, `fluid_verify_peer_clean`,
-`fluid_sweep_zombies` in `scripts/core/lib.sh`; peer actuation via `POST /step-down`.
-Decision logic: `scripts/ops/zombie_guard.py` (tested).
+`fluid_sweep_zombies` in `src/fluid/core/compose.py`; peer actuation via `POST /step-down`.
+Decision logic: `src/fluid/ops/zombie_guard.py` (tested).
 
 ## Selective human confirmation (HITL) — GRAVÉ
 
@@ -126,7 +127,13 @@ placement.
 node (other holder, signal-only view, expired, or absent) **must** have its
 compose stopped here — no exception, no waiting for manual `release --force`.
 
-- Enforced every `fluid.sh watch` cycle (timer `fluid-watch` ≈ `sync.watch_sec`):
+- Enforced every `fluid watch` cycle (timer `fluid-watch` ≈ `sync.watch_sec`):
+  0. **Self-heal + debris prune** at the start of each cycle, **before** zombie
+     sweep: generic bounded `reset-failed` + `restart` for elapsed `fluid-*.timer`
+     units (monotonic `OnUnitInactiveSec` timers no longer set `Persistent=true`;
+     `assets/systemd/fluid-*.service` carry `Restart=on-failure` /
+     `RestartSec=5s`), and prune stale snapshot `*.partial` dirs older than
+     `2 * snapshot.interval_sec`.
   1. `fluid_sweep_zombies` **before** take/wait
   2. orphan take/wait as configured
   3. `fluid_sweep_zombies` **again** after decisions
@@ -137,7 +144,9 @@ compose stopped here — no exception, no waiting for manual `release --force`.
   the watch sweep covers leftovers if that path was missed.
 - `replicated` stacks (e.g. `fluid`, **`traefik`**, `cloudflared`) are never auto-stopped by the sweep.
 - Public edge heal: every `watch` also runs `fluid_ensure_edge_replicas` (compose up Traefik/cloudflared/adguard if down on this carrier) — even when `auto_enabled=false`.
-- Test: `test/test_zombie_guard.py` (scenario A loses → B takes → A returns); edge: `test/test_edge_resilience.py`.
+- Tests: `tests/test_zombie_guard.py` (scenario A loses → B takes → A returns),
+  `tests/test_edge_resilience.py`, `tests/test_timer_selfheal.py`,
+  `tests/test_snapshot_partial.py`.
 
 ## K successors + replication
 
@@ -148,10 +157,16 @@ compose stopped here — no exception, no waiting for manual `release --force`.
 - **`sync.auto_adopt`** — when true, `watch` → transactional `place --force --yes` on take.
 - **`FLUID_DEPLOY_TOKEN`** in `assets/.env` only (never `fluid.jsonc`). When set: required on all mutations via `X-Fluid-Token`. When absent/empty: auth **disabled**, comms unsecured (warning logged).
 - Replication: `snapshot` | `native` | `continuous` (Syncthing sendonly→receiveonly).
+  `continuous apply` idempotently ensures `.stfolder` markers in every `data_path`
+  and generates/persists a non-empty Syncthing GUI `apikey`;
+  `continuous/<stack>.json` and `fluid continuous status` are computed from
+  `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`,
+  `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`,
+  real `completion_pct`, exit 1 on unhealthy — no false 100%).
 
-Full protocol: `references/multi-node-failover.md`.  
-Deploy steps: `references/deploy-on-infra.md` (canonical from-zero) · `references/deploy-pve-debian.md` (host addendum only).  
-Proof scenarios: `references/scenario-proof.md`.
+Full protocol: `docs/multi-node-failover.md`.
+Deploy steps: `docs/deploy-on-infra.md` (canonical from-zero) · `docs/deploy-pve-debian.md` (host addendum only).
+Proof scenarios: `docs/scenario-proof.md`.
 
 ## Defaults (shipped)
 
@@ -162,25 +177,35 @@ Proof scenarios: `references/scenario-proof.md`.
 | `sync.heartbeat_sec` | `15` |
 | `sync.ttl_sec` | `45` |
 | `sync.auto_enabled` | `true` |
-| `snapshot.interval_sec` / `keep` | (see `assets/fluid.jsonc`) |
+| `snapshot.interval_sec` / `keep` | `300` / `2` |
+| `backup.keep` | `2` |
 | `continuous.resync_interval_sec` | (see `assets/fluid.jsonc`) |
 | `setup.*` OnBoot/Accuracy | (see `assets/fluid.jsonc` — no hardcoded timer boot values in scripts) |
 | `assets/.env` → `FLUID_DEPLOY_TOKEN` / `FLUID_VAULT_PASSPHRASE` | secrets only — empty deploy token = unsecured auth |
 
-## Scripts layout (subpackages)
+Retention cap = **2 copies per backup** across local backup dir + colocated mount
+trash (`.Trash-*` / `.rclone-trash` / configured `backup_dir`) + remote rclone
+live/trashed union, via direct permanent deletion (`Path.unlink`,
+`rclone deletefile ... --drive-use-trash=false`,
+`rclone delete --drive-trashed-only --drive-use-trash=false --include "<backup_prefix>/**"`);
+never empties general user trash (`~/.local/share/Trash` untouched). All
+frequencies unchanged: `watch` 15 s, `snapshot` 300 s, `continuous` 30 s /
+timer 3600 s, `backup` 86400 s.
+
+## Source layout (`src/fluid/`)
 
 | Dir | Role |
 |-----|------|
-| `scripts/cli/` | `fluid.sh` dispatcher (canonical entry; `scripts/fluid.sh` is a thin shim) |
-| `scripts/core/` | `lib.sh`, `logging.sh`, `fluid_logging.py`, `paths.py` |
-| `scripts/api/` | Peer HTTP API (`app.py`) — Docker build copies into the fluid image |
-| `scripts/replication/` | snapshot + continuous Syncthing |
-| `scripts/backup/` | `backup.py` |
-| `scripts/ops/` | `setup.py`, `ci_tool.py`, `ensure-syncthing.py`, `p2p.py`, `window.py`, `zombie_guard.py` |
-| `scripts/validate/` | `validate-assets.py` |
+| `src/fluid/cli.py` | Canonical `fluid` CLI entry |
+| `src/fluid/core/` | `compose.py`, `logging.py`, `paths.py`, `peer_url.py`, `notify.py`, `db_provision.py` |
+| `src/fluid/api/` | `app.py`, `v1.py`, `metrics.py` — unified `/api/v1` API + metrics; Docker build copies into the fluid image |
+| `src/fluid/replication/` | `snapshot.py`, `continuous.py`, `sqlite_archive.py` |
+| `src/fluid/backup/` | `backup.py` |
+| `src/fluid/ops/` | `placement.py`, `zombie_guard.py`, `edge_resilience.py`, `p2p.py`, `setup.py`, `syncthing.py`, `window.py`, `ci_tool.py`, `registry.py` |
+| `src/fluid/validate/` | `assets.py` |
 | `assets/ci-templates/` | Shared GitLab CI includes (`docker-compose.yml`) |
 
-Python modules bootstrap via `scripts/core/paths.py` (`ensure_import_path`).
+Python modules bootstrap via `src/fluid/core/paths.py` (`ensure_import_path`).
 
 ## Sync rule (commands ↔ timers ↔ static files) — GRAVÉ
 
@@ -188,7 +213,7 @@ What **CLI commands** do, what **systemd --user timers** run automatically, and 
 **static manifests** declare (`fluid.jsonc` / `stacks.jsonc` / `infras.json` /
 `assets/systemd/*` / `.env`) **must always match**.
 
-1. **Sole installer:** `fluid.sh setup` (`scripts/ops/setup.py`) is the **only** path that
+1. **Sole installer:** `fluid setup` (`src/fluid/ops/setup.py`) is the **only** path that
    installs timers + Syncthing. `place fluid`, `deploy`, and `backup schedule` call it
    once — no second `ensure-syncthing`, no parallel writers. GitLab runner register is
    **manual** (not part of setup) — see § GitLab Runner below.
@@ -196,9 +221,9 @@ What **CLI commands** do, what **systemd --user timers** run automatically, and 
    `fluid.jsonc` (`sync.*`, `continuous.*`, `snapshot.*`, `backup.*`, `setup.*`). Scripts
    **read** them; they **must not invent defaults**. Missing key → fail with a clear
    message. Runner **tag** = `infras.json` key (never invented in scripts).
-3. **Timer bodies = CLI bodies:** e.g. `fluid-watch.timer` → `fluid.sh watch`;
+3. **Timer bodies = CLI bodies:** e.g. `fluid-watch.timer` → `fluid watch`;
    `fluid-continuous.timer` → continuous reconcile; `fluid-snapshot@NAME` →
-   `fluid.sh snapshot NAME`; `fluid-backup.timer` → `fluid.sh backup all`. Changing
+   `fluid snapshot NAME`; `fluid-backup.timer` → `fluid backup all`. Changing
    behavior in a script without updating the unit (or vice versa) is a bug.
 4. **Stacks drive enablement:** which `fluid-snapshot@*` instances and whether Syncthing
    is required come from `stacks.jsonc` (`replication.mode`), not from hardcoded lists
@@ -210,29 +235,29 @@ What **CLI commands** do, what **systemd --user timers** run automatically, and 
 git push → GitLab pipeline → job tags: [$CI_RUNNER_TAG]
         → runner registered with tag = infras.json key
         → docker compose build / test / deploy
-        → job `fluid` → fluid.sh place --force --yes $FLUID_STACK
+        → job `fluid` → fluid place --force --yes $FLUID_STACK
 ```
 
 | Layer | Source of truth |
 |-------|-----------------|
 | Runner tag | `assets/infras.json` key (= local identity) |
-| Register | **Manual:** group Runners → Create group runner → `gitlab-runner register --non-interactive` (`deploy-on-infra.md` §6) |
+| Register | **Manual:** group Runners → Create group runner → `gitlab-runner register --non-interactive` (`docs/deploy-on-infra.md` §6) |
 | CI template | `assets/ci-templates/docker-compose.yml` (variable tag only) |
 | Stack CI meta | `stacks.jsonc` → `ci.fluid_stack` / `default_infra` / `template` |
-| Validate | `fluid.sh ci validate` |
+| Validate | `fluid ci validate` |
 
 Do **not** hardcode shared pool tags. Do **not** edit Pro/ app `.gitlab-ci.yml` from this skill until an explicit migration pass.
 
 ## Manual-first
 
 Prefer `place` / `place --force` under the ACID rules above. Do **not** deploy to
-pve-debian until explicit green light (see `references/deploy-pve-debian.md`).
+pve-debian until explicit green light (see `docs/deploy-pve-debian.md`).
 
 ## Tests
 
-All unit tests live in **`test/`** at the skill root (`test/test_*.py`). Run via
+All unit tests live in **`tests/`** at the skill root (`tests/test_*.py`). Run via
 `make test` or `make check` (validate-assets + tests). Do not put tests under
-`scripts/`.
+`src/fluid/`.
 
 ## Command map (canonical — zero aliases)
 

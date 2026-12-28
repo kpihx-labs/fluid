@@ -47,7 +47,8 @@ class TestNotify(unittest.TestCase):
     def test_unconfigured_skips_cleanly(self) -> None:
         with mock.patch.dict(os.environ, {"TELEGRAM_FLUID_TOKEN": "", "TELEGRAM_CHAT_ID": ""}, clear=False):
             with mock.patch.object(notify, "load_root_env"):
-                res = notify.send_event(title="Test", body="body")
+                with mock.patch.object(notify, "notify_ui", return_value=True):
+                    res = notify.send_event(title="Test", body="body")
                 self.assertFalse(res["ok"])
                 self.assertTrue(res["skipped"])
                 st = notify.notify_status()
@@ -61,15 +62,16 @@ class TestNotify(unittest.TestCase):
             return True, ""
 
         with mock.patch.object(notify, "_post_chunk", side_effect=fake_post):
-            res = notify.send_event(
-                title="Stack <traefik> moved",
-                body="a & b",
-                severity="warn",
-                infra="node-a",
-                op="move",
-                token="tok-1",
-                chat_id="99999",
-            )
+            with mock.patch.object(notify, "notify_ui", return_value=True):
+                res = notify.send_event(
+                    title="Stack <traefik> moved",
+                    body="a & b",
+                    severity="warn",
+                    infra="node-a",
+                    op="move",
+                    token="tok-1",
+                    chat_id="99999",
+                )
         self.assertTrue(res["ok"])
         self.assertEqual(len(calls), 1)
         self.assertIn("[FLUID · WARN]", calls[0][2])

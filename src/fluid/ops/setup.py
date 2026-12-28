@@ -81,13 +81,39 @@ def write_unit(name: str, body: str) -> Path:
     return path
 
 
+def with_restart_policy(body: str, restart_sec: str = "5s") -> str:
+    """Ensure a oneshot service can recover from transient failures without manual reset.
+
+    A failed oneshot otherwise leaves its monotonic timer `active (elapsed)` with
+    no next elapse once `OnBootSec` has passed. Idempotent and additive only.
+    """
+    lines = body.splitlines()
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == "[Service]"), None)
+    if start is None:
+        return body
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")),
+        len(lines),
+    )
+    section = lines[start + 1 : end]
+    inject: list[str] = []
+    if not any(re.match(r"^[ \t]*Restart[ \t]*=", ln) for ln in section):
+        inject.append("Restart=on-failure")
+    if not any(re.match(r"^[ \t]*RestartSec[ \t]*=", ln) for ln in section):
+        inject.append(f"RestartSec={restart_sec}")
+    if not inject:
+        return body
+    lines[start + 1 : start + 1] = inject
+    return "\n".join(lines) + "\n"
+
+
 def copy_service(name: str) -> Path:
     src = SYSTEMD_SRC / name
     if not src.is_file():
         raise SystemExit(f"FAIL: missing unit template {src}")
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     dst = UNIT_DIR / name
-    shutil.copy2(src, dst)
+    dst.write_text(with_restart_policy(src.read_text(encoding="utf-8")), encoding="utf-8")
     return dst
 
 
@@ -99,11 +125,15 @@ def timer_body(
     accuracy: str,
     unit: str,
     randomized_delay: str = "",
+    persistent: bool = False,
 ) -> str:
     # OnUnitInactiveSec (not OnUnitActiveSec) re-arms from the service's last
     # deactivation, so a user-manager restart never leaves the timer `elapsed`
     # with no next trigger when OnBootSec is already in the past.
+    # Persistent= only applies to OnCalendar timers; on monotonic timers it is
+    # silently ignored and masks the real re-arm contract.
     extra = f"RandomizedDelaySec={randomized_delay}\n" if randomized_delay else ""
+    extra += "Persistent=true\n" if persistent else ""
     return f"""[Unit]
 Description={description}
 
@@ -111,8 +141,7 @@ Description={description}
 OnBootSec={on_boot}
 OnUnitInactiveSec={on_active}
 AccuracySec={accuracy}
-{extra}Persistent=true
-Unit={unit}
+{extra}Unit={unit}
 
 [Install]
 WantedBy=timers.target
@@ -278,6 +307,7 @@ def rearm_elapsed_timer(timer: str, service: str) -> bool:
     """Re-arm an elapsed timer without a next trigger; idempotent."""
     if not timer_needs_rearm(timer):
         return False
+    systemctl_user("reset-failed", timer, service)
     r = systemctl_user("restart", timer)
     if r.returncode != 0:
         _log("warning", f"rearm {timer} failed rc={r.returncode}")
@@ -471,7 +501,7 @@ def apply_plan(
                     else:
                         lines.append(line)
                 svc = "\n".join(lines) + "\n"
-            write_unit("fluid-backup.service", svc)
+            write_unit("fluid-backup.service", with_restart_policy(svc))
             write_unit(
                 "fluid-backup.timer",
                 timer_body(

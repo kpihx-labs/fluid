@@ -84,7 +84,7 @@ fluid place ai-gateway
 - **Synced Dev Inspector**: live request preview, 4 copyable snippets (`with-env curls -p k-ai`, `curl`, Python httpx, JS fetch), bidirectional Raw Editor (Ctrl+Enter) and Live Response Inspector — updated in real time on every form edit.
 
 ### 5. Backup & replication
-`stacks.jsonc` configures snapshot replication (300 s, keep 3) plus encrypted `sqlite-volume` backup of `fluid-ai-gateway_ai_gateway_data` / `ai_gateway.db` (matching the Vaultwarden pattern). SQLite WAL is checkpointed by `sqlite3` backup APIs in the Fluid backup harness.
+`stacks.jsonc` configures snapshot replication (300 s, keep 2) plus encrypted `sqlite-volume` backup of `fluid-ai-gateway_ai_gateway_data` / `ai_gateway.db` (matching the Vaultwarden pattern). The SQLite DB-bearing volume is selected generically from the live DB path (`sqlite_live_path`/`sqlite_db`) via `docker inspect`, tolerating extra volumes instead of failing on cardinality mismatch. Retention caps every backup at 2 copies across the local backup dir + colocated `.Trash-*`/`.rclone-trash`/configured `backup_dir` + remote live/trashed with direct permanent deletion (`Path.unlink`, `rclone deletefile ... --drive-use-trash=false`, `rclone delete --drive-trashed-only --drive-use-trash=false --include "<backup_prefix>/**"`) — never emptying general user trash; frequencies unchanged. SQLite WAL is checkpointed by `sqlite3` backup APIs in the Fluid backup harness.
 
 ## Public endpoints
 - `GET /health` — liveness (`{"status":"ok"}`)

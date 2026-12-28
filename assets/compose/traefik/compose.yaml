@@ -12,10 +12,10 @@ services:
     networks:
       - proxy
     ports:
-      - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:80:80"
-      - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:443:443"
-      - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:8080:8080"
-      - "${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:2223:2223"
+      - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:80:80"
+      - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:443:443"
+      - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:8080:8080"
+      - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:2223:2223"
     environment:
       - CLOUDFLARE_DNS_API_TOKEN=${CLOUDFLARE_DNS_API_TOKEN}
     volumes:
@@ -38,7 +38,7 @@ services:
       - "--certificatesresolvers.myresolver.acme.dnschallenge.provider=cloudflare"
       - "--certificatesresolvers.myresolver.acme.email=${ACME_EMAIL:-contact@kpihx-labs.com}"
       - "--certificatesresolvers.myresolver.acme.storage=/letsencrypt/acme.json"
-      - "--certificatesresolvers.myresolver.acme.dnschallenge.resolvers=${TAILNET_IP:?run via fluid.sh or export TAILNET_IP}:53,1.1.1.1:53,8.8.8.8:53"
+      - "--certificatesresolvers.myresolver.acme.dnschallenge.resolvers=${TAILNET_IP:?run via fluid or export TAILNET_IP}:53,1.1.1.1:53,8.8.8.8:53"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.disablepropagationcheck=true"
       - "--certificatesresolvers.myresolver.acme.dnschallenge.delaybeforecheck=60"
       - "--providers.file.directory=/etc/traefik/dynamic"

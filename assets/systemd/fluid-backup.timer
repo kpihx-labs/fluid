@@ -1,12 +1,11 @@
 [Unit]
-Description=Timer: Fluid backup (interval from fluid.jsonc backup.interval_sec — install via fluid.sh backup schedule)
+Description=Timer: Fluid backup (interval from fluid.jsonc backup.interval_sec — install via fluid backup schedule)
 
 [Timer]
 # Placeholder; `fluid setup` rewrites OnUnitInactiveSec from fluid.jsonc
 OnBootSec=5min
 OnUnitInactiveSec=24h
 AccuracySec=1min
-Persistent=true
 Unit=fluid-backup.service
 
 [Install]

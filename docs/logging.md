@@ -1,15 +1,15 @@
 # Fluid — logging
 
-Fluid logs to the Ubuntu system journal via **`logger`** (bash) and **`syslog`** (Python). Tag / identifier: **`fluid`**. No custom log files; secrets are never written.
+Fluid logs to the Ubuntu system journal via **`syslog`** (Python). Tag / identifier: **`fluid`**. No custom log files; secrets are never written.
 
 ## Modules
 
 | Language | Module | Entry |
 |----------|--------|--------|
-| Bash | `scripts/core/logging.sh` | sourced by `lib.sh` → all bash CLI |
-| Python | `scripts/core/fluid_logging.py` | imported by `p2p.py`, `backup.py`, `continuous.py` |
+| Python | `src/fluid/core/logging.py` | Python CLI logging (syslog/journal, no bash logging shim) |
+| Python | `src/fluid/core/logging.py` | imported by `src/fluid/ops/p2p.py`, `src/fluid/backup/backup.py`, `src/fluid/replication/continuous.py` |
 
-`window.py` stays pure logic (no I/O); callers log around it.
+`src/fluid/ops/window.py` stays pure logic (no I/O); callers log around it.
 
 ## Levels (syslog / journald)
 
@@ -46,7 +46,7 @@ journalctl -u fluid-watch.service -n 50
 # Or by unit SyslogIdentifier
 journalctl -t fluid-backup -t fluid-snapshot -t fluid-continuous -t fluid-watch -n 80
 
-# User timers (installed by fluid.sh setup / place fluid / deploy)
+# User timers (installed by fluid setup / place fluid / deploy)
 journalctl --user -t fluid -t fluid-watch -t fluid-backup -n 50
 systemctl --user list-timers 'fluid-*'
 ```
@@ -58,13 +58,15 @@ systemctl --user list-timers 'fluid-*'
 - `StandardOutput=journal`
 - `StandardError=journal`
 - `SyslogIdentifier=fluid-backup` | `fluid-snapshot` | `fluid-continuous` | `fluid-watch`
+- `Restart=on-failure`
+- `RestartSec=5s`
 
-Script-level lines still use tag `fluid` (via `logger` / `openlog`). Unit identifiers catch bare stdout/stderr from the service process.
+CLI-level lines still use tag `fluid` (via `src/fluid/core/logging.py`, syslog/journal). Unit identifiers catch bare stdout/stderr from the service process.
 
 ## Env knobs
 
 | Variable | Default | Role |
 |----------|---------|------|
 | `FLUID_LOG_TAG` | `fluid` | syslog / logger tag |
-| `FLUID_LOG_FACILITY` | `user` | syslog facility (bash) |
+| `FLUID_LOG_FACILITY` | `user` | syslog facility (Python) |
 | `FLUID_LOG_STDERR` | `auto` | mirror WARNING+ to stderr when tty (`1`/`0` force) |

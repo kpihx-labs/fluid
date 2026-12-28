@@ -4,7 +4,7 @@
   // GitLab runner token is NOT stored in Fluid — create via GitLab UI then register on host.
   // Empty FLUID_DEPLOY_TOKEN → mutation auth disabled (unsecured + warning).
   // Identity: assets/infras.json + Tailscale auto-detect (not .env).
-  // Override timings at runtime: `fluid.sh auto off|on`.
+  // Override auto-adoption at runtime: `fluid auto off|on`.
   "version": 1,
   "api": {
     "listen_host": "0.0.0.0",
@@ -20,14 +20,14 @@
     "heartbeat_sec": 15,
     "ttl_sec": 45,
     "orphan_pull_confirm": true,
-    // Interval for fluid-watch.timer → fluid.sh watch (no-op if auto_enabled=false)
+    // Interval for fluid-watch.timer → fluid watch (also self-heals elapsed fluid timers)
     "watch_sec": 15,
     "reload_poll_sec": 2,
     // Heartbeat + failover window: holder signals the next K carriers
     "successor_window_k": 1
   },
   "snapshot": {
-    // Defaults for stacks with replication.mode=snapshot
+    // Defaults for stacks with replication.mode=snapshot (keep=2 caps local + successor copies)
     "interval_sec": 300,
     "keep": 2,
     "root": "$HOME/.local/share/fluid/snapshots"
@@ -44,11 +44,12 @@
   },
   "backup": {
     // Central backup settings — stacks with backup=true are selected from stacks.jsonc.
-    // Manual: fluid.sh backup [stack|all]
-    // Schedule: fluid.sh backup schedule → fluid.sh setup (sole installer)
+    // Manual: fluid backup [stack|all]
+    // Schedule: fluid backup schedule → fluid setup (sole installer)
+    // Retention cap: 2 copies per backup — local + colocated mount trash + remote live/trashed (direct delete via --drive-use-trash=false); never empty general user trash.
     "enabled": true,
     "interval_sec": 86400,
-    "keep": 1,
+    "keep": 2,
     "dir": "$HOME/.local/share/fluid/backups",
     "sqlite3_bin": "sqlite3",
     "gpg_bin": "gpg",

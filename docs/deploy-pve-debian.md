@@ -11,14 +11,14 @@ Install / verify on this machine before following `deploy-on-infra.md`:
 
 | Tool | Why |
 |------|-----|
-| **Docker** + **compose plugin** | Runs every Fluid stack (`compose up` / `fluid.sh place`) |
-| **git** | Skill submodule sync; `fluid.sh deploy` pushes; peer `POST /deploy` pulls |
+| **Docker** + **compose plugin** | Runs every Fluid stack (`compose up` / `fluid place`) |
+| **git** | Skill submodule sync; `fluid deploy` pushes; peer `POST /deploy` pulls |
 | **Tailscale** | P2P underlay (API :7676, MagicDNS, peer discovery via `infras.json`) |
-| **python3** | `fluid.sh` / `p2p.py` / `backup.py` / `validate-assets.py` |
+| **python3** | `fluid` CLI + `src/fluid/` (`src/fluid/ops/p2p.py`, `src/fluid/backup/backup.py`, `src/fluid/validate/assets.py`) |
 | **GPG** | Symmetric encrypt of backup archives (`gpg -c`, `FLUID_VAULT_PASSPHRASE`) |
-| **SQLite3** | Online-safe dump for stacks with `backup_spec.method=sqlite-volume` |
-| **rclone** | Upload encrypted backups to the remote in `fluid.jsonc` → `backup.rclone` |
-| **systemd --user** | Timers `fluid-watch` / `fluid-continuous` / `fluid-snapshot@` / `fluid-backup` (installed by `fluid.sh setup` via `place fluid` / `deploy` — see `deploy-on-infra.md` § timers) |
+| **SQLite3** | Online-safe dump for stacks with `backup_spec.method=sqlite-volume`; DB-bearing Docker volume selected generically from the live DB path (`sqlite_live_path`/`sqlite_db`) via `docker inspect`, tolerating extra volumes |
+| **rclone** | Upload encrypted backups to the remote in `fluid.jsonc` → `backup.rclone`; `backup.keep=2`, 2-copy retention cap per backup on local + colocated `.Trash-*`/`.rclone-trash`/configured `backup_dir` + remote live/trashed with direct `--drive-use-trash=false` deletion, never emptying general user trash |
+| **systemd --user** | Timers `fluid-watch` / `fluid-continuous` / `fluid-snapshot@` / `fluid-backup` (installed by `fluid setup` via `place fluid` / `deploy` — see `deploy-on-infra.md` § timers); `Restart=on-failure` / `RestartSec=5s`, elapsed-timer self-heal by `fluid watch` (`reset-failed` + `restart`), no `Persistent=true` on monotonic timers |
 
 ```bash
 docker version && docker compose version

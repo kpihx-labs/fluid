@@ -203,10 +203,10 @@ Before deploying `fluid-board`, set these project CI/CD variables on `kpihx-labs
 
 | Timer | Command | Role |
 |---|---|---|
-| `fluid-watch.timer` | `fluid watch` | Zombie sweep (respecting `auto_adopt`), edge replica heal (`traefik`, `cloudflared`, `adguard`), orphan adoption |
-| `fluid-continuous.timer` | `fluid continuous apply` | Syncthing continuous replication (`nextcloud` under `~/.local/share/fluid/data/nextcloud`) |
-| `fluid-snapshot@<stack>.timer` | `fluid snapshot <stack>` | Periodic HTTP tar.zst volume snapshot push (Bearer auth, optional Restic) to K successors (`vaultwarden`, `postgres`, `mongo`, `n8n`) |
-| `fluid-backup.timer` | `fluid backup all` | GPG-encrypted backups + optional `rclone` upload (`gdrive-x:Backups/PVE/Fluid`) |
+| `fluid-watch.timer` | `fluid watch` | Self-heals elapsed `fluid-*.timer` (`reset-failed` + `restart`, generic/bounded; `Restart=on-failure` / `RestartSec=5s` on `assets/systemd/fluid-*.service`, no `Persistent=true` on monotonic `OnUnitInactiveSec` timers), prunes stale snapshot `*.partial` (`2 * snapshot.interval_sec`), zombie sweep twice/cycle (respecting `auto_adopt`), edge replica heal (`traefik`, `cloudflared`, `adguard`), orphan adoption |
+| `fluid-continuous.timer` | `fluid continuous apply` | Syncthing continuous replication (`nextcloud` under `~/.local/share/fluid/data/nextcloud`); idempotently ensures `.stfolder` markers in every `data_path` + generates/persists a non-empty Syncthing GUI `apikey`; `continuous/<stack>.json` and `fluid continuous status` computed from `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK\|DEGRADED\|ERROR\|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%) |
+| `fluid-snapshot@<stack>.timer` | `fluid snapshot <stack>` | Periodic HTTP tar.zst volume snapshot push (Bearer auth, optional Restic) to K successors (`vaultwarden`, `postgres`, `mongo`, `n8n`); keep 2; SQLite DB-bearing volume resolved generically from the live DB path (`sqlite_live_path`/`sqlite_db`) via `docker inspect` tolerating extra volumes; `*.partial` cleaned in `try/finally` + stale `*.partial` pruned by `watch` |
+| `fluid-backup.timer` | `fluid backup all` | GPG-encrypted backups + optional `rclone` upload (`gdrive-x:Backups/PVE/Fluid`); `backup.keep=2`, 2-copy retention cap per backup across local + colocated `.Trash-*`/`.rclone-trash`/configured `backup_dir` + remote live/trashed with direct `--drive-use-trash=false` deletion, never emptying general user trash; frequencies unchanged (watch 15 s, snapshot 300 s, continuous 30 s / timer 3600 s, backup 86400 s) |
 
 Verification:
 ```bash

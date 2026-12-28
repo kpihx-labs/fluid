@@ -520,7 +520,7 @@ def cmd_mesh_align(args: argparse.Namespace) -> int:
 
     --expect HOLDER|none: required local holder set (or none after release).
     --scope local (default): probe only this host via 127.0.0.1 — used by
-      ``fluid.sh place``. Other infras are never required to be up.
+      ``fluid place``. Other infras are never required to be up.
     --scope mesh: probe stack carriers (MagicDNS then Tailscale IP). Unreachable
       peers are warnings only; dual-writer still fails. For failover/takeover.
     """

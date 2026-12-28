@@ -11,7 +11,7 @@ A single ``peer_base`` remains the *preferred* URL for display / primary hint.
 
 Mesh alignment scopes
 ---------------------
-* ``local`` — used by ``fluid.sh place`` / release / hold-only: verify only this
+* ``local`` — used by ``fluid place`` / release / hold-only: verify only this
   host's Fluid API (``127.0.0.1``). Unreachable remote carriers are irrelevant.
 * ``mesh`` — used by failover / takeover tooling: probe stack carriers; dual-writer
   still fails; unreachable peers are **warnings only** (never roll back a place).

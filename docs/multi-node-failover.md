@@ -13,7 +13,7 @@ Source of truth:
 | `assets/stacks.jsonc` | `order`, per-stack `carriers`, `placement`, `replication`, `backup` bool |
 | `assets/infras.json` | Tailscale MagicDNS / IPs per infra |
 | `assets/fluid.jsonc` | timings, **`sync.successor_window_k`**, snapshot + continuous + backup schedule (no secrets) |
-| `assets/.env` | secrets only — see SKILL / `deploy-on-infra.md` (not repeated here) |
+| `assets/.env` | secrets only — see `AGENTS.md` / `docs/deploy-on-infra.md` (not repeated here) |
 
 Underlay = **Tailscale**. Cloudflare = public edge only.
 
@@ -42,7 +42,7 @@ Rules:
 
 1. A connector is useful **only** if Traefik answers on the **same** Docker `proxy` as that connector (origin `https://traefik:443`).
 2. Zombie sweep **never** stops replicated Traefik/cloudflared.
-3. `fluid.sh watch` runs **`fluid_ensure_edge_replicas`**: compose up Traefik/cloudflared if down locally (no HITL).
+3. `fluid watch` runs **`fluid_ensure_edge_replicas`**: compose up Traefik/cloudflared if down locally (no HITL). It also self-heals elapsed `fluid-*.timer` units (`reset-failed` + `restart`, generic and bounded; no `Persistent=true` on monotonic `OnUnitInactiveSec` timers) while `assets/systemd/fluid-*.service` carry `Restart=on-failure` / `RestartSec=5s`, and prunes stale snapshot `*.partial` dirs older than `2 * snapshot.interval_sec` (snapshot failures clean their own `.partial` in `try/finally`).
 4. `place` for `placement=replicated` = compose up only (no fencing).
 5. When one Traefik replica dies, Cloudflare fails over to another healthy connector with local Traefik.
 6. Compose Traefik keeps historical `command:` / `wildcard-certs` / HTTPS redirect / ACME resolvers — **additive** healthcheck only; never purge unknown lines (see AGENTS « Never delete config lines »).
@@ -76,7 +76,7 @@ Rules:
 ### Auto-adopt (opt-in)
 
 `sync.auto_adopt` default **`false`**. When **`true`** (and `auto_enabled`):
-`fluid.sh watch` runs `watch-successor`; on `"action":"take"` the local peer
+`fluid watch` runs `watch-successor`; on `"action":"take"` the local peer
 (the first eligible living carrier in the K-window decision) calls `fluid_place --soft`
 with epoch++. Keep **false** until fencing + token are trusted in the fleet.
 
@@ -85,7 +85,7 @@ with epoch++. Keep **false** until fencing + token are trusted in the fleet.
 Mutations (`/hold`, `/release`, `/signal`, `/sync`, `/reload`, `/deploy`) use
 `FLUID_DEPLOY_TOKEN` → header `X-Fluid-Token`. Set → enforce (wrong/missing = **401**).
 Unset/empty → auth disabled (unsecured + warning). Secrets setup is **not** documented
-here — see `deploy-on-infra.md` §0b.
+here — see `docs/deploy-on-infra.md` §0b.
 
 Example carriers `[pve-debian, ubuntu, android]` with **K=2**:
 
@@ -95,21 +95,21 @@ Example carriers `[pve-debian, ubuntu, android]` with **K=2**:
 
 ## Replication (per stack)
 
-Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **3**.
+Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **2** (`backup.keep = 2` too everywhere). A **2-copy retention cap per backup** applies across local backup dir + colocated mount trash (`.Trash-*` / `.rclone-trash` / configured `backup_dir`) + remote rclone live/trashed union, using direct permanent deletion (`Path.unlink`, `rclone deletefile ... --drive-use-trash=false`, `rclone delete --drive-trashed-only --drive-use-trash=false --include "<backup_prefix>/**"`); general user trash is never emptied. All frequencies unchanged (`watch` 15 s, `snapshot` 300 s, `continuous` 30 s / timer 3600 s, `backup` 86400 s).
 
 ```jsonc
 "replication": {
   "mode": "snapshot",   // | "native" | "continuous"
   "interval_sec": 300,
-  "keep": 3
+  "keep": 2
 }
 ```
 
 | mode | Meaning |
 |------|---------|
-| `snapshot` | Holder timer runs `fluid snapshot <stack>` → streams tar.zst over authenticated HTTP (`POST /api/v1/snapshot/upload`) to K successors; rotate keep N and commit to Restic when available |
+| `snapshot` | Holder timer runs `fluid snapshot <stack>` → streams tar.zst over authenticated HTTP (`POST /api/v1/snapshot/upload`) to K successors; rotate keep 2 (2-copy retention cap per backup across local + colocated mount trash + remote live/trashed with direct `--drive-use-trash=false` deletion, never empty general trash) and commit to Restic when available; SQLite snapshots resolve the DB-bearing Docker volume generically from the live DB path (`sqlite_live_path`/`sqlite_db`) via `docker inspect`, tolerating extra volumes; `.partial` staging dir cleaned in `try/finally` on failure and stale `*.partial` pruned by `fluid watch` (`2 * snapshot.interval_sec`) |
 | `native` | Service-owned HA (Postgres streaming, Vault raft, …) — Fluid does not push snapshots |
-| `continuous` | Syncthing: holder **sendonly**, K successors **receiveonly**, on `data_path`; default resync **30s** |
+| `continuous` | Syncthing: holder **sendonly**, K successors **receiveonly**, on `data_path`; default resync **30s**; `continuous apply` idempotently ensures `.stfolder` markers in every `data_path` and generates/persists a non-empty Syncthing GUI `apikey`, then `continuous/<stack>.json` + `fluid continuous status` reflect `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%) |
 
 ### Continuous mode (Syncthing)
 
@@ -134,19 +134,20 @@ Only the **declared data path** is mirrored continuously so a successor can star
 CLI / systemd:
 
 ```bash
-fluid.sh continuous apply
-fluid.sh continuous status nextcloud
-fluid.sh setup    # sole installer: fluid-watch / continuous / snapshot@ / backup + Syncthing
+fluid continuous apply
+fluid continuous status nextcloud
+fluid setup       # sole installer: fluid-watch / continuous / snapshot@ / backup + Syncthing
 # assets/systemd/fluid-continuous.timer  (resync_interval_sec)
-# assets/systemd/fluid-watch.timer       (sync.watch_sec → fluid.sh watch)
+# assets/systemd/fluid-watch.timer       (sync.watch_sec → fluid watch)
 ```
 
-`continuous-sync.sh` / `continuous.py`:
+`src/fluid/replication/continuous.py` + `src/fluid/ops/syncthing.py`:
 
 1. Scan stacks with `mode=continuous`.
-2. Render/update one Syncthing `config.xml` (shared home).
-3. Share each folder with the current holder’s **K window** (add/remove peers automatically).
-4. Write status JSON → API `GET /continuous/{stack}` (latency / completion per successor).
+2. Idempotently ensure `.stfolder` markers in every `data_path` and generate/persist a non-empty Syncthing GUI `apikey`.
+3. Render/update one Syncthing `config.xml` (shared home).
+4. Share each folder with the current holder’s **K window** (add/remove peers automatically).
+5. Probe `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%); write status JSON → `continuous/<stack>.json` / API `GET /continuous/{stack}` (latency / real DB completion per successor).
 
 **Choice locked:** one Syncthing instance per peer (not per stack); folder types flip on
 failover when the new holder re-runs `continuous apply`.
@@ -155,7 +156,7 @@ failover when the new holder re-runs `continuous apply`.
 
 1. **Pull** before `compose up` (`fluid_place --soft`): query upstream; skip if held.
 2. **Push** heartbeat to **K successors**.
-3. **Watch** (`watch-successor` / `fluid.sh watch`): decide relay via window logic.
+3. **Watch** (`watch-successor` / `fluid watch`): decide relay via window logic.
 4. **Manual** always available (`place`, `place --force`, `auto off`, …).
 
 Hot reload: API polls mtime; on change signals `__config__` to the fluid stack’s K window.
@@ -170,15 +171,15 @@ Hot reload: API polls mtime; on change signals `__config__` to the fluid stack�
 | `snapshot <stack>` | Push volumes to K successors (snapshot mode) |
 | `continuous apply\|status` | Syncthing reconcile / latency view |
 | `reload` | Config reload + notify K successors |
-| `deploy [stacks]` | git + `POST /deploy` (auto guard) — procedure in `deploy-on-infra.md` |
+| `deploy [stacks]` | git + `POST /deploy` (auto guard) — procedure in `docs/deploy-on-infra.md` |
 
 Failover CLI smoke (not a deploy playbook):
 
 ```bash
-fluid.sh where postgres
-fluid.sh continuous status nextcloud
-fluid.sh snapshot vaultwarden
-fluid.sh place postgres
+fluid where postgres
+fluid continuous status nextcloud
+fluid snapshot vaultwarden
+fluid place postgres
 ```
 
 ## Out of scope

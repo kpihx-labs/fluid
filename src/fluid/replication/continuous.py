@@ -15,9 +15,11 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
@@ -239,6 +241,113 @@ def folder_id(stack: str) -> str:
     return f"fluid-{stack}"
 
 
+DEFAULT_MARKER_NAME = ".stfolder"
+
+
+def active_config_path(config_dir: Path) -> Path:
+    """Locate the Syncthing config.xml actually consumed by the local daemon."""
+    return (
+        config_dir / "config" / "config.xml"
+        if (config_dir / "config").is_dir()
+        else config_dir / "config.xml"
+    )
+
+
+def parse_config_xml(path: Path) -> ET.Element | None:
+    if not path.is_file():
+        return None
+    try:
+        return ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return None
+
+
+def config_apikey(config_dir: Path) -> str | None:
+    """Read the local GUI API key from config.xml; None if absent or empty."""
+    for path in dict.fromkeys(
+        (active_config_path(config_dir), config_dir / "config" / "config.xml", config_dir / "config.xml")
+    ):
+        root = parse_config_xml(path)
+        if root is not None:
+            return (root.findtext("gui/apikey") or "").strip() or None
+    return None
+
+
+def ensure_apikey(config_path: Path) -> str:
+    """Persist a non-empty random GUI API key in config.xml (idempotent, value never logged).
+
+    An empty `gui.apikey` makes Syncthing reject every `/rest/*` call with 403.
+    """
+    root = parse_config_xml(config_path)
+    if root is None:
+        return ""
+    gui = root.find("gui")
+    if gui is None:
+        gui = ET.SubElement(root, "gui", enabled="true", tls="false", debugging="false")
+    elem = gui.find("apikey")
+    key = (elem.text or "").strip() if elem is not None else ""
+    if key:
+        return key
+    key = secrets.token_hex(16)
+    if elem is None:
+        elem = ET.SubElement(gui, "apikey")
+    elem.text = key
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(pretty_xml(root), encoding="utf-8")
+    return key
+
+
+def marker_name_for(config_path: Path | None, folder: str = "") -> str:
+    """Resolve the Syncthing folder marker name from config.xml, default `.stfolder`."""
+    root = parse_config_xml(config_path) if config_path is not None else None
+    if root is not None:
+        for elem in root.findall("folder"):
+            if folder and elem.get("id") != folder:
+                continue
+            name = (elem.findtext("markerName") or "").strip()
+            if name:
+                return name
+        name = (root.findtext("defaults/folder/markerName") or "").strip()
+        if name:
+            return name
+    return DEFAULT_MARKER_NAME
+
+
+def ensure_folder_marker(path: Path, marker: str = DEFAULT_MARKER_NAME) -> bool:
+    """Idempotently create the Syncthing folder marker; never removes user data."""
+    if not marker or marker in (".", "..") or "/" in marker or "\\" in marker:
+        return False
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        target = path / marker
+        if target.exists() or target.is_symlink():
+            return True
+        target.mkdir(parents=True, exist_ok=True)
+        return True
+    except OSError as exc:
+        fluidlog.warning(
+            "syncthing folder marker missing path=%s marker=%s err=%s", path, marker, exc
+        )
+        return False
+
+
+def ensure_folder_markers(
+    cont: dict[str, dict[str, Any]], cfg: dict[str, Any], config_dir: Path
+) -> list[str]:
+    """Ensure the configured marker exists in every configured continuous data_path."""
+    config_path = active_config_path(config_dir)
+    ensured: list[str] = []
+    for name, info in cont.items():
+        try:
+            path = resolve_data_path(name, info["stack"], info["replication"])
+        except ValueError as exc:
+            fluidlog.warning("syncthing marker skip stack=%s: %s", name, exc)
+            continue
+        if ensure_folder_marker(path, marker_name_for(config_path, folder_id(name))):
+            ensured.append(name)
+    return ensured
+
+
 def pretty_xml(elem: ET.Element) -> str:
     rough = ET.tostring(elem, encoding="utf-8")
     parsed = minidom.parseString(rough)
@@ -254,6 +363,7 @@ def build_config_xml(
     holder_of: dict[str, str | None],
     peer_device_ids: dict[str, str] | None = None,
     require_real_ids: bool = False,
+    apikey: str | None = None,
 ) -> tuple[ET.Element, dict[str, Any]]:
     """Build Syncthing configuration element + meta for status."""
     cc = continuous_cfg(cfg)
@@ -423,9 +533,12 @@ def build_config_xml(
         debugging="false",
     )
     ET.SubElement(gui, "address").text = cc["gui_addr"]
-    ET.SubElement(gui, "apikey").text = hashlib.sha256(
-        f"fluid-gui:{identity}".encode()
-    ).hexdigest()[:32]
+    # Preserve an existing persisted GUI key so config regeneration never invalidates /rest/*.
+    ET.SubElement(gui, "apikey").text = (
+        apikey.strip()
+        if apikey and apikey.strip()
+        else hashlib.sha256(f"fluid-gui:{identity}".encode()).hexdigest()[:32]
+    )
     ET.SubElement(gui, "theme").text = "default"
 
     options = ET.SubElement(configuration, "options")
@@ -465,17 +578,17 @@ def write_status(
     return path
 
 
-def probe_syncthing(
-    gui_addr: str, apikey: str, folder: str, timeout: float = 2.0
+def _get_rest(
+    gui_addr: str, apikey: str, path: str, timeout: float = 2.0
 ) -> dict[str, Any] | None:
     base = gui_addr if "://" in gui_addr else f"http://{gui_addr}"
-    url = f"{base}/rest/db/completion?folder={folder}"
     req = urllib.request.Request(
-        url, headers={"X-API-Key": apikey, "Accept": "application/json"}
+        base + path, headers={"X-API-Key": apikey, "Accept": "application/json"}
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else None
     except (
         urllib.error.URLError,
         TimeoutError,
@@ -483,6 +596,115 @@ def probe_syncthing(
         OSError,
     ):
         return None
+
+
+def probe_syncthing(
+    gui_addr: str, apikey: str, folder: str, timeout: float = 2.0
+) -> dict[str, Any] | None:
+    return _get_rest(
+        gui_addr,
+        apikey,
+        f"/rest/db/completion?folder={urllib.parse.quote(folder, safe='')}",
+        timeout,
+    )
+
+
+def probe_db_status(
+    gui_addr: str, apikey: str, folder: str, timeout: float = 2.0
+) -> dict[str, Any] | None:
+    """Authoritative Syncthing DB status for one folder."""
+    return _get_rest(
+        gui_addr,
+        apikey,
+        f"/rest/db/status?folder={urllib.parse.quote(folder, safe='')}",
+        timeout,
+    )
+
+
+def probe_connections(
+    gui_addr: str, apikey: str, timeout: float = 2.0
+) -> dict[str, Any] | None:
+    return _get_rest(gui_addr, apikey, "/rest/system/connections", timeout)
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def folder_health(
+    db: dict[str, Any] | None,
+    connections: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Derive truthful folder health from `/rest/db/status` (never from completion alone)."""
+    if not isinstance(db, dict):
+        return {
+            "state": "unknown",
+            "error": "",
+            "global_files": 0,
+            "local_files": 0,
+            "global_bytes": 0,
+            "local_bytes": 0,
+            "need_bytes": 0,
+            "need_files": 0,
+            "healthy": False,
+            "completion_pct": 0,
+            "status": "UNKNOWN",
+        }
+    state = str(db.get("state") or "unknown")
+    error = str(db.get("error") or "").strip()
+    global_files = _as_int(db.get("globalFiles"))
+    local_files = _as_int(db.get("localFiles"))
+    global_bytes = _as_int(db.get("globalBytes"))
+    local_bytes = _as_int(db.get("localBytes"))
+    need_bytes = _as_int(db.get("needBytes"))
+    need_files = _as_int(db.get("needFiles"))
+
+    peer_connected = False
+    if isinstance(connections, dict) and isinstance(connections.get("connections"), dict):
+        peer_connected = any(
+            bool(entry.get("connected"))
+            for entry in connections["connections"].values()
+            if isinstance(entry, dict)
+        )
+    need_unresolved = need_bytes > 0 and peer_connected
+    healthy = (
+        state not in ("error", "unknown", "")
+        and not error
+        and not need_unresolved
+    )
+    if error or state == "error":
+        status = "ERROR"
+    elif not healthy:
+        status = "UNKNOWN" if state in ("unknown", "") else "DEGRADED"
+    else:
+        status = "OK"
+
+    if error or state in ("error", "unknown", "") or (global_bytes == 0 and global_files == 0):
+        completion_pct: float | int = 0
+    elif global_bytes > 0:
+        completion_pct = round(
+            max(0.0, min(100.0, 100.0 * (global_bytes - need_bytes) / global_bytes)), 2
+        )
+    else:
+        completion_pct = round(
+            max(0.0, min(100.0, 100.0 * (global_files - need_files) / global_files)), 2
+        )
+    return {
+        "state": state,
+        "error": error,
+        "global_files": global_files,
+        "local_files": local_files,
+        "global_bytes": global_bytes,
+        "local_bytes": local_bytes,
+        "need_bytes": need_bytes,
+        "need_files": need_files,
+        "healthy": healthy,
+        "completion_pct": completion_pct,
+        "status": status,
+    }
 
 
 def cmd_render(args: argparse.Namespace) -> int:
@@ -545,6 +767,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
         status_dir=status_dir,
     )
 
+    # Ensure folder markers BEFORE Syncthing (re)starts so no folder hits
+    # `folder marker missing (this indicates potential data loss)`.
+    ensure_folder_markers(cont, cfg, config_dir)
+    existing_apikey = config_apikey(config_dir)
     root, meta = build_config_xml(
         identity=args.identity,
         cfg=cfg,
@@ -553,21 +779,19 @@ def cmd_apply(args: argparse.Namespace) -> int:
         holder_of=holder_of,
         peer_device_ids=peer_ids,
         require_real_ids=True,
+        apikey=existing_apikey or secrets.token_hex(16),
     )
     xml_text = pretty_xml(root)
     ET.fromstring(xml_text)  # syntax check
 
     # Write into Syncthing's active config dir (/var/syncthing/config/config.xml for Docker container)
-    active_config_path = (
-        config_dir / "config" / "config.xml"
-        if (config_dir / "config").is_dir()
-        else config_dir / "config.xml"
-    )
-    old_xml = active_config_path.read_text(encoding="utf-8") if active_config_path.is_file() else ""
+    config_path = active_config_path(config_dir)
+    old_xml = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
     config_changed = old_xml != xml_text
     if config_changed:
-        active_config_path.write_text(xml_text, encoding="utf-8")
-        if active_config_path != config_dir / "config.xml":
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(xml_text, encoding="utf-8")
+        if config_path != config_dir / "config.xml":
             (config_dir / "config.xml").write_text(xml_text, encoding="utf-8")
         # Reload fluid-syncthing container so it picks up updated devices/folders/apikey
         subprocess.run(
@@ -576,12 +800,15 @@ def cmd_apply(args: argparse.Namespace) -> int:
             stderr=subprocess.DEVNULL,
             check=False,
         )
+    # Final safety net: never leave an empty GUI apikey (403 on every /rest/* call).
+    apikey = ensure_apikey(config_path) or existing_apikey or secrets.token_hex(16)
+    ensure_folder_markers(cont, cfg, config_dir)
     (config_dir / "fluid-meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
-    config_path = active_config_path
 
-    # Ensure data paths + .stfolder markers for local folders
+    # Ensure data paths + markers for local folders, and report real DB status
+    gui = cc["gui_addr"]
     for name, info in cont.items():
         st, rep = info["stack"], info["replication"]
         carriers = list(st.get("carriers") or [])
@@ -602,25 +829,16 @@ def cmd_apply(args: argparse.Namespace) -> int:
         except ValueError as e:
             print(json.dumps({"ok": False, "stack": name, "error": str(e)}))
             return 1
-        path.mkdir(parents=True, exist_ok=True)
-        try:
-            (path / ".stfolder").mkdir(exist_ok=True)
-        except PermissionError:
-            pass
+        ensure_folder_marker(path, marker_name_for(config_path, folder_id(name)))
         ftype = "sendonly" if args.identity == holder else "receiveonly"
         peers = [p for p in [holder, *window] if p != args.identity]
-        gui = cc["gui_addr"]
-        apikey = hashlib.sha256(f"fluid-gui:{args.identity}".encode()).hexdigest()[:32]
         fid = folder_id(name)
-        latencies: dict[str, Any] = {p: None for p in peers}
-        completions: dict[str, Any] = {p: None for p in peers}
-        comp = probe_syncthing(gui, apikey, fid)
-        reachable = comp is not None
-        if comp is not None:
-            for p in peers:
-                completions[p] = comp.get("completion")
-                need = float(comp.get("needBytes") or 0)
-                latencies[p] = 0.0 if need == 0 else None
+        db = probe_db_status(gui, apikey, fid)
+        health = folder_health(db, probe_connections(gui, apikey) if db is not None else None)
+        latencies: dict[str, Any] = {
+            p: (0.0 if health["healthy"] and health["need_bytes"] == 0 else None)
+            for p in peers
+        }
         write_status(
             status_dir,
             name,
@@ -635,8 +853,17 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 "peers": peers,
                 "interval_sec": rep.get("interval_sec"),
                 "latency_sec": latencies,
-                "completion_pct": completions,
-                "syncthing_reachable": reachable,
+                "completion_pct": health["completion_pct"],
+                "healthy": health["healthy"],
+                "status": health["status"],
+                "state": health["state"],
+                "error": health["error"],
+                "global_files": health["global_files"],
+                "local_files": health["local_files"],
+                "global_bytes": health["global_bytes"],
+                "local_bytes": health["local_bytes"],
+                "need_bytes": health["need_bytes"],
+                "syncthing_reachable": db is not None,
                 "updated_at": utc_now(),
             },
         )
@@ -666,11 +893,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     cfg, stacks = load_cfg(), load_stacks()
     cc = continuous_cfg(cfg)
     status_dir = expand_path(cc["status_dir"])
+    config_dir = expand_path(cc["config_dir"])
     gui = cc["gui_addr"]
-    apikey = hashlib.sha256(f"fluid-gui:{args.identity}".encode()).hexdigest()[:32]
+    apikey = config_apikey(config_dir) or hashlib.sha256(
+        f"fluid-gui:{args.identity}".encode()
+    ).hexdigest()[:32]
 
     names = [args.stack] if args.stack else list(continuous_stacks(stacks, cfg))
     report = []
+    unhealthy: list[str] = []
     for name in names:
         path = status_dir / f"{name}.json"
         base = (
@@ -684,34 +915,29 @@ def cmd_status(args: argparse.Namespace) -> int:
             }
         )
         fid = base.get("folder_id") or folder_id(name)
-        # Per-device completion from Syncthing if up
-        latencies = dict(base.get("latency_sec") or {})
-        completion = dict(base.get("completion_pct") or {})
-        for peer in base.get("peers") or base.get("successors") or []:
-            # global folder completion (no per-device without device param)
-            comp = probe_syncthing(gui, apikey, fid)
-            if comp is not None:
-                completion[peer] = comp.get("completion")
-                # Syncthing does not expose RTT here; use needBytes as lag proxy
-                need = float(comp.get("needBytes") or 0)
-                # heuristic: 0 need ⇒ synced (latency ~0); else unknown
-                latencies[peer] = 0.0 if need == 0 else None
-            else:
-                latencies.setdefault(peer, None)
-                completion.setdefault(peer, None)
+        db = probe_db_status(gui, apikey, fid)
+        health = folder_health(db, probe_connections(gui, apikey) if db is not None else None)
+        peers = base.get("peers") or base.get("successors") or []
+        latencies = {
+            p: (0.0 if health["healthy"] and health["need_bytes"] == 0 else None)
+            for p in peers
+        }
+        base.update(health)
         base["latency_sec"] = latencies
-        base["completion_pct"] = completion
         base["updated_at"] = utc_now()
-        base["syncthing_reachable"] = any(
-            v is not None for v in completion.values()
-        ) or (probe_syncthing(gui, apikey, fid) is not None)
+        base["syncthing_reachable"] = db is not None
         write_status(status_dir, name, base)
         report.append(base)
+        if not health["healthy"]:
+            unhealthy.append(f"{name}({health['status']}: {health['state']} {health['error']})".strip())
 
     if args.stack and len(report) == 1:
         print(json.dumps(report[0], indent=2))
     else:
         print(json.dumps({"identity": args.identity, "stacks": report}, indent=2))
+    if unhealthy:
+        print(f"continuous status DEGRADED: {', '.join(unhealthy)}", file=sys.stderr)
+        return 1
     return 0
 
 

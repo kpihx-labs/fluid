@@ -15,9 +15,11 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -120,6 +122,125 @@ def _tar_volume(vol: str, dest_tar: Path) -> bool:
         comp.stdin.close()
         rc_comp = comp.wait()
     return res.returncode == 0 and rc_comp == 0
+
+
+def _container_mounts(container: str) -> list[dict[str, Any]]:
+    """Inspect container mounts (source of truth for which volume holds a DB path)."""
+    if not container:
+        return []
+    r = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .Mounts}}", container],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return []
+    try:
+        data = json.loads(r.stdout.strip())
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _volume_mountpoint(vol: str) -> Path | None:
+    r = subprocess.run(
+        ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", vol],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    mp = r.stdout.strip() if r.returncode == 0 else ""
+    return Path(mp) if mp else None
+
+
+def _sqlite_db_exists(
+    *,
+    container: str,
+    vol: str,
+    live_path: str,
+    dest: str,
+) -> bool:
+    """Verify the DB file lives in the candidate volume, host-side or container-side."""
+    mp = _volume_mountpoint(vol)
+    if mp and dest:
+        rel = posixpath.relpath(posixpath.normpath(live_path), posixpath.normpath(dest))
+        if rel != ".." and not rel.startswith("../") and (mp / rel).is_file():
+            return True
+    r = subprocess.run(
+        ["docker", "exec", container, "test", "-f", live_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return r.returncode == 0
+
+
+def _resolve_sqlite_volume(
+    *,
+    container: str,
+    sqlite_live_path: str | None,
+    sqlite_db: str | None,
+    vols: list[str],
+) -> tuple[str, str] | None:
+    """Resolve the actual volume containing the declared SQLite DB (generic, no name hardcoding).
+
+    Returns `(volume_name, container_db_path)` or None when the DB cannot be located.
+    Extra unrelated volumes on the container are ignored instead of causing a
+    cardinality mismatch failure.
+    """
+    target = str(sqlite_live_path or "").strip()
+    db_name = str(sqlite_db or "").strip()
+    candidates: list[tuple[str, str, str]] = []  # (volume, container_path, mount_dest)
+    for mount in _container_mounts(container):
+        if str(mount.get("Type") or "") != "volume":
+            continue
+        name = str(mount.get("Name") or "").strip()
+        dest = str(mount.get("Destination") or "").strip()
+        if not name or not dest:
+            continue
+        norm_dest = posixpath.normpath(dest)
+        if target:
+            norm_target = posixpath.normpath(target)
+            if norm_target == norm_dest or norm_target.startswith(norm_dest.rstrip("/") + "/"):
+                candidates.append((name, norm_target, norm_dest))
+        elif db_name:
+            candidates.append((name, posixpath.join(norm_dest, db_name), norm_dest))
+    # Prefer volumes already known to _discover_volumes without excluding unknown ones.
+    candidates.sort(key=lambda item: item[0] not in vols)
+    for vol, live_path, dest in candidates:
+        if _sqlite_db_exists(container=container, vol=vol, live_path=live_path, dest=dest):
+            return vol, live_path
+    return None
+
+
+def prune_partial(root: Path, max_age_sec: float, *, now: float | None = None) -> list[Path]:
+    """Remove stale uncommitted `<stack>/<source>/<id>.partial` snapshot debris.
+
+    Only directories whose name ends in `.partial` and whose mtime (including
+    contained files) is older than `max_age_sec` are eligible. Bounded by root.
+    """
+    if not root.is_dir() or max_age_sec <= 0:
+        return []
+    cutoff = (time.time() if now is None else now) - max_age_sec
+    removed: list[Path] = []
+    for partial in sorted(root.glob("*/*/*.partial")):
+        if not partial.is_dir() or partial.is_symlink():
+            continue
+        try:
+            mtimes = [partial.stat().st_mtime]
+            mtimes.extend(p.stat().st_mtime for p in partial.iterdir())
+        except OSError:
+            continue
+        if max(mtimes) > cutoff:
+            continue
+        try:
+            shutil.rmtree(partial)
+        except OSError as exc:
+            fluidlog.warning("snapshot prune partial failed path=%s err=%s", partial, exc)
+            continue
+        removed.append(partial)
+    return removed
 
 
 def _discover_volumes(project: str, st: dict) -> list[str]:
@@ -270,62 +391,86 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
     project = str(st.get("project_name") or f"fluid-{stack}")
     backup_spec = st.get("backup_spec") or {}
     sqlite_live_path = backup_spec.get("sqlite_live_path")
+    sqlite_db = backup_spec.get("sqlite_db")
+    sqlite_online = bool(sqlite_live_path)
+    container = str((st.get("health") or {}).get("container") or "")
+
+    vols = _discover_volumes(project, st)
+    if sqlite_online or sqlite_db:
+        resolved = _resolve_sqlite_volume(
+            container=container,
+            sqlite_live_path=sqlite_live_path,
+            sqlite_db=sqlite_db,
+            vols=vols,
+        )
+        if resolved:
+            vol, sqlite_live_path = resolved
+            # Extra unrelated volumes are tolerated: only the DB-bearing volume is archived.
+            vols = [vol]
+        elif sqlite_online:
+            print(
+                f"FAIL: {stack} SQLite DB volume could not be located "
+                f"(path={sqlite_live_path or ''}, db={sqlite_db or ''}, volumes={vols})",
+                file=sys.stderr,
+            )
+            return 1
+
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     stack_dir = snap_root / stack / identity
     partial_dir = stack_dir / f"{ts}.partial"
     final_dir = stack_dir / ts
+    created_here = False
+    committed = False
     try:
-        partial_dir.mkdir(parents=True, mode=0o700, exist_ok=not sqlite_live_path)
-    except FileExistsError:
-        print(f"FAIL: {stack} snapshot already in progress for {ts}", file=sys.stderr)
-        return 1
-
-    print(f"snapshot {stack}@{identity} → {dests} keep={keep} (HTTP {UPLOAD_PATH})")
-    vols = _discover_volumes(project, st)
-    ext = _snapshot_ext()
-    if sqlite_live_path:
-        expected = backup_spec["volume_names"]
-        if vols != expected:
-            print(f"FAIL: {stack} SQLite snapshot expected {expected}, found {vols}", file=sys.stderr)
-            shutil.rmtree(partial_dir, ignore_errors=True)
+        try:
+            partial_dir.mkdir(parents=True, mode=0o700, exist_ok=not sqlite_online)
+        except FileExistsError:
+            print(f"FAIL: {stack} snapshot already in progress for {ts}", file=sys.stderr)
             return 1
-    for v in vols:
-        archive = partial_dir / f"{v}{ext}"
+        created_here = True
+
+        print(f"snapshot {stack}@{identity} → {dests} keep={keep} (HTTP {UPLOAD_PATH})")
+        ext = _snapshot_ext()
+        for v in vols:
+            archive = partial_dir / f"{v}{ext}"
+            if dry_run:
+                print(f"DRY {'SQLite online backup' if sqlite_live_path else 'tar'} volume {v} → {archive}")
+                continue
+            if sqlite_live_path:
+                try:
+                    write_sqlite_archive(container, sqlite_live_path, archive, _compress_cmd(archive))
+                except RuntimeError as exc:
+                    fluidlog.error("snapshot failed stack=%s: %s", stack, exc)
+                    return 1
+            elif not _tar_volume(v, archive):
+                fluidlog.warning("snapshot volume skipped/failed stack=%s vol=%s", stack, v)
+
         if dry_run:
-            print(f"DRY {'SQLite online backup' if sqlite_live_path else 'tar'} volume {v} → {archive}")
-            continue
-        if sqlite_live_path:
-            try:
-                write_sqlite_archive(st["health"]["container"], sqlite_live_path, archive, _compress_cmd(archive))
-            except RuntimeError as exc:
-                fluidlog.error("snapshot failed stack=%s: %s", stack, exc)
-                shutil.rmtree(partial_dir, ignore_errors=True)
-                return 1
-        elif not _tar_volume(v, archive):
-            fluidlog.warning("snapshot volume skipped/failed stack=%s vol=%s", stack, v)
+            for peer in dests:
+                for host, port in _peer_api_bases(infras, cfg, peer):
+                    print(f"DRY POST http://{host}:{port}{UPLOAD_PATH} ← {partial_dir} (Bearer)")
+            return 0
 
-    if dry_run:
-        for peer in dests:
-            for host, port in _peer_api_bases(infras, cfg, peer):
-                print(f"DRY POST http://{host}:{port}{UPLOAD_PATH} ← {partial_dir} (Bearer)")
-        shutil.rmtree(partial_dir, ignore_errors=True)
-        return 0
+        # Always ship a manifest so an empty-volume stack still produces a restic snapshot.
+        manifest = {
+            "stack": stack,
+            "source": identity,
+            "snapshot_id": ts,
+            "volumes": vols,
+            "keep": keep,
+            "format": ext.lstrip("."),
+            "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        (partial_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
 
-    # Always ship a manifest so an empty-volume stack still produces a restic snapshot.
-    manifest = {
-        "stack": stack,
-        "source": identity,
-        "snapshot_id": ts,
-        "volumes": vols,
-        "keep": keep,
-        "format": ext.lstrip("."),
-        "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    (partial_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-
-    partial_dir.rename(final_dir)
+        partial_dir.rename(final_dir)
+        committed = True
+    finally:
+        # Any exception or early exit before commit leaves zero .partial debris.
+        if created_here and not committed:
+            shutil.rmtree(partial_dir, ignore_errors=True)
     # Rotate local snapshots (all-or-nothing per snapshot id).
     snaps = sorted([p for p in stack_dir.iterdir() if p.is_dir() and not p.name.endswith(".partial")], reverse=True)
     for old in snaps[keep:]:

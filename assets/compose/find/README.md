@@ -672,7 +672,7 @@ will fail to reconnect after a browser reload.
 - `fluid snapshot find` snapshots **committed transactions** with the SQLite backup API while Find
   is running, producing a standalone `find.db` archive (WAL/SHM sidecars excluded), and streams it
   over authenticated peer HTTP transport to configured successors. `assets/stacks.jsonc` sets
-  `replication.mode=snapshot`, `interval_sec=300`, `keep=3`.
+  `replication.mode=snapshot`, `interval_sec=300`, `keep=2`. A 2-copy retention cap applies per backup across the local backup dir + colocated `.Trash-*`/`.rclone-trash`/configured `backup_dir` + remote live/trashed, using direct permanent deletion (`Path.unlink`, `rclone deletefile ... --drive-use-trash=false`, `rclone delete --drive-trashed-only --drive-use-trash=false --include "<backup_prefix>/**"`) and never emptying general user trash; all frequencies unchanged.
 - Set `FLUID_DEPLOY_TOKEN` in the Fluid environment (`assets/.env`) for snapshot transport auth.
 - `fluid backup find` uses the encrypted `sqlite-volume` backup spec (`encrypt: true`,
   `rclone_subdir: Find`) driven by `fluid-backup.timer`. Restrict access to all snapshot
