@@ -27,9 +27,11 @@ def _fake_docker(
     payload: bytes = b"sqlite-archive-bytes",
 ):
     calls: list[list[str]] = []
+    kwargs_list: list[dict] = []
 
-    def run(cmd: list[str], stdout=None, **_kw):
+    def run(cmd: list[str], stdout=None, **kw):
         calls.append(cmd)
+        kwargs_list.append(kw)
         if cmd[:4] == ["docker", "exec", "app-container", "python3"]:
             if cmd[-1] == "":
                 return subprocess.CompletedProcess(cmd, 0 if has_python else 127, "", "")
@@ -54,7 +56,7 @@ def _fake_docker(
             return subprocess.CompletedProcess(cmd, 0 if helper_ok else 127, "", "" if helper_ok else "helper failed")
         raise AssertionError(f"unexpected command {cmd}")
 
-    return run, calls
+    return run, calls, kwargs_list
 
 
 def test_python_missing_uses_generic_helper_with_volume_and_owner() -> None:
@@ -66,7 +68,7 @@ def test_python_missing_uses_generic_helper_with_volume_and_owner() -> None:
         st = os.stat(db)
         destination = Path(td) / "out.tar.gz"
         volume = "declared-volume"
-        run, calls = _fake_docker(
+        run, calls, _ = _fake_docker(
             volume=volume, volume_mp=volume_mp, has_python=False
         )
         with mock.patch.object(sqlite_archive.subprocess, "run", side_effect=run):
@@ -76,6 +78,7 @@ def test_python_missing_uses_generic_helper_with_volume_and_owner() -> None:
                 destination,
                 ["gzip", "-c"],
                 volume=volume,
+                sqlite_timeout_sec=300,
             )
         helper = [c for c in calls if c[:2] == ["docker", "run"]]
         assert len(helper) == 1, calls
@@ -83,14 +86,14 @@ def test_python_missing_uses_generic_helper_with_volume_and_owner() -> None:
         assert cmd[cmd.index("--user") + 1] == f"{st.st_uid}:{st.st_gid}"
         assert cmd[cmd.index("-v") + 1] == f"{volume}:/data"
         assert sqlite_archive.DEFAULT_HELPER_IMAGE in cmd
-        assert cmd[-2:] == [sqlite_archive.COPY_AND_TAR, "/data/app.db"]
+        assert cmd[-3:] == [sqlite_archive.COPY_AND_TAR, "/data/app.db", "285"]
         assert gzip.decompress(destination.read_bytes()) == b"sqlite-archive-bytes"
 
 
 def test_python_capable_container_path_unchanged() -> None:
     with tempfile.TemporaryDirectory() as td:
         destination = Path(td) / "out.tar.gz"
-        run, calls = _fake_docker(
+        run, calls, _ = _fake_docker(
             volume="declared-volume", volume_mp=Path(td), has_python=True
         )
         with mock.patch.object(sqlite_archive.subprocess, "run", side_effect=run):
@@ -100,16 +103,21 @@ def test_python_capable_container_path_unchanged() -> None:
                 destination,
                 ["gzip", "-c"],
                 volume="declared-volume",
+                sqlite_timeout_sec=300,
             )
         assert not any(c[:2] == ["docker", "run"] for c in calls)
         archive_cmds = [
             c
             for c in calls
             if c[:4] == ["docker", "exec", "app-container", "python3"]
-            and c[-1] == "/data/app.db"
+            and "/data/app.db" in c
         ]
         assert len(archive_cmds) == 1, calls
-        assert archive_cmds[0][5] == sqlite_archive.COPY_AND_TAR
+        assert archive_cmds[0][5:8] == [
+            sqlite_archive.COPY_AND_TAR,
+            "/data/app.db",
+            "285",
+        ]
         assert gzip.decompress(destination.read_bytes()) == b"sqlite-archive-bytes"
 
 
@@ -125,10 +133,91 @@ def test_helper_unavailable_fails_closed_and_cleans_partial_destination() -> Non
         with mock.patch.object(sqlite_archive.subprocess, "run", side_effect=run):
             try:
                 sqlite_archive.write_sqlite_archive(
-                    "app-container", "/data/app.db", destination, ["gzip", "-c"]
+                    "app-container",
+                    "/data/app.db",
+                    destination,
+                    ["gzip", "-c"],
+                    sqlite_timeout_sec=300,
                 )
             except RuntimeError as exc:
                 assert "SQLite" in str(exc)
+            else:
+                raise AssertionError("expected fail-closed RuntimeError")
+        assert not destination.exists()
+
+
+def test_configured_timeout_and_coherent_helper_deadline() -> None:
+    assert "sys.argv[2]" in sqlite_archive.COPY_AND_TAR
+    for has_python in (True, False):
+        with tempfile.TemporaryDirectory() as td:
+            volume_mp = Path(td) / "volume"
+            volume_mp.mkdir(parents=True)
+            (volume_mp / "app.db").write_bytes(b"live")
+            destination = Path(td) / "out.tar.gz"
+            timeout = 420
+            run, calls, kwargs_list = _fake_docker(
+                volume="declared-volume",
+                volume_mp=volume_mp,
+                has_python=has_python,
+            )
+            with mock.patch.object(sqlite_archive.subprocess, "run", side_effect=run):
+                sqlite_archive.write_sqlite_archive(
+                    "app-container",
+                    "/data/app.db",
+                    destination,
+                    ["gzip", "-c"],
+                    volume="declared-volume",
+                    sqlite_timeout_sec=timeout,
+                )
+            archive_calls = [
+                (cmd, kw)
+                for cmd, kw in zip(calls, kwargs_list)
+                if sqlite_archive.COPY_AND_TAR in cmd
+                and ("/data/app.db" in cmd)
+            ]
+            assert len(archive_calls) == 1, calls
+            cmd, kw = archive_calls[0]
+            assert kw["timeout"] == timeout
+            assert cmd[-1] == str(max(1, timeout - 15))
+            assert gzip.decompress(destination.read_bytes()) == b"sqlite-archive-bytes"
+
+
+def test_timeout_fails_closed_and_cleans_partial_archive() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        destination = Path(td) / "out.tar.gz"
+
+        def run(cmd: list[str], **_kw):
+            if sqlite_archive.COPY_AND_TAR in cmd:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=285)
+            if cmd[:4] == ["docker", "exec", "app-container", "python3"]:
+                return subprocess.CompletedProcess(cmd, 127, "", "python3 not found")
+            if cmd[:2] == ["docker", "inspect"]:
+                mounts = [
+                    {
+                        "Type": "volume",
+                        "Name": "declared-volume",
+                        "Source": td,
+                        "Destination": "/data",
+                    }
+                ]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(mounts), "")
+            if cmd[:3] == ["docker", "volume", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, td, "")
+            if cmd[:2] == ["docker", "exec"] and cmd[3] == "stat":
+                return subprocess.CompletedProcess(cmd, 0, f"{os.getuid()}:{os.getgid()}", "")
+            raise AssertionError(f"unexpected command {cmd}")
+
+        with mock.patch.object(sqlite_archive.subprocess, "run", side_effect=run):
+            try:
+                sqlite_archive.write_sqlite_archive(
+                    "app-container",
+                    "/data/app.db",
+                    destination,
+                    ["gzip", "-c"],
+                    sqlite_timeout_sec=300,
+                )
+            except RuntimeError as exc:
+                assert "timed out" in str(exc).lower()
             else:
                 raise AssertionError("expected fail-closed RuntimeError")
         assert not destination.exists()
@@ -139,6 +228,8 @@ def main() -> int:
         test_python_missing_uses_generic_helper_with_volume_and_owner,
         test_python_capable_container_path_unchanged,
         test_helper_unavailable_fails_closed_and_cleans_partial_destination,
+        test_configured_timeout_and_coherent_helper_deadline,
+        test_timeout_fails_closed_and_cleans_partial_archive,
     ]
     for t in tests:
         t()

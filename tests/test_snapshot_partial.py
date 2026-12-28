@@ -102,7 +102,15 @@ def test_snapshot_push_cleans_partial_on_sqlite_failure() -> None:
                 "sqlite_live_path": "/data/app.db",
             },
         }
-        cfg = {"sync": {"successor_window_k": 1}, "snapshot": {"interval_sec": 300, "root": str(root / "snaps"), "keep": 2}}
+        cfg = {
+            "sync": {"successor_window_k": 1},
+            "snapshot": {
+                "interval_sec": 300,
+                "root": str(root / "snaps"),
+                "keep": 2,
+                "sqlite_timeout_sec": 300,
+            },
+        }
         with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False), \
              mock.patch.object(snapshot.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(snapshot, "stack_meta", return_value=st), \

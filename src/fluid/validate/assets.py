@@ -40,6 +40,17 @@ def _env_file_value(path: pathlib.Path, key: str) -> str | None:
     return None
 
 
+def assert_sqlite_timeout_sec(cfg: dict) -> int:
+    """Return snapshot.sqlite_timeout_sec (> 0 int); fail closed on missing or invalid."""
+    snap = cfg.get("snapshot") or {}
+    if not isinstance(snap, dict) or "sqlite_timeout_sec" not in snap:
+        raise AssertionError("snapshot.sqlite_timeout_sec required (> 0 int)")
+    raw = snap["sqlite_timeout_sec"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise AssertionError("snapshot.sqlite_timeout_sec must be an int > 0")
+    return raw
+
+
 def assert_no_hardcoded_identity(systemd_dir: pathlib.Path) -> None:
     """Forbid FLUID_IDENTITY= in systemd units; identity.conf + current_infra() only."""
     for unit in sorted(systemd_dir.glob("*.service")):
@@ -65,6 +76,7 @@ def main() -> int:
     assert int(sync.get("successor_window_k", 1)) >= 1, "successor_window_k >= 1"
     snap_keep = (cfg.get("snapshot") or {}).get("keep")
     assert snap_keep is not None and int(snap_keep) >= 1, "snapshot.keep required and >= 1"
+    assert_sqlite_timeout_sec(cfg)
     assert "node-b" in (infra.get("infras") or {}), "infras.json incomplete"
 
     deploy = cfg.get("deploy") or {}

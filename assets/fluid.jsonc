@@ -30,7 +30,10 @@
     // Defaults for stacks with replication.mode=snapshot (keep=2 caps local + successor copies)
     "interval_sec": 300,
     "keep": 2,
-    "root": "$HOME/.local/share/fluid/snapshots"
+    "root": "$HOME/.local/share/fluid/snapshots",
+    // Bounds the live SQLite helper archive under concurrent snapshot load;
+    // both the subprocess timeout and the helper's internal deadline derive from it.
+    "sqlite_timeout_sec": 300
   },
   "continuous": {
     // Defaults for stacks with replication.mode=continuous (Syncthing).

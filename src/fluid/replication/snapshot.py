@@ -37,6 +37,7 @@ from fluid.core.peer_url import peer_host_candidates
 from fluid.ops.p2p import api_token
 from fluid.ops.window import global_snapshot_keep, replication_of, successors_of
 from fluid.replication.sqlite_archive import write_sqlite_archive
+from fluid.validate.assets import assert_sqlite_timeout_sec
 
 UPLOAD_PATH = "/api/v1/snapshot/upload"
 CHUNK_BYTES = 64 * 1024
@@ -456,6 +457,7 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
                         archive,
                         _compress_cmd(archive),
                         volume=vol if resolved else None,
+                        sqlite_timeout_sec=assert_sqlite_timeout_sec(cfg),
                     )
                 except RuntimeError as exc:
                     fluidlog.error("snapshot failed stack=%s: %s", stack, exc)

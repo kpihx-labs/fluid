@@ -120,8 +120,54 @@ def test_snapshot_push_dry_run_tolerates_extra_volumes() -> None:
         assert not list((root / "snaps").rglob("*.partial")), "dry-run left partial debris"
 
 
+def test_snapshot_push_threads_configured_sqlite_timeout() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        st = {
+            "carriers": ["node-a", "node-b"],
+            "placement": "single-writer",
+            "health": {"container": "svc-container"},
+            "backup_spec": {
+                "method": "sqlite-volume",
+                "volume_names": ["vol_data"],
+                "sqlite_db": "app.db",
+                "sqlite_live_path": "/data/app.db",
+            },
+        }
+        cfg = {
+            "sync": {"successor_window_k": 1},
+            "snapshot": {
+                "interval_sec": 300,
+                "root": str(root / "snaps"),
+                "keep": 2,
+                "sqlite_timeout_sec": 420,
+            },
+        }
+        with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False), \
+             mock.patch.object(snapshot, "stack_meta", return_value=st), \
+             mock.patch.object(snapshot, "current_infra", return_value="node-a"), \
+             mock.patch.object(snapshot, "load_fluid_config", return_value=cfg), \
+             mock.patch.object(snapshot, "compose_is_up", return_value=True), \
+             mock.patch.object(snapshot, "api_token", return_value="token"), \
+             mock.patch.object(snapshot, "load_infras", return_value={"infras": {"node-b": {"os": "linux", "magicdns": "node-b"}}}), \
+             mock.patch.object(snapshot, "_discover_volumes", return_value=["vol_data"]), \
+             mock.patch.object(snapshot, "_resolve_sqlite_volume", return_value=("vol_data", "/data/app.db")), \
+             mock.patch.object(snapshot, "_upload_file", return_value=(200, {"ok": True})), \
+             mock.patch.object(snapshot, "write_sqlite_archive") as archive, \
+             mock.patch.object(snapshot, "load_root_env"), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc = snapshot.snapshot_push("alpha")
+        assert rc == 0
+        assert archive.call_count == 1
+        assert archive.call_args.kwargs["sqlite_timeout_sec"] == 420
+
+
 def main() -> int:
-    tests = [test_resolves_only_db_bearing_volume_among_three, test_snapshot_push_dry_run_tolerates_extra_volumes]
+    tests = [
+        test_resolves_only_db_bearing_volume_among_three,
+        test_snapshot_push_dry_run_tolerates_extra_volumes,
+        test_snapshot_push_threads_configured_sqlite_timeout,
+    ]
     for t in tests:
         t()
         print(f"PASS {t.__name__}")

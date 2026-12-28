@@ -11,7 +11,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from fluid.validate.assets import assert_no_hardcoded_identity  # noqa: E402
+from fluid.validate.assets import (  # noqa: E402
+    assert_no_hardcoded_identity,
+    assert_sqlite_timeout_sec,
+)
 
 
 class TestValidateAssets(unittest.TestCase):
@@ -39,6 +42,21 @@ class TestValidateAssets(unittest.TestCase):
             self.assertIn("FLUID_IDENTITY=", msg)
             self.assertIn("EnvironmentFile=-%h/.config/fluid/identity.conf", msg)
             self.assertIn("current_infra()", msg)
+
+    def test_shipped_sqlite_timeout_sec_validated(self) -> None:
+        from fluid.core.paths import load_fluid_config
+
+        cfg = load_fluid_config()
+        assert assert_sqlite_timeout_sec(cfg) == 300
+
+    def test_sqlite_timeout_sec_fails_closed(self) -> None:
+        for bad in ({"snapshot": {}}, {}, {"snapshot": {"sqlite_timeout_sec": 0}},
+                    {"snapshot": {"sqlite_timeout_sec": -5}},
+                    {"snapshot": {"sqlite_timeout_sec": "300"}},
+                    {"snapshot": {"sqlite_timeout_sec": True}}):
+            with self.subTest(cfg=bad), self.assertRaises(AssertionError):
+                assert_sqlite_timeout_sec(bad)
+        assert assert_sqlite_timeout_sec({"snapshot": {"sqlite_timeout_sec": 600}}) == 600
 
 
 if __name__ == "__main__":

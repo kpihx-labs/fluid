@@ -21,7 +21,8 @@ import time
 
 os.umask(0o077)
 source = Path(sys.argv[1])
-deadline = time.monotonic() + 80
+# Optional deadline in seconds supplied by the caller (headroom below subprocess timeout).
+deadline = time.monotonic() + (float(sys.argv[2]) if len(sys.argv) > 2 else 80)
 
 def check_deadline(status, remaining, total):
     if time.monotonic() > deadline:
@@ -120,6 +121,8 @@ def _helper_command(
     source: str,
     volume: str | None = None,
     helper_image: str | None = None,
+    *,
+    deadline_sec: int,
 ) -> list[str]:
     """Build a generic Python helper command mounting the same Docker volume."""
     candidates = []
@@ -159,6 +162,7 @@ def _helper_command(
         "-c",
         COPY_AND_TAR,
         helper_source,
+        str(deadline_sec),
     ]
 
 
@@ -170,14 +174,25 @@ def write_sqlite_archive(
     *,
     volume=None,
     helper_image=None,
+    sqlite_timeout_sec: int,
 ):
     """Stream a live SQLite backup into destination, with a generic helper fallback."""
+    if (
+        isinstance(sqlite_timeout_sec, bool)
+        or not isinstance(sqlite_timeout_sec, int)
+        or sqlite_timeout_sec <= 0
+    ):
+        raise RuntimeError("snapshot.sqlite_timeout_sec must be an int > 0")
+    # Leave compressor/drain headroom so the helper's internal deadline fires first.
+    deadline_sec = max(1, sqlite_timeout_sec - 15)
     created = False
     try:
         command = (
-            ["docker", "exec", container, "python3", "-c", COPY_AND_TAR, source]
+            ["docker", "exec", container, "python3", "-c", COPY_AND_TAR, source, str(deadline_sec)]
             if _container_has_python(container)
-            else _helper_command(container, source, volume, helper_image)
+            else _helper_command(
+                container, source, volume, helper_image, deadline_sec=deadline_sec
+            )
         )
         # Exclusive, private creation also prevents local concurrent writers
         # from truncating another snapshot's archive.
@@ -185,7 +200,12 @@ def write_sqlite_archive(
             created = True
             with subprocess.Popen(compression, stdin=subprocess.PIPE, stdout=out) as compressor:
                 try:
-                    result = subprocess.run(command, stdout=compressor.stdin, timeout=95, check=False)
+                    result = subprocess.run(
+                        command,
+                        stdout=compressor.stdin,
+                        timeout=sqlite_timeout_sec,
+                        check=False,
+                    )
                 finally:
                     compressor.stdin.close()
                 try:

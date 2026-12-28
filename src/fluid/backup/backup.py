@@ -19,6 +19,7 @@ from pathlib import Path
 from fluid.core import logging as fluidlog
 from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
 from fluid.replication.sqlite_archive import write_sqlite_archive
+from fluid.validate.assets import assert_sqlite_timeout_sec
 
 
 def load_jsonc(path: Path) -> dict:
@@ -458,6 +459,9 @@ def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str
                 staged,
                 ["gzip", "-c"],
                 volume=vol,
+                sqlite_timeout_sec=assert_sqlite_timeout_sec(
+                    load_jsonc(ROOT / "assets" / "fluid.jsonc")
+                ),
             )
             encrypted = maybe_encrypt(staged, bcfg)
             target = dest / encrypted.name
