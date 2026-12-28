@@ -1314,9 +1314,17 @@ def filter_studio_schema_for_token(
                 image_schema["models"] = [m for m in image_schema["models"] if _model_id(m) in model_filter]
                 item["schema"] = {**(item.get("schema") or {}), "image": image_schema}
         out[name] = item
+    allowed_backends = set(out.keys())
+    filtered = {
+        k: v for k, v in payload.items()
+        if k not in ("meta_config_schema", "backends")
+    }
     return {
-        **payload,
+        **filtered,
         "auth_mode": "bearer",
         "token_prefix": tok["prefix"],
+        "token_scopes": list(scopes),
+        "allowed_models": list(allowed_models),
+        "allowed_backends": sorted(allowed_backends),
         "backends": out,
     }

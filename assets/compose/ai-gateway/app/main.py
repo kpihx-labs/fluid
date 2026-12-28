@@ -58,7 +58,13 @@ HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host",
     "authorization", "x-api-key", "content-length", "content-encoding",
+    "origin", "referer", "cookie",
 }
+
+
+def _strip_upstream_header(name: str) -> bool:
+    low = name.lower()
+    return low in HOP_BY_HOP_HEADERS or low.startswith(("sec-fetch-", "sec-ch-"))
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -893,6 +899,24 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Token not found")
         return JSONResponse(_public_token(row))
 
+    @app.post("/api/admin/tokens/{token_id}/rotate", status_code=201)
+    async def rotate_token(token_id: int, _: dict = Depends(admin_write)) -> JSONResponse:
+        existing = gw.db.get_token(token_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Token not found")
+        raw = "sk-ai-" + secrets.token_urlsafe(36)
+        try:
+            row = gw.db.rotate_token(
+                token_id=token_id,
+                prefix=raw[:12],
+                token_hash=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="Token not found")
+        return JSONResponse({**_public_token(row), "token": raw, "one_time": True, "rotated_from": token_id}, status_code=201)
+
     @app.delete("/api/admin/tokens/{token_id}")
     async def delete_token(token_id: int, _: dict = Depends(admin_write)) -> JSONResponse:
         if not gw.db.delete_token(token_id):
@@ -904,6 +928,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     @app.get("/api/admin/logs")
     async def list_logs(
         user: str | None = None,
+        token_prefix: str | None = None,
         backend: str | None = None,
         status: int | None = None,
         search: str | None = None,
@@ -913,8 +938,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     ) -> JSONResponse:
         try:
             return JSONResponse(gw.db.list_logs(
-                user=user, backend=backend, status=status, search=search,
-                limit=limit, offset=offset,
+                user=user, token_prefix=token_prefix, backend=backend, status=status,
+                search=search, limit=limit, offset=offset,
             ))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
@@ -1356,7 +1381,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
             fwd_headers = {
                 k: v for k, v in request.headers.items()
-                if k.lower() not in HOP_BY_HOP_HEADERS
+                if not _strip_upstream_header(k)
             }
             fwd_headers.update(_upstream_headers(bcfg))
 

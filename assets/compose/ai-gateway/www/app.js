@@ -37,7 +37,7 @@ const state = {
   tokens: [],
   settings: {},
   logs: { items: [], total: 0, limit: 100, offset: 0 },
-  logFilters: { user: '', backend: '', status: '', search: '' },
+  logFilters: { user: '', tokenPrefix: '', backend: '', status: '', search: '' },
   catalog: null,
   feed: [],
   stream: null,
@@ -620,6 +620,19 @@ async function loadAccess() {
   renderTokens();
 }
 
+function openLogsFor({ user = '', tokenPrefix = '' } = {}) {
+  state.logFilters = { user, tokenPrefix, backend: '', status: '', search: '' };
+  setTab('logs');
+}
+
+function toLocalDatetimeInput(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 function renderUsers() {
   const host = document.getElementById('users-panel');
   if (!host) return;
@@ -632,6 +645,18 @@ function renderUsers() {
     el('td', { class: 'mono', text: `${u.active_token_count || 0} / ${u.token_count || 0}` }),
     el('td', { class: 'mono faint', text: shortDateTime(u.created_at) }),
     el('td', { class: 'btn-row' },
+      el('button', {
+        class: 'btn btn-primary btn-xs', type: 'button', text: '+ Token',
+        onclick: () => tokenModal({ userId: u.id }),
+      }),
+      el('button', {
+        class: 'btn btn-xs', type: 'button', text: 'Edit',
+        onclick: () => userModal(u),
+      }),
+      el('button', {
+        class: 'btn btn-xs', type: 'button', text: 'Logs',
+        onclick: () => openLogsFor({ user: u.name }),
+      }),
       el('button', {
         class: `btn btn-xs ${u.status === 'active' ? 'btn-warn' : ''}`.trim(), type: 'button',
         text: u.status === 'active' ? 'Block' : 'Unblock',
@@ -666,9 +691,22 @@ function renderTokens() {
     el('td', { class: 'mono muted truncate', text: (t.allowed_models || []).join(', ') || '*' }),
     el('td', { class: 'mono', text: `${t.rpm_override || 'default'} / ${t.burst_override || 'default'}` }),
     el('td', { class: 'mono', text: num(t.request_count) }),
+    el('td', { class: 'mono faint', text: shortDateTime(t.last_used_at) }),
     el('td', { class: 'mono faint', text: shortDateTime(t.expires_at) }),
     el('td', {}, t.status === 'active' ? st('ACTIVE', 'ok') : t.status === 'blocked' ? st('BLOCKED', 'warn') : st('REVOKED', 'err')),
     el('td', { class: 'btn-row' },
+      el('button', {
+        class: 'btn btn-xs', type: 'button', text: 'Edit',
+        onclick: () => tokenModal({ editToken: t }),
+      }),
+      el('button', {
+        class: 'btn btn-xs', type: 'button', text: 'Logs',
+        onclick: () => openLogsFor({ tokenPrefix: t.prefix }),
+      }),
+      t.status !== 'revoked' ? el('button', {
+        class: 'btn btn-xs', type: 'button', text: 'Rotate',
+        onclick: () => confirmRotate(t),
+      }) : null,
       t.status !== 'blocked' ? el('button', {
         class: 'btn btn-xs btn-warn', type: 'button', text: 'Block',
         onclick: async () => {
@@ -697,8 +735,28 @@ function renderTokens() {
   ));
   clear(host);
   host.append(panel(`Tokens (${state.tokens.length})`, el('div', { class: 'panel-body flush' },
-    makeTable(['ID', 'Label', 'User', 'Prefix', 'Scopes', 'Models', 'RPM/Burst', 'Reqs', 'Expires', 'Status', 'Actions'], rows, 'NO TOKENS — PLAINTEXT IS SHOWN ONLY ONCE AT CREATION')
+    makeTable(['ID', 'Label', 'User', 'Prefix', 'Scopes', 'Models', 'RPM/Burst', 'Reqs', 'Last used', 'Expires', 'Status', 'Actions'], rows, 'NO TOKENS — PLAINTEXT IS SHOWN ONLY ONCE AT CREATION')
   )));
+}
+
+function confirmRotate(t) {
+  modal('Rotate access token', () => el('div', {
+    class: 'alert alert-warn',
+    text: `Revoke "${t.label}" (${t.prefix}…) and issue a brand-new token with the exact same scopes, allowed models, limits and expiry?`,
+  }), (close) => el('div', { class: 'btn-row' },
+    el('button', { class: 'btn btn-xs', type: 'button', text: 'Cancel', onclick: close }),
+    el('button', {
+      class: 'btn btn-primary btn-xs', type: 'button', text: 'Rotate now',
+      onclick: async () => {
+        try {
+          const res = await api(`/api/admin/tokens/${t.id}/rotate`, { method: 'POST' });
+          close();
+          await loadAccess();
+          revealToken(res.token, res.label);
+        } catch (e) { toast(e.message, 'err'); }
+      },
+    })
+  ));
 }
 
 function confirmDelete(message, path, onDone) {
@@ -716,27 +774,43 @@ function confirmDelete(message, path, onDone) {
   );
 }
 
-function userModal() {
-  const name = input({ placeholder: 'service-name', required: true });
-  const note = input({ placeholder: 'optional description' });
-  const rpm = input({ type: 'number', min: '0', placeholder: 'default' });
-  const burst = input({ type: 'number', min: '0', placeholder: 'default' });
-  const conc = input({ type: 'number', min: '0', placeholder: 'default' });
-  const submit = el('button', { class: 'btn btn-primary btn-xs', type: 'submit', form: 'user-form', text: 'Create user' });
-  const close = modal('New user', () => el('form', {
+function userModal(existing = null) {
+  const isEdit = Boolean(existing);
+  const name = input({ placeholder: 'service-name', required: true, value: existing ? existing.name : '' });
+  if (isEdit) name.disabled = true;
+  const note = input({ placeholder: 'optional description', value: existing ? (existing.note || '') : '' });
+  const rpm = input({ type: 'number', min: '0', placeholder: 'default', value: existing && existing.rpm_limit != null ? String(existing.rpm_limit) : '' });
+  const burst = input({ type: 'number', min: '0', placeholder: 'default', value: existing && existing.burst_limit != null ? String(existing.burst_limit) : '' });
+  const conc = input({ type: 'number', min: '0', placeholder: 'default', value: existing && existing.concurrency_limit != null ? String(existing.concurrency_limit) : '' });
+  const submit = el('button', { class: 'btn btn-primary btn-xs', type: 'submit', form: 'user-form', text: isEdit ? 'Save changes' : 'Create user' });
+  const close = modal(isEdit ? `Edit user · ${existing.name}` : 'New user', () => el('form', {
     id: 'user-form',
     onsubmit: submitForm(async () => {
       submit.disabled = true;
       try {
-        await api('/api/admin/users', {
-          method: 'POST',
-          body: {
-            name: name.value.trim(), note: note.value.trim(),
-            rpm_limit: rpm.value || null, burst_limit: burst.value || null,
-            concurrency_limit: conc.value || null,
-          },
-        });
-        toast('User created'); close(); await loadAccess();
+        if (isEdit) {
+          await api(`/api/admin/users/${existing.id}`, {
+            method: 'PUT',
+            body: {
+              note: note.value.trim(),
+              rpm_limit: rpm.value || null,
+              burst_limit: burst.value || null,
+              concurrency_limit: conc.value || null,
+            },
+          });
+          toast('User updated');
+        } else {
+          await api('/api/admin/users', {
+            method: 'POST',
+            body: {
+              name: name.value.trim(), note: note.value.trim(),
+              rpm_limit: rpm.value || null, burst_limit: burst.value || null,
+              concurrency_limit: conc.value || null,
+            },
+          });
+          toast('User created');
+        }
+        close(); await loadAccess();
       } finally { submit.disabled = false; }
     }),
   },
@@ -754,25 +828,33 @@ function userModal() {
   ));
 }
 
-async function tokenModal() {
-  if (!state.users.length) {
+async function tokenModal({ userId = null, editToken = null } = {}) {
+  const isEdit = Boolean(editToken);
+  if (!isEdit && !state.users.length) {
     toast('Create a user before issuing tokens', 'warn');
     return;
   }
   try { await loadCatalog(); } catch (e) { toast('Catalog unavailable: ' + e.message, 'warn'); }
 
   const userSel = el('select', {}, state.users.map((u) =>
-    el('option', { value: String(u.id), text: `${u.name} (#${u.id})${u.status !== 'active' ? ' — ' + u.status : ''}` })
+    el('option', {
+      value: String(u.id),
+      selected: (isEdit ? editToken.user_id : userId) === u.id,
+      text: `${u.name} (#${u.id})${u.status !== 'active' ? ' — ' + u.status : ''}`,
+    })
   ));
-  const label = input({ placeholder: 'e.g. local-agent', required: true });
-  const rpm = input({ type: 'number', min: '0', placeholder: 'default' });
-  const burst = input({ type: 'number', min: '0', placeholder: 'default' });
-  const expires = input({ type: 'datetime-local' });
+  if (isEdit) userSel.disabled = true;
+  const label = input({ placeholder: 'e.g. local-agent', required: true, value: isEdit ? editToken.label : '' });
+  const rpm = input({ type: 'number', min: '0', placeholder: 'default', value: isEdit && editToken.rpm_override != null ? String(editToken.rpm_override) : '' });
+  const burst = input({ type: 'number', min: '0', placeholder: 'default', value: isEdit && editToken.burst_override != null ? String(editToken.burst_override) : '' });
+  const expires = input({ type: 'datetime-local', value: isEdit ? toLocalDatetimeInput(editToken.expires_at) : '' });
 
-  const selectedScopes = new Set();
-  let allScopes = true;
-  const selectedModels = new Set();
-  let anyModel = true;
+  const existingScopes = isEdit ? (editToken.scopes || []) : [];
+  let allScopes = !isEdit || existingScopes.includes('*') || !existingScopes.length;
+  const selectedScopes = new Set(allScopes ? [] : existingScopes);
+  const existingModels = isEdit ? (editToken.allowed_models || []) : [];
+  let anyModel = !isEdit || !existingModels.length || existingModels.includes('*');
+  const selectedModels = new Set(anyModel ? [] : existingModels);
 
   const search = input({ placeholder: 'Filter backends or models…' });
   const scopeHost = el('div', { class: 'chip-groups' });
@@ -888,30 +970,47 @@ async function tokenModal() {
 
   const formId = 'token-form';
   const submitBtn = el('button', {
-    class: 'btn btn-primary btn-xs', type: 'submit', form: formId, text: 'Generate token',
+    class: 'btn btn-primary btn-xs', type: 'submit', form: formId, text: isEdit ? 'Save changes' : 'Generate token',
   });
 
-  modal('New access token', (close) => el('form', {
+  modal(isEdit ? `Edit token · ${editToken.label}` : 'New access token', (close) => el('form', {
     id: formId,
     onsubmit: submitForm(async () => {
       submitBtn.disabled = true;
       const expVal = expires.value ? new Date(expires.value).toISOString() : null;
       try {
-        const res = await api('/api/admin/tokens', {
-          method: 'POST',
-          body: {
-            user_id: Number(userSel.value),
-            label: label.value.trim(),
-            scopes: allScopes ? ['*'] : Array.from(selectedScopes),
-            allowed_models: anyModel ? [] : Array.from(selectedModels),
-            rpm_override: rpm.value || null,
-            burst_override: burst.value || null,
-            expires_at: expVal,
-          },
-        });
-        close();
-        await loadAccess();
-        revealToken(res.token, res.label);
+        if (isEdit) {
+          await api(`/api/admin/tokens/${editToken.id}`, {
+            method: 'PUT',
+            body: {
+              label: label.value.trim(),
+              scopes: allScopes ? ['*'] : Array.from(selectedScopes),
+              allowed_models: anyModel ? [] : Array.from(selectedModels),
+              rpm_override: rpm.value || null,
+              burst_override: burst.value || null,
+              expires_at: expVal,
+            },
+          });
+          toast('Token updated');
+          close();
+          await loadAccess();
+        } else {
+          const res = await api('/api/admin/tokens', {
+            method: 'POST',
+            body: {
+              user_id: Number(userSel.value),
+              label: label.value.trim(),
+              scopes: allScopes ? ['*'] : Array.from(selectedScopes),
+              allowed_models: anyModel ? [] : Array.from(selectedModels),
+              rpm_override: rpm.value || null,
+              burst_override: burst.value || null,
+              expires_at: expVal,
+            },
+          });
+          close();
+          await loadAccess();
+          revealToken(res.token, res.label);
+        }
       } finally { submitBtn.disabled = false; }
     }),
   },
@@ -930,6 +1029,13 @@ async function tokenModal() {
 }
 
 function revealToken(token, label) {
+  const studioUrl = `${location.origin}/studio`;
+  const shareKit = [
+    `AI Gateway Studio: ${studioUrl}`,
+    `Bearer token (${label}): ${token}`,
+    `Example API call:`,
+    `curl -s "${location.origin}/services" -H "Authorization: Bearer ${token}"`,
+  ].join('\n');
   const code = el('pre', { class: 'term', text: token });
   const copy = el('button', { class: 'btn btn-primary btn-xs', type: 'button', text: 'Copy token',
     onclick: async () => {
@@ -937,11 +1043,21 @@ function revealToken(token, label) {
       catch (_) { toast('Clipboard unavailable — select and copy manually', 'warn'); }
     },
   });
+  const copyKit = el('button', { class: 'btn btn-xs', type: 'button', text: 'Copy Studio + API kit',
+    onclick: async () => {
+      try { await navigator.clipboard.writeText(shareKit); toast('Studio link + token kit copied'); }
+      catch (_) { toast('Clipboard unavailable', 'warn'); }
+    },
+  });
   modal('One-time token reveal', () => el('div', {},
     el('div', { class: 'alert alert-warn', text: `Shown ONCE for "${label}". Store it in your vault now — it cannot be retrieved later.` }),
     code,
+    el('div', { class: 'field-hint', style: 'margin-top:8px' },
+      el('span', { text: 'Standalone Studio URL for this user: ' }),
+      el('a', { href: studioUrl, target: '_blank', rel: 'noopener noreferrer', class: 'mono', text: studioUrl })
+    ),
     el('div', { class: 'field-hint', text: 'Only the SHA-256 hash and a short prefix are persisted.' })
-  ), (close) => el('div', { class: 'btn-row' }, copy,
+  ), (close) => el('div', { class: 'btn-row' }, copy, copyKit,
     el('button', { class: 'btn btn-xs', type: 'button', text: 'Done', onclick: close })
   ));
 }
@@ -1233,6 +1349,7 @@ function renderLogs() {
   clear(m);
   const f = state.logFilters;
   const user = input({ value: f.user, placeholder: 'user or id' });
+  const tokenPrefix = input({ value: f.tokenPrefix || '', placeholder: 'sk-ai-…' });
   const backend = el('select', {},
     el('option', { value: '', text: 'all backends' }),
     state.backends.map((b) => el('option', { value: b.name, selected: f.backend === b.name, text: b.name }))
@@ -1247,8 +1364,8 @@ function renderLogs() {
   const search = input({ value: f.search, placeholder: 'path / model / error / ip' });
   const apply = () => {
     state.logFilters = {
-      user: user.value.trim(), backend: backend.value,
-      status: status.value, search: search.value.trim(),
+      user: user.value.trim(), tokenPrefix: tokenPrefix.value.trim(),
+      backend: backend.value, status: status.value, search: search.value.trim(),
     };
     loadLogs().catch((e) => toast(e.message, 'err'));
   };
@@ -1256,10 +1373,10 @@ function renderLogs() {
     class: 'filter-bar',
     onsubmit: (e) => { e.preventDefault(); apply(); },
   },
-    field('User', user), field('Backend', backend), field('Status', status), field('Search', search),
+    field('User', user), field('Token prefix', tokenPrefix), field('Backend', backend), field('Status', status), field('Search', search),
     el('button', { class: 'btn btn-primary btn-xs', type: 'submit', text: 'Apply filters' }),
     el('button', { class: 'btn btn-xs', type: 'button', text: 'Clear', onclick: () => {
-      user.value = ''; backend.value = ''; status.value = ''; search.value = ''; apply();
+      user.value = ''; tokenPrefix.value = ''; backend.value = ''; status.value = ''; search.value = ''; apply();
     } })
   );
   m.append(
@@ -1310,6 +1427,7 @@ async function loadLogs(append = false) {
   const f = state.logFilters;
   const params = new URLSearchParams({ limit: '100', offset: append ? String(state.logs.items.length) : '0' });
   if (f.user) params.set('user', f.user);
+  if (f.tokenPrefix) params.set('token_prefix', f.tokenPrefix);
   if (f.backend) params.set('backend', f.backend);
   if (f.status) params.set('status', f.status);
   if (f.search) params.set('search', f.search);

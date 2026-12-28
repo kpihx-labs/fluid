@@ -95,6 +95,7 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({
             "path": self.path, "method": "POST",
             "model": payload.get("model") if isinstance(payload, dict) else None,
+            "received_headers": {k.lower(): v for k, v in self.headers.items()},
         }).encode())
 
 
@@ -1435,4 +1436,64 @@ def test_web_sixth_backend_scope_rate_limit_and_ui(tmp_path, monkeypatch, upstre
     js = (ROOT / "www" / "app.js").read_text(encoding="utf-8")
     assert "b.health_path" in js and "b.scope" in js and "b.rate_limit_rpm" in js
     assert "quickTestModal" in js and "b.test_path" in js
+
+
+def test_proxy_strips_browser_origin_referer_cookie_and_sec_headers(gw):
+    client = gw.client
+    headers = login(client)
+    user = create_user(client, headers, "browser-origin-user")
+    tok = create_token(client, headers, user["id"], scopes=["openvino"])
+    resp = client.post(
+        "/openvino/v1/chat/completions",
+        json={"model": "model-a", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+        headers={
+            **auth_header(tok["token"]),
+            "Origin": "https://gateway.example.test",
+            "Referer": "https://gateway.example.test/studio",
+            "Cookie": "ag_session=secret-cookie",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-CH-UA": '"Chromium";v="120"',
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    sent = resp.json()["received_headers"]
+    for forbidden in ("origin", "referer", "cookie", "authorization", "sec-fetch-site", "sec-fetch-mode", "sec-ch-ua"):
+        assert forbidden not in sent, f"header {forbidden} leaked to upstream"
+
+
+def test_token_rotate_and_logs_token_prefix_filter(gw):
+    client = gw.client
+    headers = login(client)
+    user = create_user(client, headers, "rotate-user")
+    tok = create_token(client, headers, user["id"], label="rot-key", scopes=["openvino"], allowed_models=["model-a"])
+    r1 = client.post(
+        "/openvino/v1/chat/completions",
+        json={"model": "model-a", "messages": [{"role": "user", "content": "ping"}], "stream": False},
+        headers=auth_header(tok["token"]),
+    )
+    assert r1.status_code == 200
+
+    # Filter audit logs by token_prefix
+    logs = client.get(f"/api/admin/logs?token_prefix={tok['prefix']}", headers=headers)
+    assert logs.status_code == 200
+    assert logs.json()["total"] >= 1
+    assert all(item["token_prefix"] == tok["prefix"] for item in logs.json()["items"])
+
+    # Rotate revokes old token and issues a new active token preserving scopes/models
+    rot = client.post(f"/api/admin/tokens/{tok['id']}/rotate", headers=headers)
+    assert rot.status_code == 201, rot.text
+    new_tok = rot.json()
+    assert new_tok["token"] != tok["token"]
+    assert new_tok["scopes"] == ["openvino"]
+    assert new_tok["allowed_models"] == ["model-a"]
+    assert new_tok["status"] == "active"
+
+    # Old token is immediately rejected (403 revoked), new token succeeds
+    old_try = client.get("/services", headers=auth_header(tok["token"]))
+    assert old_try.status_code == 403
+    new_try = client.get("/services", headers=auth_header(new_tok["token"]))
+    assert new_try.status_code == 200
+    assert new_try.json()["services"] == ["openvino"]
+
 

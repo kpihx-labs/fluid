@@ -3393,14 +3393,25 @@ class StudioApp {
         this.state.schema = schema;
         this.state.services = Object.keys(schema.backends || {});
         this.state.catalog.backends = this.state.services.map((name) => ({ name, ...(schema.backends[name] || {}) }));
+        const visible = this.visibleCapabilities();
+        const capChanged = visible.length > 0 && !visible.some((c) => c.id === this.state.capability);
+        if (capChanged) this.state.capability = visible[0].id;
         for (const fn of this.liveUpdaters) { try { fn(); } catch (_) { /* ignore */ } }
         if (this.onSchemaRefresh) this.onSchemaRefresh();
         if (this.onMetaSchemaRefresh) this.onMetaSchemaRefresh();
         this.renderRail();
-        this.refreshInspector();
+        if (capChanged || this.isScopedView()) this.renderHuman();
+        else this.refreshInspector();
         return schema;
       }
       if (r.status === 401 || r.status === 403) {
+        if (this.state.simulation) {
+          this.state.schema = null;
+          this.state.services = [];
+          this.state.catalog.backends = [];
+          this.renderRail();
+          this.renderHuman();
+        }
         toast(this.state.simulation ? 'Bearer token rejected — check scopes / status' : 'Admin session expired', 'err');
       }
     } catch (err) {
@@ -3591,21 +3602,77 @@ class StudioApp {
     document.title = sim ? 'Studio · Token Simulation' : 'Studio · AI Gateway';
   }
 
+  isScopedView() {
+    return this.mode === 'standalone' || this.state.simulation || this.state.schema?.auth_mode === 'bearer';
+  }
+
+  scopedBackendSet() {
+    return new Set(Object.keys(this.state.schema?.backends || {}));
+  }
+
+  capBackends(cap) {
+    if (!this.isScopedView()) return cap.backends;
+    const allowed = this.scopedBackendSet();
+    const real = cap.backends.filter((b) => b !== 'v1' && allowed.has(b));
+    if (!real.length) return [];
+    return cap.backends.includes('v1') ? [...real, 'v1'] : real;
+  }
+
+  capPrimaryBackend(cap) {
+    const list = this.capBackends(cap).filter((b) => b !== 'v1');
+    return list[0] || cap.backends[0];
+  }
+
+  capDisplayPath(cap) {
+    if (!this.isScopedView()) return cap.path;
+    const primary = this.capPrimaryBackend(cap);
+    if (!primary) return cap.path;
+    const parts = cap.path.split('/');
+    if (parts.length >= 3 && cap.backends.includes(parts[1])) {
+      parts[1] = primary;
+      return parts.join('/');
+    }
+    return cap.path;
+  }
+
+  visibleCapabilities() {
+    if (!this.isScopedView()) return CAP_META;
+    if (!this.state.schema) return [];
+    const allowed = this.scopedBackendSet();
+    return CAP_META.filter((c) => c.backends.some((b) => b !== 'v1' && allowed.has(b)));
+  }
+
   renderRail() {
     const rail = this.shell.querySelector('.st-rail');
     const search = input({ class: 'st-input', placeholder: 'Filter capabilities…', oninput: (e) => renderList(e.target.value.trim().toLowerCase()) });
     const scroll = el('div', { class: 'st-rail-scroll' });
     const count = el('span', {}, '');
+    const visibleCaps = this.visibleCapabilities();
 
     const renderList = (filter = '') => {
       clear(scroll);
+      if (!visibleCaps.length) {
+        scroll.append(el('div', {
+          class: 'st-hint',
+          style: { padding: '14px 12px', 'line-height': '1.5' },
+          text: this.mode === 'standalone' && !this.token
+            ? 'Enter a valid Bearer token to view your authorized capabilities.'
+            : 'No authorized capabilities for this token.',
+        }));
+        return;
+      }
       for (const group of GROUPS) {
-        const caps = CAP_META.filter((c) => c.group === group.id &&
-          (!filter || `${c.title} ${c.path} ${c.backends.join(' ')}`.toLowerCase().includes(filter)));
+        const caps = visibleCaps.filter((c) => {
+          if (c.group !== group.id) return false;
+          const bList = this.capBackends(c);
+          const dPath = this.capDisplayPath(c);
+          return !filter || `${c.title} ${dPath} ${bList.join(' ')}`.toLowerCase().includes(filter);
+        });
         if (!caps.length) continue;
         scroll.append(el('div', { class: 'st-group-label', text: group.label }));
         for (const cap of caps) {
           const active = cap.id === this.state.capability;
+          const primary = this.capPrimaryBackend(cap);
           scroll.append(el('button', {
             type: 'button', class: `st-cap ${active ? 'active' : ''}`.trim(),
             onclick: () => {
@@ -3620,9 +3687,9 @@ class StudioApp {
             el('span', { class: 'st-cap-icon', text: cap.icon }),
             el('span', { class: 'st-cap-text' },
               el('span', { class: 'st-cap-name', text: cap.title }),
-              el('span', { class: 'st-cap-path', text: cap.path })
+              el('span', { class: 'st-cap-path', text: this.capDisplayPath(cap) })
             ),
-            el('span', { class: `st-dot ${this.backendStatus(cap.backends[0])}` })
+            el('span', { class: `st-dot ${this.backendStatus(primary)}` })
           ));
         }
       }
@@ -3637,7 +3704,7 @@ class StudioApp {
       ),
       scroll,
       el('div', { class: 'st-rail-foot' },
-        el('span', { text: `${Object.keys(this.state.schema?.backends || {}).length} LIVE BACKENDS · ${CAP_META.length} CAPABILITIES` }),
+        el('span', { text: `${Object.keys(this.state.schema?.backends || {}).length} LIVE BACKENDS · ${visibleCaps.length} CAPABILITIES` }),
         count
       )
     );
@@ -3650,7 +3717,9 @@ class StudioApp {
   }
 
   currentMeta() {
-    return CAP_META.find((c) => c.id === this.state.capability) || CAP_META[0];
+    const visible = this.visibleCapabilities();
+    const pool = visible.length ? visible : CAP_META;
+    return pool.find((c) => c.id === this.state.capability) || pool[0];
   }
 
   currentPreview() {
@@ -3682,11 +3751,30 @@ class StudioApp {
     });
     this.stopBtn.style.display = 'none';
 
+    const visibleCaps = this.visibleCapabilities();
+    if (this.isScopedView() && (!this.state.schema || !visibleCaps.length)) {
+      const gateCard = el('div', { class: 'st-gate' },
+        el('div', { style: { fontSize: '32px' }, text: '◈' }),
+        el('h2', { text: !this.token ? 'Enter a Bearer token' : 'No authorized capabilities' }),
+        el('p', {
+          text: !this.token
+            ? 'Paste an sk-ai-… token in the top bar. It is kept only in sessionStorage and unlocks only your authorized backends and models.'
+            : 'This token is either invalid, revoked, or has no active backend in its scopes.',
+        }),
+        button('Focus token field', () => this.tokenInput && this.tokenInput.focus(), 'primary')
+      );
+      const pane = el('main', { class: 'st-human' }, el('div', { class: 'st-human-inner' }, gateCard));
+      if (old) this.shell.replaceChild(pane, old);
+      else this.shell.append(pane);
+      this.refreshInspector();
+      return;
+    }
+
     const hero = el('div', { class: 'st-hero' },
       el('div', {},
         el('div', { class: 'st-btn-row', style: { 'margin-bottom': '6px' } },
           badge(`CAPABILITY ${meta.icon}`, 'accent'),
-          badge(meta.backends.join(' · '), 'violet')
+          badge(this.capBackends(meta).join(' · '), 'violet')
         ),
         el('h1', { text: meta.title }),
         el('p', { text: this.describe(meta.id) })
@@ -3694,13 +3782,7 @@ class StudioApp {
       el('div', { class: 'st-hero-actions' }, runBtn, this.stopBtn)
     );
 
-    const gate = this.mode === 'standalone' && !this.token
-      ? el('div', { class: 'st-gate' },
-          el('div', { style: { fontSize: '32px' }, text: '◈' }),
-          el('h2', { text: 'Enter a Bearer token' }),
-          el('p', { text: 'Paste an sk-ai-… token in the top bar. It is kept only in sessionStorage and used to test your real scopes, allowed models and rate limits.' }),
-          button('Focus token field', () => this.tokenInput.focus(), 'primary'))
-      : null;
+    const gate = null;
 
     const instance = (BUILDERS[meta.id] || buildChat)(this);
     this.instances[meta.id] = instance;

@@ -832,10 +832,60 @@ class Database:
             record["id"] = cur.lastrowid
         return record
 
+    def rotate_token(
+        self,
+        *,
+        token_id: int,
+        prefix: str,
+        token_hash: str,
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            old = conn.execute(
+                "SELECT * FROM tokens WHERE id = ?",
+                (token_id,),
+            ).fetchone()
+            if not old:
+                return None
+            conn.execute(
+                "UPDATE tokens SET status = 'revoked' WHERE id = ?",
+                (token_id,),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO tokens (
+                    user_id, label, prefix, token_hash, scopes_json,
+                    allowed_models_json, rpm_override, burst_override,
+                    expires_at, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                """,
+                (
+                    old["user_id"],
+                    old["label"],
+                    prefix,
+                    token_hash,
+                    old["scopes_json"],
+                    old["allowed_models_json"],
+                    old["rpm_override"],
+                    old["burst_override"],
+                    old["expires_at"],
+                    utc_now(),
+                ),
+            )
+            new_row = conn.execute(
+                """
+                SELECT t.*, u.name AS user_name
+                FROM tokens t LEFT JOIN users u ON u.id = t.user_id
+                WHERE t.id = ?
+                """,
+                (cur.lastrowid,),
+            ).fetchone()
+        return self._token_dict(new_row) if new_row else None
+
     def list_logs(
         self,
         *,
         user: str | None = None,
+        token_prefix: str | None = None,
         backend: str | None = None,
         status: int | str | None = None,
         search: str | None = None,
@@ -847,6 +897,9 @@ class Database:
         if user:
             clauses.append("(user_name LIKE ? OR CAST(user_id AS TEXT) = ?)")
             params.extend([f"%{user}%", str(user)])
+        if token_prefix:
+            clauses.append("token_prefix LIKE ?")
+            params.append(f"%{token_prefix.strip()}%")
         if backend:
             clauses.append("backend = ?")
             params.append(backend)
