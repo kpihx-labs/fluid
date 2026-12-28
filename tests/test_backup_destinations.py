@@ -59,6 +59,20 @@ def _write(path: Path, size: int = SIZE) -> None:
         os.utime(path, (mt, mt))
 
 
+def _live_files(directory: Path) -> list[str]:
+    """Live archive names under a local destination, excluding trash + sidecars."""
+    return [
+        p.name
+        for p in directory.rglob("*")
+        if p.is_file()
+        and not any(
+            part in {".Trash", ".rclone-trash"} or part.startswith(".Trash-")
+            for part in p.relative_to(directory).parts
+        )
+        and not p.name.endswith(".trashinfo")
+    ]
+
+
 def _stacks() -> dict:
     return {
         "order": [name for name, _ in SERVICES],
@@ -267,17 +281,11 @@ def test_three_destinations_seven_services_converge_via_backup_all() -> None:
         assert len(fake.trashed) == 1, fake.trashed
 
         # Local external destination: exactly the 2 newest per service.
-        ext_live = [
-            p.name
-            for p in external.rglob("*")
-            if p.is_file()
-            and not any(
-                part in {".Trash", ".rclone-trash"} or part.startswith(".Trash-")
-                for part in p.relative_to(external).parts
-            )
-            and p.name.endswith(".gpg")
-        ]
+        ext_live = _live_files(external)
         assert sorted(ext_live) == sorted(expected_names), (len(ext_live), ext_live)
+        # backup.dir is a publication destination too: 2 newest per service.
+        local_live = _live_files(local_work)
+        assert sorted(local_live) == sorted(expected_names), (len(local_live), local_live)
         # Colocated trash: only unrelated files survive, sidecars of backups purged.
         colocated = external / ".Trash-1000"
         assert sorted(p.name for p in (colocated / "files").iterdir()) == ["notes.pdf"]
@@ -287,8 +295,8 @@ def test_three_destinations_seven_services_converge_via_backup_all() -> None:
         assert (general_trash / "files" / _fname("alpha", "20251230_000000")).is_file()
         assert (general_trash / "info" / f"{_fname('alpha', '20251230_000000')}.trashinfo").is_file()
         assert (general_trash / "files" / "unrelated.txt").is_file()
-        # No global-union budget: 3 destinations × 14 = 42 live copies total.
-        assert len(fake.live) + len(ext_live) == 3 * len(SERVICES) * KEEP
+        # No global-union budget: 4 destinations × 14 = 56 live copies total.
+        assert len(fake.live) + len(ext_live) + len(local_live) == 4 * len(SERVICES) * KEEP
         # No global trash purge, all remote deletes are direct & permanent.
         assert all(call[0] != "cleanup" for call in fake.calls)
         delete_calls = [c for c in fake.calls if c[0] == "deletefile"]
@@ -340,6 +348,10 @@ def test_post_archive_convergence_publishes_freshest_copy_everywhere() -> None:
             p.name for p in (external / "Alpha").glob("alpha_*")
         )
         assert ext_alpha == sorted([fresh, _fname("alpha", "20261228_060000")]), ext_alpha
+        local_alpha = sorted(
+            p.name for p in local_work.glob("alpha_*")
+        )
+        assert local_alpha == sorted([fresh, _fname("alpha", "20261228_060000")]), local_alpha
         assert len(fake.trashed) == 1
 
 
@@ -387,8 +399,20 @@ def test_destination_config_defaults_and_validation() -> None:
     bcfg["destinations"] = [REMOTE_A, "/tmp/external-backups", REMOTE_B]
     with mock.patch("pathlib.Path.is_file", return_value=True):
         got = bmod.backup_destinations(bcfg)
-    assert [d.kind for d in got] == ["remote", "local", "remote"]
-    assert [d.root for d in got] == [REMOTE_A, "/tmp/external-backups", REMOTE_B]
+    assert [d.kind for d in got] == ["local", "remote", "local", "remote"]
+    assert [d.root for d in got] == [
+        "/tmp/work-backups", REMOTE_A, "/tmp/external-backups", REMOTE_B
+    ]
+    # Normalized duplicate local roots (backup.dir already listed / trailing slash) dedup.
+    bcfg["destinations"] = [
+        REMOTE_A, "/tmp/work-backups/", "/tmp/external-backups", "/tmp/work-backups", REMOTE_B
+    ]
+    with mock.patch("pathlib.Path.is_file", return_value=True):
+        got = bmod.backup_destinations(bcfg)
+    assert [d.kind for d in got] == ["local", "remote", "local", "remote"]
+    assert [d.root for d in got] == [
+        "/tmp/work-backups", REMOTE_A, "/tmp/external-backups", REMOTE_B
+    ]
 
     default_bcfg = {
         "dir": "/tmp/work-backups",
@@ -544,6 +568,130 @@ def test_concurrent_peers_idempotent_remote_delete_no_error_notification() -> No
         assert absence.get(stale_live) == "object not found", fake.absence_errors
 
 
+def test_backup_dir_publishes_and_mount_root_trash_scoped() -> None:
+    """backup.dir is a capped publication destination with dedup and scoped trash purge."""
+    with tempfile.TemporaryDirectory(prefix="fluid-dests-dir-") as td:
+        root = Path(td).resolve()
+        mount_root = root / "mnt" / "vol-a"
+        local_work = mount_root / "Backups" / "Fluid"
+        external = root / "external" / "backups"
+        unrelated_mount = root / "mnt" / "vol-b"
+        home_trash = root / "home" / "operator" / ".local" / "share" / "Trash"
+        conf = root / "rclone.conf"
+        conf.write_text("[remote-a]\ntype = drive\n[remote-b]\ntype = drive\n", encoding="utf-8")
+
+        names = (("alpha", "Alpha"), ("bravo", "Bravo"), ("charlie", "Charlie"))
+        subdirs = dict(names)
+        stacks = {
+            "order": [n for n, _ in names],
+            "stacks": {
+                n: {
+                    "placement": "single-writer",
+                    "backup": True,
+                    "backup_spec": {"method": "test-noop", "rclone_subdir": sub},
+                }
+                for n, sub in names
+            },
+        }
+        newest_stamp = "20261228_052626"
+        older_stamp = "20261227_000000"
+        expected = sorted(
+            _fname(n, stamp) for n, _ in names for stamp in (older_stamp, newest_stamp)
+        )
+
+        fake = FakeRclone()
+        for n, sub in names:
+            fake.add(f"{REMOTE_A}/{sub}/{_fname(n, newest_stamp)}")
+        for n in ("alpha", "bravo"):
+            fake.add(f"{REMOTE_B}/{subdirs[n]}/{_fname(n, older_stamp)}")
+        fake.add(f"{REMOTE_A}/Alpha/{_fname('alpha', '20251230_000000')}", trashed=True)
+        fake.add("remote-a:Misc/notes.pdf", trashed=True, size=300)
+
+        _write(external / "Charlie" / _fname("charlie", older_stamp))
+        # backup.dir starts with only two services' archives (not in destinations).
+        _write(local_work / _fname("alpha", older_stamp))
+        _write(local_work / _fname("bravo", older_stamp))
+
+        files = mount_root / ".Trash-1000" / "files"
+        info = mount_root / ".Trash-1000" / "info"
+        rclone_trash = mount_root / ".rclone-trash"
+        stale_names = [
+            f"{n}_202601{day:02d}_000000.tar.gz.gpg"
+            for n, _ in names
+            for day in range(12, 20)
+        ]
+        for idx, name in enumerate(stale_names):
+            _write(files / name, 200 + idx)
+            _write(info / f"{name}.trashinfo", 40)
+        _write(files / "notes.pdf", 300)
+        _write(info / "notes.pdf.trashinfo", 40)
+        _write(rclone_trash / _fname("alpha", "20251201_000000"))
+        _write(rclone_trash / "notes.txt", 100)
+
+        _write(home_trash / "files" / _fname("alpha", "20251230_000000"))
+        _write(home_trash / "info" / f"{_fname('alpha', '20251230_000000')}.trashinfo", 40)
+        _write(home_trash / "files" / "notes.pdf", 300)
+        other_files = unrelated_mount / ".Trash-1000" / "files"
+        other_info = unrelated_mount / ".Trash-1000" / "info"
+        _write(other_files / _fname("alpha", "20251230_000000"))
+        _write(other_info / f"{_fname('alpha', '20251230_000000')}.trashinfo", 40)
+        _write(other_files / "notes.pdf", 300)
+
+        bcfg = {
+            "enabled": True,
+            "interval_sec": 86400,
+            "keep": KEEP,
+            "dir": str(local_work),
+            "rclone": {"enabled": True, "config": str(conf), "remote": REMOTE_A},
+            "destinations": [REMOTE_A, REMOTE_B, str(external), str(local_work) + "/"],
+        }
+        cfg = {"backup": bcfg}
+        saved = (bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone)
+        bmod.load_all_stacks = lambda: stacks
+        bmod.load_jsonc = lambda path: cfg
+        bmod._rclone = fake
+        try:
+            with mock.patch.object(
+                bmod, "_mountinfo_mount_points", lambda *a, **k: [mount_root, unrelated_mount]
+            ), mock.patch("fluid.core.compose.compose_is_up", return_value=False), mock.patch.dict(
+                os.environ, {"FLUID_NO_NOTIFY": "1"}
+            ):
+                rc = bmod.run_backup("all")
+                declared = bmod.backup_destinations(bcfg)
+        finally:
+            bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone = saved
+
+        assert rc == 0
+        # backup.dir + 3 declared destinations, with normalized local dedup.
+        assert [d.kind for d in declared] == ["local", "remote", "remote", "local"]
+        assert [d.root for d in declared] == [
+            str(local_work), REMOTE_A, REMOTE_B, str(external)
+        ]
+        for remote in (REMOTE_A, REMOTE_B):
+            live = sorted(Path(p).name for p in fake.live if p.startswith(remote))
+            assert live == expected, (remote, live)
+        assert sorted(_live_files(external)) == expected
+        assert sorted(_live_files(local_work)) == expected
+        assert (
+            len(fake.live) + len(_live_files(external)) + len(_live_files(local_work))
+            == 4 * len(names) * KEEP
+        )
+        assert f"{REMOTE_A}/Alpha/{_fname('alpha', '20251230_000000')}" not in fake.trashed
+        assert "remote-a:Misc/notes.pdf" in fake.trashed
+        assert all(call[0] != "cleanup" for call in fake.calls)
+
+        # Mount-root trash of backup.dir's mount: backup prefixes gone, unrelated survives.
+        assert sorted(p.name for p in files.iterdir()) == ["notes.pdf"]
+        assert sorted(p.name for p in info.iterdir()) == ["notes.pdf.trashinfo"]
+        assert sorted(p.name for p in rclone_trash.iterdir()) == ["notes.txt"]
+        assert (home_trash / "files" / _fname("alpha", "20251230_000000")).is_file()
+        assert (home_trash / "info" / f"{_fname('alpha', '20251230_000000')}.trashinfo").is_file()
+        assert (home_trash / "files" / "notes.pdf").is_file()
+        assert (other_files / _fname("alpha", "20251230_000000")).is_file()
+        assert (other_info / f"{_fname('alpha', '20251230_000000')}.trashinfo").is_file()
+        assert (other_files / "notes.pdf").is_file()
+
+
 def main() -> int:
     tests = [
         test_three_destinations_seven_services_converge_via_backup_all,
@@ -551,6 +699,7 @@ def main() -> int:
         test_configured_remote_backup_dir_trash_purged,
         test_concurrent_peers_idempotent_remote_delete_no_error_notification,
         test_destination_config_defaults_and_validation,
+        test_backup_dir_publishes_and_mount_root_trash_scoped,
     ]
     for t in tests:
         t()

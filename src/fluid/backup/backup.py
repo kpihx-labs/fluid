@@ -109,10 +109,12 @@ def first_volume(names: list[str]) -> tuple[str, Path]:
 
 MIN_BACKUP_BYTES = 64  # Smaller compressed archives are empty dumps, not backups.
 
+MOUNTINFO_PATH = Path("/proc/self/mountinfo")
 TRASH_DIR_NAMES = frozenset({".Trash", ".rclone-trash"})
 TRASH_DIR_PREFIX = ".Trash-"
 TRASH_INFO_SUFFIX = ".trashinfo"
 STAMP_RE = re.compile(r"(?<!\d)(\d{8}_\d{6})(?!\d)")
+_MOUNTINFO_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _RCLONE_DEST_RE = re.compile(r"^([A-Za-z0-9_.-]+):")
 
 
@@ -194,6 +196,57 @@ def configured_trash_dirs(bcfg: dict) -> list[Path]:
     return [Path(expand(str(v))) for v in raw if str(v).strip()]
 
 
+def _mountinfo_mount_points(mountinfo: Path = MOUNTINFO_PATH) -> list[Path]:
+    """Absolute mount points from Linux mountinfo (5th field, octal-escaped)."""
+    try:
+        lines = mountinfo.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    points: list[Path] = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        decoded = _MOUNTINFO_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 8)), fields[4]
+        )
+        p = Path(decoded)
+        if p.is_absolute():
+            points.append(p)
+    return points
+
+
+def _mount_root(path: Path) -> Path:
+    """Mount root hosting `path`: deepest mountinfo match, else st_dev walk-up."""
+    target = path.resolve()
+    matches = [
+        mp
+        for mp in (p.resolve() for p in _mountinfo_mount_points())
+        if mp == target or mp in target.parents
+    ]
+    if matches:
+        return max(matches, key=lambda p: len(p.parts))
+
+    cur = target
+    while True:
+        try:
+            dev = cur.stat().st_dev
+            break
+        except OSError:
+            if cur == cur.parent:
+                return target
+            cur = cur.parent
+    root = cur
+    while root.parent != root:
+        try:
+            if root.parent.stat().st_dev != dev:
+                break
+        except OSError:
+            break
+        root = root.parent
+    return root
+
+
 def _local_trash_dirs(dest: Path, trash_dirs: tuple[Path, ...] | list[Path]) -> list[Path]:
     """Colocated trash dirs of this backup mount only (never general user trash)."""
     found: set[Path] = set()
@@ -213,6 +266,23 @@ def _local_trash_dirs(dest: Path, trash_dirs: tuple[Path, ...] | list[Path]) -> 
         try:
             for p in parent.iterdir():
                 if p.is_dir() and (p.name in TRASH_DIR_NAMES or p.name.startswith(TRASH_DIR_PREFIX)):
+                    found.add(p)
+        except OSError:
+            pass
+    # Mount-root trash dirs (e.g. FreeDesktop .Trash-<uid>/files at the root of
+    # the mount hosting dest), restricted to this declared destination's mount.
+    root = _mount_root(dest)
+    if root.is_dir():
+        try:
+            for p in root.iterdir():
+                if not p.is_dir():
+                    continue
+                if p.name.startswith(TRASH_DIR_PREFIX):
+                    for sub in ("files", "info"):
+                        child = p / sub
+                        if child.is_dir():
+                            found.add(child)
+                elif p.name in TRASH_DIR_NAMES:
                     found.add(p)
         except OSError:
             pass
@@ -366,22 +436,26 @@ def _delete_retention_item(it: RetentionItem, conf: str) -> None:
 
 
 def backup_destinations(bcfg: dict) -> list[BackupDestination]:
-    """Resolve declared backup destinations; default to backup.dir + rclone.remote.
+    """Resolve all backup destinations: backup.dir plus backup.destinations entries.
 
     Deployment-specific destinations live in fluid.jsonc (`backup.destinations`) only.
     An entry containing `remote:` is an rclone destination; otherwise a local path.
+    Local roots are normalized so equivalent paths deduplicate.
     """
     rc = bcfg.get("rclone") or {}
     conf = expand(rc.get("config") or "")
     raw = bcfg.get("destinations")
+    entries: list[str] = []
+    dir_val = str(bcfg.get("dir") or "")
+    if dir_val.strip():
+        entries.append(dir_val)
     if raw is None:
-        entries = [str(bcfg.get("dir") or "")]
         if rc.get("enabled") and rc.get("remote"):
             entries.append(str(rc["remote"]))
     else:
         if not isinstance(raw, (list, tuple)) or not raw:
             raise ValueError("backup.destinations must be a non-empty list")
-        entries = [str(v) for v in raw]
+        entries.extend(str(v) for v in raw)
     out: list[BackupDestination] = []
     seen: set[tuple[str, str]] = set()
     for entry in entries:
@@ -394,7 +468,7 @@ def backup_destinations(bcfg: dict) -> list[BackupDestination]:
                 continue
             dest = BackupDestination("remote", val.rstrip("/"), conf)
         else:
-            dest = BackupDestination("local", val.rstrip("/") or "/", "")
+            dest = BackupDestination("local", os.path.normpath(val) or "/", "")
         if (dest.kind, dest.root) not in seen:
             seen.add((dest.kind, dest.root))
             out.append(dest)
@@ -469,7 +543,7 @@ def enforce_destination_keep(
     )
     if destinations is None:
         destinations = backup_destinations(bcfg)
-        local_dest = BackupDestination("local", expand(str(dest)), "")
+        local_dest = BackupDestination("local", os.path.normpath(expand(str(dest))), "")
         if local_dest not in destinations:
             destinations = [local_dest, *destinations]
 
@@ -528,7 +602,7 @@ def rotate_keep(
         prefixes=[prefix],
         stacks={},
         scope="local",
-        destinations=[BackupDestination("local", str(dest), "")],
+        destinations=[BackupDestination("local", os.path.normpath(str(dest)), "")],
     )
 
 
@@ -597,7 +671,7 @@ def converge_backup_destinations(
         prefix_map = backup_prefix_map(stacks if stacks is not None else load_all_stacks())
     local_prefixes = _all_prefixes(prefix_map)
     declared = backup_destinations(bcfg)
-    local_dest = BackupDestination("local", expand(str(dest)), "")
+    local_dest = BackupDestination("local", os.path.normpath(expand(str(dest))), "")
     sources = list(declared)
     if local_dest not in sources:
         sources.append(local_dest)

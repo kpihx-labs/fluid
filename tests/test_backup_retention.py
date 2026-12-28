@@ -828,6 +828,113 @@ def test_purge_remote_trash_idempotent_on_absent_trashed_object() -> None:
     warn.assert_called_once()
 
 
+def test_mount_root_trash_scoped_purge() -> None:
+    """Purge only trash on the mount that hosts a declared local destination."""
+    base = time.time() - 86400
+    with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
+        root = Path(td).resolve()
+        mount_root = root / "mnt" / "vol-a"
+        dest = mount_root / "Backups" / "Fluid"
+        unrelated_mount = root / "mnt" / "vol-b"
+        home_trash = root / "home" / "operator" / ".local" / "share" / "Trash"
+        files = mount_root / ".Trash-1000" / "files"
+        info = mount_root / ".Trash-1000" / "info"
+        rclone_trash = mount_root / ".rclone-trash"
+
+        # Live copies of the declared prefixes: only svc exceeds keep=2.
+        for day in (1, 2, 3):
+            _write(dest / f"svc_202601{day:02d}_000000.tar.gz", 200, base + day)
+        _write(dest / "vzdump_20260101_000000.tar.gz", 200, base + 1)
+        _write(dest / "backup_20260101_000000.tar.gz", 200, base + 1)
+
+        # Multiple stale copies of each declared prefix at the mount root trash.
+        stale_names = [
+            *(f"svc_202601{day:02d}_000000.tar.gz" for day in range(12, 20)),
+            *(f"vzdump_202601{day:02d}_000000.tar.gz" for day in (12, 13, 14)),
+            *(f"backup_202601{day:02d}_000000.tar.gz" for day in (15, 16)),
+        ]
+        for idx, name in enumerate(stale_names):
+            _write(files / name, 200, base + idx)
+            _write(info / f"{name}.trashinfo", 40, base + idx)
+        _write(files / "notes.pdf", 300, base + 30)
+        _write(info / "notes.pdf.trashinfo", 40, base + 30)
+        _write(rclone_trash / "svc_20251231_000000.tar.gz", 200, base)
+        _write(rclone_trash / "notes.txt", 100, base)
+
+        # Simulated general user trash and trash of an unrelated mount.
+        _write(home_trash / "files" / "svc_20251230_000000.tar.gz", 200, base)
+        _write(home_trash / "info" / "svc_20251230_000000.tar.gz.trashinfo", 40, base)
+        _write(home_trash / "files" / "notes.pdf", 300, base)
+        other_files = unrelated_mount / ".Trash-1000" / "files"
+        other_info = unrelated_mount / ".Trash-1000" / "info"
+        _write(other_files / "svc_20251230_000000.tar.gz", 200, base)
+        _write(other_info / "svc_20251230_000000.tar.gz.trashinfo", 40, base)
+        _write(other_files / "notes.pdf", 300, base)
+        _write(unrelated_mount / ".rclone-trash" / "svc_20251230_000000.tar.gz", 200, base)
+
+        stacks = _union_stacks(("svc", "vzdump", "backup"))
+        bcfg = {"dir": str(dest), "keep": 2, "rclone": {"enabled": False}}
+        with mock.patch.object(
+            bmod, "_mountinfo_mount_points", lambda *a, **k: [mount_root, unrelated_mount]
+        ):
+            bmod.enforce_destination_keep(
+                bcfg,
+                dest,
+                2,
+                stacks=stacks,
+                scope="local",
+                destinations=[bmod.BackupDestination("local", str(dest), "")],
+            )
+
+        assert sorted(p.name for p in dest.glob("svc_*")) == [
+            "svc_20260102_000000.tar.gz",
+            "svc_20260103_000000.tar.gz",
+        ]
+        assert sorted(p.name for p in files.iterdir()) == ["notes.pdf"]
+        assert sorted(p.name for p in info.iterdir()) == ["notes.pdf.trashinfo"]
+        assert sorted(p.name for p in rclone_trash.iterdir()) == ["notes.txt"]
+        assert (home_trash / "files" / "svc_20251230_000000.tar.gz").is_file()
+        assert (home_trash / "info" / "svc_20251230_000000.tar.gz.trashinfo").is_file()
+        assert (home_trash / "files" / "notes.pdf").is_file()
+        assert (other_files / "svc_20251230_000000.tar.gz").is_file()
+        assert (other_info / "svc_20251230_000000.tar.gz.trashinfo").is_file()
+        assert (other_files / "notes.pdf").is_file()
+        assert (unrelated_mount / ".rclone-trash" / "svc_20251230_000000.tar.gz").is_file()
+
+
+def test_mount_root_resolution_and_local_trash_dirs() -> None:
+    """Longest simulated mount wins, st_dev fallback works, mount-root trash is discovered."""
+    with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
+        root = Path(td).resolve()
+        outer = root / "mnt"
+        inner = outer / "nested"
+        dest = inner / "Backups" / "Fluid"
+        files = inner / ".Trash-1000" / "files"
+        info = inner / ".Trash-1000" / "info"
+        rclone_trash = inner / ".rclone-trash"
+        for p in (dest, files, info, rclone_trash):
+            p.mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(
+            bmod, "_mountinfo_mount_points", lambda *a, **k: [root, outer, inner]
+        ):
+            assert bmod._mount_root(dest) == inner
+            assert bmod._mount_root(outer / "other") == outer
+            assert bmod._mount_root(root / "top") == root
+            got_dirs = bmod._local_trash_dirs(dest, [])
+        assert {files, info, rclone_trash} <= set(got_dirs)
+
+        with mock.patch.object(bmod, "_mountinfo_mount_points", lambda *a, **k: []):
+            got = bmod._mount_root(dest)
+        dev = os.stat(dest).st_dev
+        expected = dest
+        while expected.parent != expected and os.stat(expected.parent).st_dev == dev:
+            expected = expected.parent
+        assert got == expected
+        assert dest.is_relative_to(got)
+        assert os.stat(got).st_dev == dev
+
+
 def main() -> int:
     tests = [
         test_local_live_and_colocated_trash_union,
@@ -844,6 +951,8 @@ def main() -> int:
         test_remote_delete_idempotent_when_object_already_absent,
         test_remote_delete_still_fails_closed_on_real_errors,
         test_purge_remote_trash_idempotent_on_absent_trashed_object,
+        test_mount_root_trash_scoped_purge,
+        test_mount_root_resolution_and_local_trash_dirs,
         test_config_keep_is_two_everywhere,
     ]
     for t in tests:
