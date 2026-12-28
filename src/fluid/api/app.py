@@ -1609,12 +1609,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/peers":
             peers = []
             for name, meta in (STATE.infra.get("infras") or {}).items():
+                is_peer = bool(meta.get("peer", True))
                 peers.append(
                     {
                         "name": name,
                         "magicdns": meta.get("magicdns"),
                         "tailscale_ips": meta.get("tailscale_ips"),
-                        "base": STATE.peer_base(name),
+                        "os": meta.get("os", "linux"),
+                        "peer": is_peer,
+                        "role": "peer" if is_peer else "client",
+                        "note": meta.get("note", ""),
+                        "base": STATE.peer_base(name) if is_peer else None,
                         "self": name == STATE.identity,
                     }
                 )
@@ -1649,12 +1654,20 @@ class Handler(BaseHTTPRequestHandler):
             def _fetch_node(item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
                 name, meta = item
                 is_self = name == STATE.identity
+                is_peer = bool(meta.get("peer", True))
                 base_node: dict[str, Any] = {
                     "name": name,
                     "magicdns": meta.get("magicdns"),
                     "tailscale_ips": meta.get("tailscale_ips") or [],
+                    "os": meta.get("os", "linux"),
+                    "peer": is_peer,
+                    "role": "peer" if is_peer else "client",
+                    "note": meta.get("note", ""),
                     "self": is_self,
                 }
+                if not is_peer:
+                    base_node["reachable"] = False
+                    return base_node
                 if is_self:
                     base_node["reachable"] = True
                     base_node["metrics"] = collect_metrics(STATE.identity)

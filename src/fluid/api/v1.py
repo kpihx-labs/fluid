@@ -828,12 +828,20 @@ def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
         def _fetch(item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
             name, meta = item
             is_self = name == state.identity
+            is_peer = bool(meta.get("peer", True))
             node: dict[str, Any] = {
                 "name": name,
                 "magicdns": meta.get("magicdns"),
                 "tailscale_ips": meta.get("tailscale_ips") or [],
+                "os": meta.get("os", "linux"),
+                "peer": is_peer,
+                "role": "peer" if is_peer else "client",
+                "note": meta.get("note", ""),
                 "self": is_self,
             }
+            if not is_peer:
+                node["reachable"] = False
+                return node
             if is_self:
                 node["reachable"] = True
                 node["metrics"] = collect_metrics(state.identity)
