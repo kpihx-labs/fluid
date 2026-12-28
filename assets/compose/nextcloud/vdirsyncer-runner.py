@@ -45,7 +45,23 @@ def run_sync(retry_once: bool = False) -> dict:
                 text=True,
                 timeout=120,
             )
-            if proc.returncode != 0 and retry_once:
+            combined = proc.stdout + "\n" + proc.stderr
+            if proc.returncode != 0 and "Detected change in config file" in combined:
+                print("vdirsyncer: config changed; running auto-discover...", flush=True)
+                subprocess.run(
+                    [VDIRSYNCER_BIN, "discover"],
+                    input="y\n" * 10,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                proc = subprocess.run(
+                    [VDIRSYNCER_BIN, "sync"],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            elif proc.returncode != 0 and retry_once:
                 time.sleep(15)
                 proc = subprocess.run(
                     [VDIRSYNCER_BIN, "sync"],
