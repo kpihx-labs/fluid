@@ -81,14 +81,20 @@ class Database:
             conn.executescript(SCHEMA)
 
     def prune(self, days):
+        """Prune expired auth state always; prune history only for finite retention.
+
+        days <= 0 means unlimited retention: reports, events and queued commands are
+        never deleted by the retention sweep.
+        """
         now = time.time()
-        cutoff = now - days * 86400
         with self.connect(write=True) as conn:
-            conn.execute("DELETE FROM reports WHERE ts < ?", (cutoff,))
             conn.execute("DELETE FROM login_attempts WHERE until <= ?", (now,))
             conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
-            conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
-            conn.execute("DELETE FROM commands WHERE expires_at < ?", (cutoff,))
+            if days > 0:
+                cutoff = now - days * 86400
+                conn.execute("DELETE FROM reports WHERE ts < ?", (cutoff,))
+                conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+                conn.execute("DELETE FROM commands WHERE expires_at < ?", (cutoff,))
 
 
 def event(conn, action, target=None, detail=None):

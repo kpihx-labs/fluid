@@ -30,6 +30,7 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><strong>Find</strong></div>
       <div class="toolbar">
         <button id="fleet-toggle" aria-controls="fleet" aria-expanded="true">Devices</button>
+        <button id="history-open">History</button>
         <button id="manage-open">Manage</button>
         <button id="logout">Sign out</button>
       </div>
@@ -61,6 +62,67 @@
     </div>
 
     <aside id="detail" class="panel detail" aria-label="Device details" hidden></aside>
+
+    <aside id="history-panel" class="panel explorer" aria-label="History Explorer" hidden>
+      <div class="heading explorer-heading">
+        <div><h2>History Explorer</h2><small class="muted">Unified location trails &amp; playback</small></div>
+        <button id="history-close" aria-label="Close History Explorer">×</button>
+      </div>
+      <div class="explorer-layout">
+        <section class="explorer-controls" aria-label="History filters">
+          <div class="explorer-section">
+            <div class="label-row"><h3>Range</h3><small id="history-range-hint" class="muted"></small></div>
+            <div id="range-presets" class="chips" role="group" aria-label="Quick range presets"></div>
+            <div class="datetime-row">
+              <label>From<input id="history-from" type="datetime-local" step="1"></label>
+              <label>To<input id="history-to" type="datetime-local" step="1"></label>
+            </div>
+          </div>
+          <div class="explorer-section">
+            <div class="label-row">
+              <h3>Devices</h3>
+              <span class="actions">
+                <button id="history-all" class="chip-button">Select all</button>
+                <button id="history-none" class="chip-button">None</button>
+              </span>
+            </div>
+            <div id="history-devices" class="history-devices"></div>
+          </div>
+          <div class="explorer-section">
+            <div class="label-row"><h3>Sources</h3><small class="muted">All if none selected</small></div>
+            <div id="history-sources" class="chips" role="group" aria-label="Location source filters"></div>
+            <div class="datetime-row">
+              <label>Max accuracy (m)<input id="history-accuracy" type="number" min="0" step="any" placeholder="Any"></label>
+              <label class="check-field">Include no-fix<input id="history-no-fix" type="checkbox"></label>
+            </div>
+          </div>
+          <div class="explorer-actions">
+            <button id="history-load" class="primary">Load History</button>
+            <button id="history-clear">Clear Trail</button>
+          </div>
+          <div class="explorer-actions">
+            <span class="muted">Export</span>
+            <div id="history-exports" class="export-buttons" role="group" aria-label="Export history"></div>
+          </div>
+        </section>
+        <section class="explorer-results" aria-label="History map and playback">
+          <div id="history-stats" class="history-stats"></div>
+          <div class="history-map-wrap">
+            <div id="history-map" aria-label="History trail map"></div>
+            <div id="history-offline" class="offline" aria-label="Offline history grid"></div>
+          </div>
+          <div id="history-playback" class="playback-bar">
+            <button id="history-play" aria-label="Play history playback">▶ Play</button>
+            <select id="history-speed" aria-label="Playback speed">
+              <option value="1">1x</option><option value="5">5x</option><option value="20">20x</option>
+            </select>
+            <input id="history-scrubber" type="range" min="0" max="0" value="0" aria-label="History timeline">
+            <span id="history-readout" class="muted"></span>
+          </div>
+        </section>
+      </div>
+    </aside>
+
     <dialog id="manage" class="panel manage" aria-labelledby="manage-title">
       <div class="heading">
         <div><h2 id="manage-title">Manage</h2><small id="carrier-host" class="muted"></small></div>

@@ -13,9 +13,27 @@ const sources = {
 const protocolNames = {owntracks: 'OwnTracks', osmand: 'Traccar OsmAnd', fmdn: 'Google Find Hub', fmd: 'FindMyDevice'};
 const labels = {ring: 'Ring', locate_now: 'Locate now', lost_mode: 'Lost mode', lock_notice: 'Lock notice', cancel: 'Cancel'};
 const colors = {fresh: '#54e0aa', stale: '#f0bf6a', old: '#8b9db6'};
+const trailColors = [
+  '#73e5c7', '#f0bf6a', '#7cb7ff', '#ff8fa3', '#c39bff', '#9be870',
+  '#ff9f68', '#5ce1e6', '#f7d774', '#ff7ec9', '#8fa8ff', '#b4f07a',
+];
+const rangePresets = [
+  ['1h', 3600], ['6h', 21600], ['24h', 86400], ['7d', 604800],
+  ['30d', 2592000], ['90d', 7776000], ['all', null],
+];
+const historySourceChips = [
+  ['gps', 'GPS'], ['owntracks', 'OwnTracks'], ['osmand', 'OsmAnd'],
+  ['fmdn', 'Find Hub'], ['fmd', 'FMD'], ['beacondb', 'Wi-Fi'],
+  ['anchor', 'Anchor'], ['phone-witness,ble-witness', 'Witness'],
+  ['ip', 'IP'], ['derp', 'DERP'],
+];
 let csrf, fleet = [], selected, poll, noticeTimer, refreshing = false, sessionVersion = 0;
 let map, markers, trail, tiles, mapAttempt, tileCount = 0;
-let history = [], pointIndex = 0, selectionVersion = 0;
+const explorer = {
+  open: false, preset: '24h', devices: new Set(), sources: new Set(),
+  points: [], index: 0, playing: false, timer: null, loadVersion: 0,
+  map: null, tiles: null, trails: null, playbackLayer: null, offline: false,
+};
 let managementTab = 'devices', managementVersion = 0;
 let freshnessThresholds;
 
@@ -78,6 +96,9 @@ function signedOut() {
   $('management').replaceChildren();
   $('device-list').replaceChildren();
   closeDetail();
+  resetExplorer();
+  $('history-panel').hidden = true;
+  explorer.open = false;
   map?.remove();
   map = markers = trail = tiles = undefined;
   $('offline').replaceChildren();
@@ -111,6 +132,26 @@ function age(ts) {
 
 function date(ts) {
   return new Date(ts * 1000).toLocaleString();
+}
+
+function exactDate(ts) {
+  return new Date(ts * 1000).toLocaleString(undefined, {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+}
+
+function localInputValue(ts) {
+  const value = new Date(ts * 1000);
+  const pad = (number) => String(number).padStart(2, '0');
+  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}` +
+    `T${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`;
+}
+
+function inputEpoch(text) {
+  if (!text) return null;
+  const parsed = new Date(text);
+  return Number.isFinite(parsed.getTime()) ? parsed.getTime() / 1000 : null;
 }
 
 function durationLabel(seconds) {
@@ -182,6 +223,7 @@ async function refresh() {
     freshnessThresholds = meta.freshness_thresholds;
     $('carrier-host').textContent = `Carrier: ${meta.carrier_host}`;
     renderFleet();
+    if (explorer.open) renderExplorerDevices();
     if (selected && !fleet.some((device) => device.id === selected)) closeDetail();
     if (selected) {
       renderTelemetry();
@@ -214,6 +256,12 @@ function useOffline(reason) {
   $('map-status').textContent = reason;
   $('map-status').hidden = false;
   renderMarkers();
+  if (explorer.open) {
+    explorer.offline = true;
+    $('history-map').hidden = true;
+    $('history-offline').hidden = false;
+    renderHistoryMap(false);
+  }
 }
 
 function applyLayer() {
@@ -259,8 +307,8 @@ function applyLayer() {
   tiles.addTo(map);
   map.invalidateSize();
   renderMarkers();
-  renderTrail();
   fitDevices();
+  if (explorer.open) setupExplorerMap();
 }
 
 function position(node, lat, lon) {
@@ -291,7 +339,6 @@ function renderMarkers() {
       .bindTooltip(element('span', device.name))
       .on('click', () => selectDevice(device.id)).addTo(markers);
   }
-  if ($('map').hidden) renderTrail();
 }
 
 function fitDevices() {
@@ -401,12 +448,8 @@ async function refreshCommands() {
 }
 
 function closeDetail() {
-  selectionVersion++;
   selected = undefined;
-  history = [];
   trail?.clearLayers();
-  $('offline').querySelector('.trail-point')?.remove();
-  $('offline').querySelector('canvas')?.remove();
   $('detail').hidden = true;
   $('detail').replaceChildren();
   if (csrf) renderFleet();
@@ -472,11 +515,11 @@ function selectDevice(id) {
   const range = element('select');
   range.setAttribute('aria-label', 'History time range');
   options(range, [[24, '24 hours'], [168, '7 days'], [720, '30 days']]);
-  historyControls.append(button('History Trail', () => loadHistory(id, Number(range.value))), range);
-  range.addEventListener('change', () => loadHistory(id, Number(range.value)));
-  const playback = element('div');
-  playback.id = 'playback';
-  detail.append(header, telemetry, notes, directions, actions, commands, historyControls, playback);
+  historyControls.append(
+    button('History Trail', () => openHistory({deviceIds: [id], hours: Number(range.value)})),
+    range,
+  );
+  detail.append(header, telemetry, notes, directions, actions, commands, historyControls);
   detail.hidden = false;
   renderFleet();
   renderTelemetry();
@@ -489,80 +532,438 @@ function selectDevice(id) {
   refreshCommands().catch((error) => notify(error.message));
 }
 
-async function loadHistory(id, hours) {
-  const version = ++selectionVersion;
+function explorerColor(deviceId) {
+  const index = fleet.findIndex((device) => device.id === deviceId);
+  return trailColors[(index < 0 ? 0 : index) % trailColors.length];
+}
+
+function applyPreset(key) {
+  explorer.preset = key;
+  const preset = rangePresets.find(([name]) => name === key);
+  if (preset && preset[1] != null) {
+    const now = Math.floor(Date.now() / 1000);
+    $('history-to').value = localInputValue(now);
+    $('history-from').value = localInputValue(now - preset[1]);
+  } else {
+    $('history-from').value = '';
+    $('history-to').value = '';
+  }
+  renderPresetChips();
+}
+
+function renderPresetChips() {
+  for (const chip of $('range-presets').querySelectorAll('button')) {
+    chip.setAttribute('aria-pressed', String(chip.dataset.preset === explorer.preset));
+  }
+}
+
+function renderSourceChips() {
+  for (const chip of $('history-sources').querySelectorAll('button')) {
+    chip.setAttribute('aria-pressed', String(explorer.sources.has(chip.dataset.source)));
+  }
+}
+
+function setCustomRange() {
+  explorer.preset = 'custom';
+  renderPresetChips();
+}
+
+function initExplorerControls() {
+  $('range-presets').replaceChildren(...rangePresets.map(([key, label]) => {
+    const chip = button(label, () => applyPreset(key), 'chip-button');
+    chip.dataset.preset = key;
+    return chip;
+  }));
+  $('history-sources').replaceChildren(...historySourceChips.map(([value, label]) => {
+    const chip = button(label, () => {
+      if (explorer.sources.has(value)) explorer.sources.delete(value);
+      else explorer.sources.add(value);
+      renderSourceChips();
+    }, 'chip-button');
+    chip.dataset.source = value;
+    return chip;
+  }));
+  $('history-exports').replaceChildren(...['gpx', 'geojson', 'csv', 'json'].map((format) =>
+    button(format.toUpperCase(), () => exportHistory(format), 'chip-button')));
+  $('history-from').addEventListener('change', setCustomRange);
+  $('history-to').addEventListener('change', setCustomRange);
+  $('history-load').addEventListener('click', loadExplorerHistory);
+  $('history-clear').addEventListener('click', clearHistoryTrail);
+  $('history-all').addEventListener('click', () => {
+    explorer.devices = new Set(fleet.map((device) => device.id));
+    renderExplorerDevices();
+  });
+  $('history-none').addEventListener('click', () => {
+    explorer.devices.clear();
+    renderExplorerDevices();
+  });
+  $('history-play').addEventListener('click', togglePlayback);
+  $('history-scrubber').addEventListener('input', () => {
+    stopPlayback();
+    explorer.index = Number($('history-scrubber').value);
+    renderPlaybackHead();
+  });
+  $('history-speed').addEventListener('change', () => { if (explorer.playing) schedulePlayback(); });
+  $('history-open').addEventListener('click', () => openHistory());
+  $('history-close').addEventListener('click', closeHistory);
+  applyPreset('24h');
+}
+
+function renderExplorerDevices() {
+  const known = new Set(fleet.map((device) => device.id));
+  explorer.devices = new Set([...explorer.devices].filter((id) => known.has(id)));
+  const list = $('history-devices');
+  list.replaceChildren(...fleet.map((device) => {
+    const option = element('label', '', 'history-device-option');
+    const input = element('input');
+    input.type = 'checkbox';
+    input.value = device.id;
+    input.checked = explorer.devices.has(device.id);
+    input.addEventListener('change', () => {
+      if (input.checked) explorer.devices.add(device.id);
+      else explorer.devices.delete(device.id);
+    });
+    const swatch = element('span', '', 'trail-swatch');
+    swatch.style.background = explorerColor(device.id);
+    option.append(input, swatch, element('span', device.name));
+    return option;
+  }));
+  if (!fleet.length) list.append(element('p', 'No devices enrolled yet.', 'muted'));
+}
+
+function historyParams(forExport = false, format = null) {
+  const params = new URLSearchParams();
+  const from = inputEpoch($('history-from').value);
+  const to = inputEpoch($('history-to').value);
+  if (from != null) params.set('from_ts', String(from));
+  if (to != null) params.set('to_ts', String(to));
+  if (explorer.devices.size) params.set('device_ids', [...explorer.devices].join(','));
+  const selectedSources = [...explorer.sources].flatMap((item) => item.split(','));
+  if (selectedSources.length) params.set('sources', selectedSources.join(','));
+  const accuracy = $('history-accuracy').value.trim();
+  if (accuracy !== '') params.set('max_accuracy_m', accuracy);
+  if ($('history-no-fix').checked) params.set('include_no_fix', 'true');
+  if (forExport) {
+    params.set('format', format);
+    params.set('raw', 'true');
+  } else params.set('max_points', '5000');
+  return params;
+}
+
+async function openHistory(options = {}) {
+  closeDetail();
+  $('history-panel').hidden = false;
+  explorer.open = true;
+  if (!explorer.initialized) {
+    explorer.initialized = true;
+    explorer.devices = new Set(fleet.map((device) => device.id));
+  }
+  if (options.deviceIds) explorer.devices = new Set(options.deviceIds);
+  if (options.hours) {
+    const key = rangePresets.find(([, seconds]) => seconds === options.hours * 3600)?.[0];
+    applyPreset(key || '24h');
+  } else if (!$('history-from').value) applyPreset('24h');
+  renderExplorerDevices();
+  renderSourceChips();
+  setupExplorerMap();
+  if (matchMedia('(max-width: 700px)').matches) toggleFleet(false);
+  if (options.autoload !== false) await loadExplorerHistory();
+}
+
+function closeHistory() {
+  explorer.open = false;
+  stopPlayback();
+  $('history-panel').hidden = true;
+}
+
+function resetExplorer() {
+  stopPlayback();
+  clearHistoryTrail();
+  explorer.devices.clear();
+  explorer.sources.clear();
+  explorer.initialized = false;
+}
+
+function clearHistoryTrail() {
+  stopPlayback();
+  explorer.points = [];
+  explorer.index = 0;
+  explorer.trails?.clearLayers();
+  explorer.playbackLayer?.clearLayers();
+  $('history-offline').replaceChildren();
+  $('history-stats').replaceChildren();
+  const scrubber = $('history-scrubber');
+  scrubber.max = '0';
+  scrubber.value = '0';
+  scrubber.disabled = true;
+  $('history-play').disabled = true;
+  $('history-readout').textContent = '';
+}
+
+function setupExplorerMap() {
+  const offline = $('layer').value === 'offline' || !window.L;
+  explorer.offline = offline;
+  $('history-map').hidden = offline;
+  $('history-offline').hidden = !offline;
+  if (offline) { renderHistoryMap(false); return; }
+  $('history-map').classList.toggle('map-dark-tiles', $('layer').value === 'dark');
+  if (!explorer.map) {
+    explorer.map = L.map('history-map', {zoomControl: false, worldCopyJump: true}).setView([25, 0], 2);
+    L.control.zoom({position: 'topright'}).addTo(explorer.map);
+    explorer.trails = L.layerGroup().addTo(explorer.map);
+    explorer.playbackLayer = L.layerGroup().addTo(explorer.map);
+  }
+  if (explorer.tiles && explorer.tileLayerKey === $('layer').value) {
+    explorer.map.invalidateSize();
+    renderHistoryMap(false);
+    return;
+  }
+  const [url, attribution] = tileLayers[$('layer').value];
+  if (explorer.tiles) explorer.map.removeLayer(explorer.tiles);
+  explorer.tiles = L.tileLayer(url, {
+    attribution, maxZoom: $('layer').value === 'satellite' ? 18 : 19,
+  });
+  explorer.tileLayerKey = $('layer').value;
+  explorer.tiles.addTo(explorer.map);
+  explorer.map.invalidateSize();
+  renderHistoryMap(false);
+}
+
+async function loadExplorerHistory() {
+  const version = ++explorer.loadVersion;
+  stopPlayback();
   try {
-    const result = await api(`devices/${id}/history?hours=${hours}`);
-    if (selected !== id || version !== selectionVersion) return;
-    history = result;
-    pointIndex = Math.max(0, history.length - 1);
-    const playback = $('playback');
-    playback.replaceChildren();
-    if (!history.length) playback.append(element('p', 'No fixes in this range.', 'muted'));
-    else {
-      const input = element('input');
-      input.type = 'range';
-      input.setAttribute('aria-label', 'History playback');
-      input.min = 0;
-      input.max = history.length - 1;
-      input.value = pointIndex;
-      const stamp = element('p');
-      stamp.id = 'history-position';
-      playback.append(input, stamp);
-      input.addEventListener('input', () => {
-        pointIndex = Number(input.value);
-        renderTrail();
-      });
+    const payload = await api('history?' + historyParams());
+    if (!csrf || version !== explorer.loadVersion || !explorer.open) return;
+    const points = [];
+    for (const device of payload.devices) {
+      const color = explorerColor(device.id);
+      for (const point of device.points) {
+        if (point.lat == null || point.lon == null) continue;
+        points.push({...point, device_id: device.id, device_name: device.name, color});
+      }
     }
-    renderTrail(true);
+    points.sort((first, second) => first.ts - second.ts);
+    explorer.points = points;
+    explorer.index = Math.max(0, points.length - 1);
+    renderHistoryStats(payload);
+    setupExplorerMap();
+    renderHistoryMap(true);
+    renderPlaybackControls();
   } catch (error) { notify(error.message); }
 }
 
-function renderTrail(fit = false) {
-  trail?.clearLayers();
-  $('offline').querySelector('.trail-point')?.remove();
-  $('offline').querySelector('canvas')?.remove();
-  if (!history.length) return;
-  const point = history[pointIndex];
-  $('history-position').textContent = `${date(point.ts)} · ${sources[point.source]} · ${point.lat.toFixed(5)}, ${point.lon.toFixed(5)}`;
-  if (!map || $('map').hidden) {
+function renderHistoryStats(payload) {
+  const bar = $('history-stats');
+  const first = payload.from_ts ?? payload.devices.find((device) => device.first_ts != null)?.first_ts;
+  const last = payload.to_ts ?? [...payload.devices].reverse().find((device) => device.last_ts != null)?.last_ts;
+  const distance = payload.devices.reduce((sum, device) => sum + device.distance_km, 0);
+  const summary = element('div', '', 'stats-summary');
+  summary.append(
+    element('span', `${payload.total_points} fixes`),
+    element('span', `${distance.toFixed(2)} km`),
+    element('span', first != null && last != null ? `${exactDate(first)} → ${exactDate(last)}` : 'No time span'),
+  );
+  const breakdown = element('div', '', 'stats-devices');
+  for (const device of payload.devices) {
+    const item = element('span', '', 'stats-device');
+    const swatch = element('span', '', 'trail-swatch');
+    swatch.style.background = explorerColor(device.id);
+    const sourceSummary = Object.entries(device.sources).map(([name, count]) => `${name}:${count}`).join(', ');
+    item.append(swatch, element('strong', device.name), element('small',
+      `${device.count}${device.raw_count !== device.count ? ` / ${device.raw_count} raw` : ''} fixes · ` +
+      `${device.distance_km.toFixed(2)} km · ${sourceSummary}`));
+    breakdown.append(item);
+  }
+  bar.replaceChildren(summary, breakdown);
+  if (!payload.total_points) bar.append(element('p', 'No fixes match the active filters.', 'muted'));
+}
+
+function groupHistoryByDevice() {
+  const groups = new Map();
+  for (const point of explorer.points) {
+    if (!groups.has(point.device_id)) groups.set(point.device_id, {color: point.color, points: []});
+    groups.get(point.device_id).points.push(point);
+  }
+  return [...groups.values()];
+}
+
+function pointPopup(point) {
+  const box = element('div', '', 'point-popup');
+  box.append(element('strong', point.device_name));
+  const details = element('dl');
+  for (const [label, value] of [
+    ['Time', exactDate(point.ts)],
+    ['Source', sources[point.source] || point.source || '—'],
+    ['Accuracy', point.accuracy_m == null ? '—' : `± ${point.accuracy_m} m`],
+    ['Battery', point.battery == null ? '—' : `${point.battery}%`],
+    ['Coordinates', `${point.lat.toFixed(6)}, ${point.lon.toFixed(6)}`],
+  ]) details.append(element('dt', label), element('dd', value));
+  box.append(details);
+  const links = element('div', '', 'actions');
+  for (const [label, href] of [
+    ['OSM', `https://www.openstreetmap.org/?mlat=${point.lat}&mlon=${point.lon}#map=15/${point.lat}/${point.lon}`],
+    ['Google Maps', `https://www.google.com/maps?q=${point.lat},${point.lon}`],
+  ]) {
+    const link = element('a', label, 'link-button');
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    links.append(link);
+  }
+  box.append(links);
+  return box;
+}
+
+function renderHistoryMap(fit = false) {
+  explorer.trails?.clearLayers();
+  $('history-offline').replaceChildren();
+  if (!explorer.points.length) return;
+  if (explorer.offline || !explorer.map) {
     const canvas = element('canvas', '', 'offline-trail');
     canvas.setAttribute('aria-hidden', 'true');
-    canvas.width = $('offline').clientWidth;
-    canvas.height = $('offline').clientHeight;
+    canvas.width = $('history-offline').clientWidth || 600;
+    canvas.height = $('history-offline').clientHeight || 400;
     const context = canvas.getContext('2d');
-    context.strokeStyle = '#a5bcec';
     context.lineWidth = 2;
-    context.beginPath();
-    for (let index = 0; index < history.length; index++) {
-      const {lat, lon} = history[index];
-      const x = (lon + 180) * canvas.width / 360;
-      const y = (90 - lat) * canvas.height / 180;
-      if (index && Math.abs(history[index - 1].lon - lon) < 180) context.lineTo(x, y);
-      else context.moveTo(x, y);
+    for (const group of groupHistoryByDevice()) {
+      context.strokeStyle = group.color;
+      context.beginPath();
+      group.points.forEach((point, index) => {
+        const x = (point.lon + 180) * canvas.width / 360;
+        const y = (90 - point.lat) * canvas.height / 180;
+        if (index && Math.abs(group.points[index - 1].lon - point.lon) < 180) context.lineTo(x, y);
+        else context.moveTo(x, y);
+      });
+      context.stroke();
     }
-    context.stroke();
-    const marker = element('span', '◆', 'offline-marker trail-point');
-    position(marker, point.lat, point.lon);
-    $('offline').prepend(canvas);
-    $('offline').append(marker);
+    $('history-offline').append(canvas);
+    renderPlaybackHead();
     return;
   }
-  const coords = [];
-  for (const item of history) {
-    const previousLon = coords.at(-1)?.[1] ?? item.lon;
-    const lon = item.lon + 360 * Math.round((previousLon - item.lon) / 360);
-    coords.push([item.lat, lon]);
+  const bounds = [];
+  for (const group of groupHistoryByDevice()) {
+    const coords = [];
+    for (const point of group.points) {
+      const previousLon = coords.at(-1)?.[1] ?? point.lon;
+      const lon = point.lon + 360 * Math.round((previousLon - point.lon) / 360);
+      coords.push([point.lat, lon, point]);
+    }
+    if (coords.length >= 2) {
+      L.polyline(coords.map(([lat, lon]) => [lat, lon]), {
+        color: group.color, weight: 3, opacity: .85,
+      }).addTo(explorer.trails);
+    }
+    coords.forEach(([lat, lon, point], index) => {
+      const endpoint = index === 0 || index === coords.length - 1;
+      const marker = L.circleMarker([lat, lon], {
+        radius: endpoint ? 6 : 3.5, color: group.color,
+        fillColor: endpoint ? '#edf4ff' : group.color,
+        fillOpacity: endpoint ? 1 : .75, weight: 2,
+      }).addTo(explorer.trails);
+      marker.bindPopup(pointPopup(point));
+      marker.bindTooltip(`${point.device_name} · ${exactDate(point.ts)}`);
+    });
+    bounds.push(...coords.map(([lat, lon]) => [lat, lon]));
   }
-  const poly = L.polyline(coords, {color: '#a5bcec', weight: 3, opacity: .8}).addTo(trail);
-  L.circleMarker(coords[pointIndex], {radius: 7, color: '#edf4ff', fillOpacity: .8}).addTo(trail);
-  if (fit) map.fitBounds(poly.getBounds(), {padding: [60, 60], maxZoom: 15});
+  if (fit && bounds.length) explorer.map.fitBounds(bounds, {padding: [45, 45], maxZoom: 16});
+  renderPlaybackHead();
+}
+
+function renderPlaybackControls() {
+  const scrubber = $('history-scrubber');
+  scrubber.min = '0';
+  scrubber.max = String(Math.max(0, explorer.points.length - 1));
+  scrubber.disabled = !explorer.points.length;
+  $('history-play').disabled = !explorer.points.length;
+  renderPlaybackHead();
+}
+
+function renderPlaybackHead() {
+  const point = explorer.points[explorer.index];
+  $('history-scrubber').value = String(explorer.index);
+  explorer.playbackLayer?.clearLayers();
+  $('history-offline').querySelector('.trail-point')?.remove();
+  if (!point) { $('history-readout').textContent = ''; return; }
+  $('history-readout').textContent =
+    `${exactDate(point.ts)} · ${point.device_name} · ${point.lat.toFixed(5)}, ${point.lon.toFixed(5)}`;
+  if (explorer.offline || !explorer.map) {
+    const marker = element('span', '◆', 'offline-marker trail-point');
+    marker.style.color = point.color;
+    position(marker, point.lat, point.lon);
+    $('history-offline').append(marker);
+    return;
+  }
+  const coords = [point.lat, point.lon];
+  if (point.accuracy_m > 0) {
+    L.circle(coords, {
+      radius: Math.min(point.accuracy_m, 2000000), color: point.color,
+      weight: 1, fillOpacity: .12, interactive: false,
+    }).addTo(explorer.playbackLayer);
+  }
+  L.circleMarker(coords, {
+    radius: 8, color: '#edf4ff', fillColor: point.color, fillOpacity: 1, weight: 2,
+  }).addTo(explorer.playbackLayer);
+}
+
+function togglePlayback() {
+  if (!explorer.points.length) return;
+  if (explorer.playing) { stopPlayback(); return; }
+  if (explorer.index >= explorer.points.length - 1) explorer.index = 0;
+  explorer.playing = true;
+  $('history-play').textContent = '❚❚ Pause';
+  schedulePlayback();
+}
+
+function schedulePlayback() {
+  clearTimeout(explorer.timer);
+  const speed = Number($('history-speed').value) || 1;
+  explorer.timer = setTimeout(() => {
+    if (!explorer.playing || !explorer.open || !explorer.points.length) return;
+    explorer.index = (explorer.index + 1) % explorer.points.length;
+    renderPlaybackHead();
+    schedulePlayback();
+  }, Math.max(20, 500 / speed));
+}
+
+function stopPlayback() {
+  explorer.playing = false;
+  clearTimeout(explorer.timer);
+  explorer.timer = null;
+  $('history-play').textContent = '▶ Play';
+}
+
+async function exportHistory(format) {
+  try {
+    const response = await fetch('/api/admin/history/export?' + historyParams(true, format), {
+      cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(60000),
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      if (response.status === 401) signedOut();
+      throw new Error(detail.detail || 'Export failed');
+    }
+    const blob = await response.blob();
+    const named = /filename="?([^";]+)"?/.exec(response.headers.get('Content-Disposition') || '');
+    const url = URL.createObjectURL(blob);
+    const link = element('a');
+    link.href = url;
+    link.download = named ? named[1] : `find-history.${format}`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify(`Exported ${format.toUpperCase()}`);
+  } catch (error) { notify(error.message); }
 }
 
 function toggleFleet(open = $('fleet').hidden) {
   $('fleet').hidden = !open;
   $('fleet-toggle').setAttribute('aria-expanded', String(open));
-  if (open && matchMedia('(max-width: 700px)').matches) closeDetail();
+  if (open && matchMedia('(max-width: 700px)').matches) {
+    closeDetail();
+    closeHistory();
+  }
 }
 
 function field(label, name, config = {}) {
@@ -862,5 +1263,6 @@ options($('source'), [['', 'All sources'], ...Object.entries(sources), ['none', 
 for (const id of ['search', 'category', 'source']) $(id).addEventListener('input', renderFleet);
 const leafletCss = $('leaflet-css');
 leafletCss.media = 'all';
-window.addEventListener('resize', () => { if ($('map').hidden && history.length) renderTrail(); });
+window.addEventListener('resize', () => { if (explorer.open) renderHistoryMap(false); });
+initExplorerControls();
 api('session').then(signedIn).catch(() => { $('login').hidden = false; });

@@ -20,7 +20,7 @@ class Settings(BaseModel):
     beacondb_timeout_s: float = Field(gt=0, le=5)
     mmdb_path: str
     derp_enabled: bool
-    history_days: int = Field(ge=30, le=3650)
+    history_days: int = Field(ge=0, le=3650)
     fmd_upstream: str = ""
     fmdn_upstream: str = ""
     fresh_max_seconds: int = Field(default=1200, gt=0)

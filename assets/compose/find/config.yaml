@@ -8,7 +8,7 @@ beacondb_url: https://api.beacondb.net/v1/geolocate
 beacondb_timeout_s: 2
 mmdb_path: ""
 derp_enabled: true
-history_days: 90
+history_days: 365
 fresh_max_seconds: 1200
 stale_max_seconds: 7200
 carrier_host: ""

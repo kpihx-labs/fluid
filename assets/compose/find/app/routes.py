@@ -19,6 +19,9 @@ from starlette.concurrency import run_in_threadpool
 from app.auth import COOKIE, digest
 from app.db import event, row_json
 from app.geo import ble_fix, witness_fix
+from app.history import (
+    build_history, export_filename, parse_list, render_export, resolve_range,
+)
 from app.ingest import normalize, wire_data
 from app.models import Ack, Anchor, Command, Connector, Device, Report, Token, TokenLabel
 
@@ -213,7 +216,7 @@ def apply_report(request, db, hashed, channel, report, external=None, extra=None
     settings = request.app.state.settings
     now = time.time()
     ts = report.ts.timestamp() if report.ts is not None else now
-    if ts < now - settings.history_days * 86400:
+    if settings.history_days > 0 and ts < now - settings.history_days * 86400:
         raise HTTPException(422, "Report is older than the retention window")
     if report.public_ip is None:
         raw_ip = (
@@ -316,22 +319,84 @@ def register_routes(app, DB, Admin):
             event(conn, "device_deleted", device_id)
         return Response(status_code=204)
 
+    @app.get("/api/admin/history")
+    def history_explorer(
+        admin: Admin, db: DB,
+        from_ts: str | None = None, to_ts: str | None = None,
+        hours: Annotated[int | None, Query(ge=1)] = None,
+        device_ids: str | None = None, sources: str | None = None,
+        max_accuracy_m: Annotated[float | None, Query(ge=0)] = None,
+        include_no_fix: bool = False,
+        max_points: Annotated[int, Query(ge=0)] = 5000,
+    ):
+        """Unified multi-device history with exact second-level time bounds."""
+        start, end = resolve_range(from_ts, to_ts, hours)
+        with db.connect() as conn:
+            return build_history(
+                conn, device_ids=parse_list(device_ids), from_ts=start, to_ts=end,
+                sources=parse_list(sources), max_accuracy_m=max_accuracy_m,
+                include_no_fix=include_no_fix, max_points=max_points,
+            )
+
+    @app.get("/api/admin/history/export")
+    def history_export(
+        admin: Admin, db: DB,
+        format: Literal["gpx", "geojson", "csv", "json"] = "geojson",
+        raw: bool = True,
+        from_ts: str | None = None, to_ts: str | None = None,
+        hours: Annotated[int | None, Query(ge=1)] = None,
+        device_ids: str | None = None, sources: str | None = None,
+        max_accuracy_m: Annotated[float | None, Query(ge=0)] = None,
+        include_no_fix: bool = False,
+        max_points: Annotated[int | None, Query(ge=0)] = None,
+    ):
+        """Export filtered history as GPX 1.1, GeoJSON, CSV or JSON."""
+        start, end = resolve_range(from_ts, to_ts, hours)
+        selected = parse_list(device_ids)
+        limit = 0 if raw else (5000 if max_points is None else max_points)
+        with db.connect() as conn:
+            payload = build_history(
+                conn, device_ids=selected, from_ts=start, to_ts=end,
+                sources=parse_list(sources), max_accuracy_m=max_accuracy_m,
+                include_no_fix=include_no_fix, max_points=limit,
+            )
+        content, media_type = render_export(payload, format)
+        filename = export_filename(payload, format, selected)
+        return Response(
+            content=content, media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     @app.get("/api/admin/devices/{device_id}/history")
-    def history(device_id: str, admin: Admin, db: DB, hours: Annotated[int, Query(ge=1, le=720)] = 24):
-        cutoff = time.time() - hours * 3600
+    def history(
+        device_id: str, admin: Admin, db: DB,
+        hours: Annotated[int | None, Query(ge=1)] = None,
+        from_ts: str | None = None, to_ts: str | None = None,
+        sources: str | None = None,
+        max_accuracy_m: Annotated[float | None, Query(ge=0)] = None,
+        include_no_fix: bool = False,
+        max_points: Annotated[int, Query(ge=0)] = 5000,
+    ):
+        """Backward-compatible per-device list[dict] history with optional unified filters."""
+        legacy_only = (
+            from_ts is None and to_ts is None and sources is None
+            and max_accuracy_m is None and not include_no_fix and max_points == 5000
+        )
+        start, end = resolve_range(
+            from_ts, to_ts, hours if (from_ts is None and to_ts is None) else None
+        )
+        if legacy_only and start is None and end is None:
+            end = time.time()
+            start = end - 24 * 3600
         with db.connect() as conn:
             required(conn.execute("SELECT 1 FROM devices WHERE id=?", (device_id,)).fetchone())
-            # Uniformly sample very dense trails while keeping both endpoints.
-            rows = conn.execute(
-                """WITH points AS (
-                   SELECT id,ts,lat,lon,accuracy_m,source,attribution,
-                          row_number() OVER (ORDER BY ts,id) AS position, count(*) OVER () AS total
-                   FROM reports WHERE device_id=? AND ts>=? AND source IS NOT NULL
-                ) SELECT ts,lat,lon,accuracy_m,source,attribution FROM points
-                  WHERE (position-1) % max(1, (total+4998)/4999)=0 OR position=total
-                  ORDER BY ts,id""", (device_id, cutoff),
-            ).fetchall()
-        return [row_json(row, "attribution") for row in rows]
+            payload = build_history(
+                conn, device_ids=[device_id], from_ts=start, to_ts=end,
+                sources=parse_list(sources), max_accuracy_m=max_accuracy_m,
+                include_no_fix=include_no_fix, max_points=max_points,
+                legacy_source_only=legacy_only,
+            )
+        return payload["devices"][0]["points"] if payload["devices"] else []
 
     @app.get("/api/admin/connectors")
     def connectors(admin: Admin, db: DB):

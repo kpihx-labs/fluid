@@ -189,7 +189,7 @@ def test_native_history_dedup_validation_and_fix_age(factory):
         checkin(client, token, {"battery_pct": 71, "charging": True, "ssid": "recovery-lab"})
         for invalid in [{"lat": 10}, {"lat": 91, "lon": 0}, {"ts": time.time() + 300},
                         {"battery_pct": 101}, {"bssids": [{"mac": "invalid", "rssi": -50}]},
-                        {"ts": time.time() - 100 * 86400}]:
+                        {"ts": time.time() - 400 * 86400}]:
             checkin(client, token, invalid, 422)
         assert client.post("/api/v1/checkin", content=b" " * 65537, headers=bearer(token)).status_code == 413
         state = admin.state(device)
