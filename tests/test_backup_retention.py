@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 import subprocess
 import sys
 import tempfile
@@ -286,12 +287,14 @@ def test_integrity_gate_blocks_remote_and_local_rotation() -> None:
             bmod.METHODS,
             bmod.maybe_rclone,
             bmod.rotate_keep,
+            bmod.enforce_global_keep,
         )
         bmod.load_all_stacks = lambda: stacks
         bmod.load_jsonc = lambda path: cfg
         bmod.METHODS = {**saved[2], "test-tiny": fake_method}
         bmod.maybe_rclone = lambda *a, **k: calls.append("rclone")
         bmod.rotate_keep = lambda *a, **k: calls.append("rotation")
+        bmod.enforce_global_keep = lambda *a, **k: calls.append("rotation")
         try:
             with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}):
                 rc = bmod.run_backup("svc")
@@ -302,6 +305,7 @@ def test_integrity_gate_blocks_remote_and_local_rotation() -> None:
                 bmod.METHODS,
                 bmod.maybe_rclone,
                 bmod.rotate_keep,
+                bmod.enforce_global_keep,
             ) = saved
         assert rc == 1
         assert calls == [], calls
@@ -333,6 +337,390 @@ def test_config_keep_is_two_everywhere() -> None:
     assert '"keep": 3' not in ci
 
 
+def _union_stacks(names: tuple[str, ...] = ("svc",)) -> dict:
+    """Generic backupable stacks for global union retention tests."""
+    return {
+        "order": list(names),
+        "stacks": {
+            name: {
+                "placement": "single-writer",
+                "backup": True,
+                "backup_spec": {"method": "test-noop", "rclone_subdir": name},
+            }
+            for name in names
+        },
+    }
+
+
+def _union_bcfg(dest: Path, conf: Path, *, keep: int = 2, rclone_enabled: bool = True) -> dict:
+    return {
+        "enabled": True,
+        "interval_sec": 86400,
+        "keep": keep,
+        "dir": str(dest),
+        "rclone": {
+            "enabled": rclone_enabled,
+            "config": str(conf),
+            "remote": "remote-a:Backups",
+        },
+    }
+
+
+def _remote(subdir: str, name: str) -> str:
+    return f"remote-a:Backups/{subdir}/{name}"
+
+
+class _UnionRclone:
+    """Deterministic rclone double holding live + trashed copies by subdir."""
+
+    def __init__(
+        self,
+        live_by_subdir: dict[str, list[str]],
+        trashed_by_subdir: dict[str, list[str]] | None = None,
+        *,
+        remote: str = "remote-a:Backups",
+    ) -> None:
+        self.remote = remote.rstrip("/")
+        self.live = {k: list(v) for k, v in live_by_subdir.items()}
+        self.trashed = {k: list(v) for k, v in (trashed_by_subdir or {}).items()}
+        self.calls: list[list[str]] = []
+        self.deleted: list[str] = []
+
+    def remaining(self, prefix: str) -> list[str]:
+        return [
+            entry
+            for bucket in (self.live, self.trashed)
+            for entries in bucket.values()
+            for entry in entries
+            if Path(entry).name.startswith(f"{prefix}_")
+        ]
+
+    def _subdir_for(self, args: list[str]) -> str | None:
+        for arg in args:
+            target = str(arg).rstrip("/")
+            for subdir in self.live:
+                if target == f"{self.remote}/{subdir}" or target.endswith(f"/{subdir}"):
+                    return subdir
+        return None
+
+    def _trashed_subdir_for(self, args: list[str]) -> str | None:
+        if "--include" not in args:
+            return None
+        include = str(args[args.index("--include") + 1])
+        for subdir in self.trashed:
+            if include.endswith(f"/{subdir}/**") or include.endswith(f"{subdir}/**"):
+                return subdir
+        return None
+
+    @staticmethod
+    def _lsjson(entries: list[str], relative: bool) -> list[dict]:
+        out = []
+        for entry in entries:
+            path = entry.split(":", 1)[1].lstrip("/") if relative else Path(entry).name
+            mod = datetime.fromtimestamp(bmod._name_mtime(Path(entry).name), timezone.utc)
+            out.append(
+                {
+                    "Path": path,
+                    "Size": 200,
+                    "ModTime": mod.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            )
+        return out
+
+    def __call__(self, args: list[str], conf: str, *, capture: bool = True):
+        self.calls.append(list(args))
+        cmd = args[0]
+        if cmd == "lsf":
+            if "--drive-trashed-only" in args:
+                subdir = self._trashed_subdir_for(args)
+                entries = [e.split(":", 1)[1].lstrip("/") for e in self.trashed.get(subdir, [])] if subdir else []
+            else:
+                subdir = self._subdir_for(args)
+                entries = [Path(e).name for e in self.live.get(subdir, [])] if subdir else []
+            return subprocess.CompletedProcess(args, 0, "\n".join(entries) + ("\n" if entries else ""), "")
+        if cmd == "lsjson":
+            if "--drive-trashed-only" in args:
+                subdir = self._trashed_subdir_for(args)
+                data = self._lsjson(self.trashed.get(subdir, []) if subdir else [], True)
+            else:
+                subdir = self._subdir_for(args)
+                data = self._lsjson(self.live.get(subdir, []) if subdir else [], False)
+            return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+        if cmd in ("copy", "delete"):
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if cmd == "deletefile":
+            target = args[1].rstrip("/")
+            self.deleted.append(target)
+            for bucket in (self.live, self.trashed):
+                for subdir, entries in bucket.items():
+                    bucket[subdir] = [e for e in entries if e.rstrip("/") != target]
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 1, "", f"unexpected rclone {cmd}")
+
+
+def test_non_holder_union_caps_local_tiny_and_remote_without_new_backups() -> None:
+    base = time.time() - 86400
+    with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
+        root = Path(td)
+        dest = root / "mount" / "backups"
+        conf = root / "rclone.conf"
+        conf.write_text("[remote-a]\ntype = drive\n", encoding="utf-8")
+        general_trash = root / "Trash"
+        _write(general_trash / "files" / "db_20261210_000000.sql.gz", 200, base)
+        _write(general_trash / "info" / "db_20261210_000000.sql.gz.trashinfo", 40, base)
+
+        tiny_db = [f"db_202612{day:02d}_000000.sql.gz" for day in range(11, 17)]
+        for idx, name in enumerate(tiny_db):
+            _write(dest / name, 20, base + idx)
+        _write(dest / "app_20261220_182521.tar.gz", 204, base + 20)
+        _write(dest / "proxy_20261220_182521.tar.gz.gpg", 300, base + 21)
+        _write(dest / "notes.txt", 100, base + 30)
+        _write(dest / "other_20261220_182521.tar.gz", 250, base + 30)
+
+        live = {
+            "db": [
+                _remote("db", "db_20261219_000000.sql.gz"),
+                _remote("db", "db_20261220_000000.sql.gz"),
+                _remote("db", "db_20261221_000000.sql.gz"),
+            ],
+            "app": [
+                _remote("app", "app_20261225_000000.tar.gz"),
+                _remote("app", "app_20261226_000000.tar.gz"),
+            ],
+            "proxy": [
+                _remote("proxy", "proxy_20261225_000000.tar.gz.gpg"),
+                _remote("proxy", "proxy_20261226_000000.tar.gz.gpg"),
+            ],
+        }
+        fake = _UnionRclone(live)
+        stacks = _union_stacks(("db", "app", "proxy"))
+        cfg = {"backup": _union_bcfg(dest, conf)}
+        saved = (bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone)
+        bmod.load_all_stacks = lambda: stacks
+        bmod.load_jsonc = lambda path: cfg
+        bmod._rclone = fake
+        try:
+            with mock.patch("fluid.core.compose.compose_is_up", return_value=False), mock.patch.dict(
+                os.environ, {"FLUID_NO_NOTIFY": "1"}
+            ):
+                rc = bmod.run_backup("all")
+        finally:
+            bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone = saved
+
+        assert rc == 0
+        assert all(not (dest / name).exists() for name in tiny_db)
+        for prefix in ("db", "app", "proxy"):
+            local = [p.name for p in dest.glob(f"{prefix}_*")]
+            union = local + [Path(e).name for e in fake.remaining(prefix)]
+            assert len(union) <= 2, (prefix, union)
+        assert not (dest / "app_20261220_182521.tar.gz").exists()
+        assert not (dest / "proxy_20261220_182521.tar.gz.gpg").exists()
+        assert sorted(Path(e).name for e in fake.remaining("app")) == [
+            "app_20261225_000000.tar.gz",
+            "app_20261226_000000.tar.gz",
+        ]
+        assert sorted(Path(e).name for e in fake.remaining("proxy")) == [
+            "proxy_20261225_000000.tar.gz.gpg",
+            "proxy_20261226_000000.tar.gz.gpg",
+        ]
+        assert (dest / "notes.txt").is_file()
+        assert (dest / "other_20261220_182521.tar.gz").is_file()
+        assert (general_trash / "files" / "db_20261210_000000.sql.gz").is_file()
+        assert (general_trash / "info" / "db_20261210_000000.sql.gz.trashinfo").is_file()
+        assert fake.deleted == [_remote("db", "db_20261219_000000.sql.gz")]
+        assert all(call[0] != "cleanup" for call in fake.calls)
+        deletefile_calls = [c for c in fake.calls if c[0] == "deletefile"]
+        assert deletefile_calls
+        assert all("--drive-use-trash=false" in c for c in deletefile_calls)
+
+
+def test_global_union_three_to_two_by_timestamp() -> None:
+    base = time.time() - 86400
+    with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
+        root = Path(td)
+        conf = root / "rclone.conf"
+        conf.write_text("[remote-a]\ntype = drive\n", encoding="utf-8")
+        stacks = _union_stacks()
+        saved = bmod._rclone
+        try:
+            # Local copy oldest → local is pruned, two newer remote copies remain.
+            dest = root / "local-oldest"
+            _write(dest / "svc_20260101_000000.tar.gz", 200, base)
+            fake = _UnionRclone(
+                {"svc": [
+                    _remote("svc", "svc_20260102_000000.tar.gz"),
+                    _remote("svc", "svc_20260103_000000.tar.gz"),
+                ]}
+            )
+            bmod._rclone = fake
+            kept = bmod.enforce_global_keep(
+                _union_bcfg(dest, conf), dest, 2, stacks=stacks, prefixes=["svc"]
+            )
+            assert len(kept) == 2
+            assert not (dest / "svc_20260101_000000.tar.gz").exists()
+            assert sorted(Path(e).name for e in fake.remaining("svc")) == [
+                "svc_20260102_000000.tar.gz",
+                "svc_20260103_000000.tar.gz",
+            ]
+            assert fake.deleted == []
+
+            # Local copy newest → the oldest remote copy is pruned.
+            dest = root / "local-newest"
+            fresh = dest / "svc_20260105_000000.tar.gz"
+            _write(fresh, 200, base)
+            fake = _UnionRclone(
+                {"svc": [
+                    _remote("svc", "svc_20260101_000000.tar.gz"),
+                    _remote("svc", "svc_20260103_000000.tar.gz"),
+                ]}
+            )
+            bmod._rclone = fake
+            kept = bmod.enforce_global_keep(
+                _union_bcfg(dest, conf), dest, 2, stacks=stacks, prefixes=["svc"]
+            )
+            assert len(kept) == 2
+            assert fresh.is_file()
+            assert fake.deleted == [_remote("svc", "svc_20260101_000000.tar.gz")]
+            assert sorted(Path(e).name for e in fake.remaining("svc")) == [
+                "svc_20260103_000000.tar.gz",
+            ]
+            assert sorted(p.name for p in dest.glob("svc_*")) == ["svc_20260105_000000.tar.gz"]
+            deletefile_calls = [c for c in fake.calls if c[0] == "deletefile"]
+            assert len(deletefile_calls) == 1
+            assert "--drive-use-trash=false" in deletefile_calls[0]
+        finally:
+            bmod._rclone = saved
+
+
+def test_global_union_preserves_unrelated_and_general_trash() -> None:
+    base = time.time() - 86400
+    with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
+        root = Path(td)
+        dest = root / "backups"
+        conf = root / "rclone.conf"
+        conf.write_text("[remote-a]\ntype = drive\n", encoding="utf-8")
+        for day in (1, 2, 3):
+            _write(dest / f"svc_202601{day:02d}_000000.tar.gz", 200, base + day)
+        _write(dest / "other_20260101_000000.tar.gz", 250, base + 10)
+
+        colocated = dest / ".Trash-1000"
+        _write(colocated / "files" / "svc_20251231_000000.tar.gz", 200, base)
+        _write(colocated / "info" / "svc_20251231_000000.tar.gz.trashinfo", 40, base)
+        _write(colocated / "files" / "notes.pdf", 300, base + 10)
+        _write(colocated / "info" / "notes.pdf.trashinfo", 40, base + 10)
+
+        general = root / "Trash"
+        _write(general / "files" / "svc_20251230_000000.tar.gz", 200, base)
+        _write(general / "info" / "svc_20251230_000000.tar.gz.trashinfo", 40, base)
+
+        fake = _UnionRclone({})
+        saved = bmod._rclone
+        bmod._rclone = fake
+        try:
+            kept = bmod.enforce_global_keep(
+                _union_bcfg(dest, conf), dest, 2, stacks=_union_stacks(), prefixes=["svc"]
+            )
+        finally:
+            bmod._rclone = saved
+
+        assert len(kept) == 2
+        assert sorted(p.name for p in dest.glob("svc_*")) == [
+            "svc_20260102_000000.tar.gz",
+            "svc_20260103_000000.tar.gz",
+        ]
+        assert not (colocated / "files" / "svc_20251231_000000.tar.gz").exists()
+        assert not (colocated / "info" / "svc_20251231_000000.tar.gz.trashinfo").exists()
+        assert sorted(p.name for p in (colocated / "files").iterdir()) == ["notes.pdf"]
+        assert (colocated / "info" / "notes.pdf.trashinfo").is_file()
+        assert (dest / "other_20260101_000000.tar.gz").is_file()
+        assert (general / "files" / "svc_20251230_000000.tar.gz").is_file()
+        assert (general / "info" / "svc_20251230_000000.tar.gz.trashinfo").is_file()
+        assert all(call[0] != "cleanup" for call in fake.calls)
+
+
+def test_global_union_protected_name_never_deleted() -> None:
+    base = time.time() - 86400
+    with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
+        root = Path(td)
+        conf = root / "rclone.conf"
+        conf.write_text("[remote-a]\ntype = drive\n", encoding="utf-8")
+        stacks = _union_stacks()
+        fake = _UnionRclone({})
+        saved = bmod._rclone
+        bmod._rclone = fake
+        try:
+            fresh = "svc_20261228_000000.tar.gz"
+            dest = root / "valid"
+            _write(dest / fresh, 200, base + 28)
+            _write(dest / "svc_20261226_000000.tar.gz", 200, base + 26)
+            _write(dest / "svc_20261227_000000.tar.gz", 200, base + 27)
+            bmod.enforce_global_keep(
+                _union_bcfg(dest, conf), dest, 2,
+                protected_name=fresh, stacks=stacks, prefixes=["svc"],
+            )
+            assert (dest / fresh).is_file()
+            assert (dest / "svc_20261227_000000.tar.gz").is_file()
+            assert not (dest / "svc_20261226_000000.tar.gz").exists()
+
+            tiny_fresh = "svc_20261228_000000.tar.gz"
+            dest = root / "tiny"
+            _write(dest / tiny_fresh, 20, base + 28)
+            _write(dest / "svc_20261225_000000.tar.gz", 200, base + 25)
+            _write(dest / "svc_20261226_000000.tar.gz", 200, base + 26)
+            _write(dest / "svc_20261227_000000.tar.gz", 200, base + 27)
+            bmod.enforce_global_keep(
+                _union_bcfg(dest, conf), dest, 2,
+                protected_name=tiny_fresh, stacks=stacks, prefixes=["svc"],
+            )
+            assert (dest / tiny_fresh).is_file()
+            assert (dest / "svc_20261227_000000.tar.gz").is_file()
+            assert (dest / "svc_20261226_000000.tar.gz").is_file()
+            assert not (dest / "svc_20261225_000000.tar.gz").exists()
+        finally:
+            bmod._rclone = saved
+
+
+def test_remote_enumeration_failure_still_enforces_local() -> None:
+    base = time.time() - 86400
+    with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
+        root = Path(td)
+        dest = root / "backups"
+        conf = root / "rclone.conf"
+        conf.write_text("[remote-a]\ntype = drive\n", encoding="utf-8")
+        for day in (1, 2, 3):
+            _write(dest / f"svc_202601{day:02d}_000000.tar.gz", 200, base + day)
+
+        class FailingEnumRclone:
+            def __init__(self) -> None:
+                self.calls: list[list[str]] = []
+
+            def __call__(self, args: list[str], conf: str, *, capture: bool = True):
+                self.calls.append(list(args))
+                if args[0] in ("lsf", "lsjson"):
+                    return subprocess.CompletedProcess(args, 1, "", "simulated remote failure")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+        fake = FailingEnumRclone()
+        saved = bmod._rclone
+        bmod._rclone = fake
+        try:
+            kept = bmod.enforce_global_keep(
+                _union_bcfg(dest, conf), dest, 2, stacks=_union_stacks(), prefixes=["svc"]
+            )
+        finally:
+            bmod._rclone = saved
+
+        assert sorted(p.name for p in kept) == [
+            "svc_20260102_000000.tar.gz",
+            "svc_20260103_000000.tar.gz",
+        ]
+        assert sorted(p.name for p in dest.glob("svc_*")) == [
+            "svc_20260102_000000.tar.gz",
+            "svc_20260103_000000.tar.gz",
+        ]
+        assert any(c[0] in ("lsf", "lsjson") for c in fake.calls)
+
+
 def main() -> int:
     tests = [
         test_local_live_and_colocated_trash_union,
@@ -341,6 +729,11 @@ def main() -> int:
         test_remote_live_and_trashed_union_capped_at_two,
         test_remote_drops_tiny_preexisting_archive,
         test_integrity_gate_blocks_remote_and_local_rotation,
+        test_non_holder_union_caps_local_tiny_and_remote_without_new_backups,
+        test_global_union_three_to_two_by_timestamp,
+        test_global_union_preserves_unrelated_and_general_trash,
+        test_global_union_protected_name_never_deleted,
+        test_remote_enumeration_failure_still_enforces_local,
         test_config_keep_is_two_everywhere,
     ]
     for t in tests:
