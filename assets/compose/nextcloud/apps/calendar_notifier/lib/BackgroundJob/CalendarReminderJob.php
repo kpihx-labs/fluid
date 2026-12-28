@@ -61,7 +61,8 @@ class CalendarReminderJob extends TimedJob {
 		$qb = $this->db->getQueryBuilder();
 		$qb->select('id', 'calendarid', 'calendartype', 'uri', 'calendardata')
 			->from('calendarobjects')
-			->where($qb->expr()->lte('firstoccurence', $qb->createNamedParameter($windowEndTs)))
+			->where($qb->expr()->isNull('deleted_at'))
+			->andWhere($qb->expr()->lte('firstoccurence', $qb->createNamedParameter($windowEndTs)))
 			->andWhere($qb->expr()->gte('lastoccurence', $qb->createNamedParameter($windowStartTs)));
 
 		$result = $qb->executeQuery();

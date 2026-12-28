@@ -170,6 +170,7 @@ services:
       - GOOGLE_CALENDAR_CLIENT_SECRET=${GOOGLE_CALENDAR_CLIENT_SECRET:-}
     volumes:
       - ./vdirsyncer.conf:/etc/vdirsyncer/config:ro
+      - ./vdirsyncer-runner.py:/usr/local/bin/vdirsyncer-runner.py:ro
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}/vdirsyncer:/data
     networks:
       - proxy
@@ -186,25 +187,7 @@ services:
         if [ ! -x /data/venv/bin/vdirsyncer ]; then
           python3 -m venv /data/venv && /data/venv/bin/pip install --no-cache-dir "vdirsyncer[google]"
         fi
-        while true; do
-          attempt=0
-          until python3 -c "import urllib.request; r=urllib.request.urlopen('http://nextcloud/status.php', timeout=10); exit(0 if r.status==200 else 1)" 2>/dev/null; do
-            attempt=$$((attempt + 1))
-            if [ "$$attempt" -ge 6 ]; then
-              echo "vdirsyncer: nextcloud not ready after 6 checks; deferring cycle."
-              break
-            fi
-            sleep 10
-          done
-          if [ "$$attempt" -lt 6 ]; then
-            if ! /data/venv/bin/vdirsyncer sync; then
-              echo "vdirsyncer: sync failed; retrying once in 15s..."
-              sleep 15
-              /data/venv/bin/vdirsyncer sync || true
-            fi
-          fi
-          sleep 300
-        done
+        exec /data/venv/bin/python /usr/local/bin/vdirsyncer-runner.py
 
 networks:
   proxy:
