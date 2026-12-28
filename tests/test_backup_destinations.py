@@ -16,6 +16,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from fluid.backup import backup as bmod  # noqa: E402
+from fluid.core import notify as notify_mod  # noqa: E402
 from fluid.validate.assets import assert_backup_destinations  # noqa: E402
 
 SERVICES = (
@@ -408,11 +411,145 @@ def test_destination_config_defaults_and_validation() -> None:
     assert shipped["backup"]["interval_sec"] == 86400
 
 
+class _ConcurrentPeerRclone(FakeRclone):
+    """Shared remote where two peers enumerate a stale view and race on deletefile."""
+
+    def __init__(self, barrier_target: str) -> None:
+        super().__init__()
+        self.stale_live: dict[str, tuple[int, float]] = {}
+        self.stale_trashed: dict[str, tuple[int, float]] = {}
+        self.barrier_target = barrier_target
+        self.barrier = threading.Barrier(2, timeout=10)
+        self.lock = threading.Lock()
+        self.absence_errors: list[tuple[str, int, str]] = []
+
+    def freeze(self) -> None:
+        """Snapshot the view both peers enumerate before any delete happens."""
+        self.stale_live = dict(self.live)
+        self.stale_trashed = dict(self.trashed)
+
+    def _match(self, args: list[str], trashed: bool) -> dict[str, tuple[int, float]]:
+        """Enumeration never sees concurrent deletes (stale remote listing view)."""
+        target = str(args[1]).rstrip("/")
+        bucket = self.stale_trashed if trashed else self.stale_live
+        include = str(args[args.index("--include") + 1]) if "--include" in args else None
+        out: dict[str, tuple[int, float]] = {}
+        for path, meta in bucket.items():
+            if not path.startswith(target):
+                continue
+            if include is not None:
+                rel_no_slash = path.partition(":")[2].lstrip("/")
+                if not fnmatch.fnmatchcase(rel_no_slash, include.lstrip("/")):
+                    continue
+            key = path.partition(":")[2].lstrip("/") if trashed else Path(path).name
+            out[key] = meta
+        return out
+
+    def __call__(self, args: list[str], conf: str, *, capture: bool = True):
+        cmd = args[0]
+        if cmd == "deletefile":
+            target = str(args[1]).rstrip("/")
+            trashed = "--drive-trashed-only" in args
+            if target == self.barrier_target:
+                self.barrier.wait()
+            with self.lock:
+                bucket = self.trashed if trashed else self.live
+                if target not in bucket:
+                    stderr = "doesn't exist" if trashed else "object not found"
+                    self.absence_errors.append((target, 4, stderr))
+                    return subprocess.CompletedProcess(args, 4, "", stderr)
+                return super().__call__(args, conf, capture=capture)
+        return super().__call__(args, conf, capture=capture)
+
+
+def test_concurrent_peers_idempotent_remote_delete_no_error_notification() -> None:
+    """Two peers converging on the same stale remote object both succeed, no [FLUID · ERR]."""
+    with tempfile.TemporaryDirectory(prefix="fluid-dests-race-") as td:
+        root = Path(td)
+        conf = root / "rclone.conf"
+        conf.write_text("[remote-a]\ntype = drive\n", encoding="utf-8")
+        local_work = root / "backups"
+        names = [
+            _fname("svc", "20261226_000000"),
+            _fname("svc", "20261227_000000"),
+            _fname("svc", "20261228_000000"),
+        ]
+        for name in names[1:]:
+            _write(local_work / name)
+        stale_trashed = f"{REMOTE_A}/Svc/{_fname('svc', '20251230_000000')}"
+        stale_live = f"{REMOTE_A}/Svc/{names[0]}"
+
+        fake = _ConcurrentPeerRclone(stale_trashed)
+        for name in names:
+            fake.add(f"{REMOTE_A}/Svc/{name}")
+        fake.add(stale_trashed, trashed=True)
+        fake.add("remote-a:Misc/notes.pdf", trashed=True)
+        fake.freeze()
+
+        stacks = {
+            "order": ["svc"],
+            "stacks": {
+                "svc": {
+                    "placement": "single-writer",
+                    "backup": True,
+                    "backup_spec": {"method": "test-noop", "rclone_subdir": "Svc"},
+                }
+            },
+        }
+        cfg = {
+            "backup": {
+                "enabled": True,
+                "interval_sec": 86400,
+                "keep": KEEP,
+                "dir": str(local_work),
+                "rclone": {
+                    "enabled": True,
+                    "config": str(conf),
+                    "remote": REMOTE_A,
+                    "backup_dir": "remote-a:Trash/Backups",
+                },
+                "destinations": [REMOTE_A],
+            }
+        }
+        sent: list[str] = []
+
+        def spy_send_event(**kwargs) -> None:
+            html, _level = notify_mod.format_event(**kwargs)
+            sent.append(html)
+
+        saved = (bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone)
+        bmod.load_all_stacks = lambda: stacks
+        bmod.load_jsonc = lambda path: cfg
+        bmod._rclone = fake
+        try:
+            with mock.patch("fluid.core.compose.compose_is_up", return_value=False), mock.patch.object(
+                notify_mod, "send_event", side_effect=spy_send_event
+            ):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(lambda _: bmod.run_backup("all"), range(2)))
+        finally:
+            bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone = saved
+
+        assert results == [0, 0], results
+        assert sent == [], sent
+        assert not any("[FLUID · ERR]" in msg for msg in sent)
+        assert sorted(Path(p).name for p in fake.live) == sorted(names[1:]), fake.live
+        assert sorted(fake.trashed) == ["remote-a:Misc/notes.pdf"], fake.trashed
+        delete_calls = [c for c in fake.calls if c[0] == "deletefile"]
+        assert delete_calls
+        assert all("--drive-use-trash=false" in c for c in delete_calls)
+        assert all(call[0] != "cleanup" for call in fake.calls)
+        absence = {target: stderr for target, rc, stderr in fake.absence_errors if rc == 4}
+        assert absence.get(stale_trashed) == "doesn't exist", fake.absence_errors
+        assert absence.get(stale_live) == "object not found", fake.absence_errors
+
+
 def main() -> int:
     tests = [
         test_three_destinations_seven_services_converge_via_backup_all,
         test_post_archive_convergence_publishes_freshest_copy_everywhere,
         test_configured_remote_backup_dir_trash_purged,
+        test_concurrent_peers_idempotent_remote_delete_no_error_notification,
         test_destination_config_defaults_and_validation,
     ]
     for t in tests:

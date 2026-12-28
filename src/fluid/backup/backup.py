@@ -326,6 +326,22 @@ def _collect_remote_items(
     return items
 
 
+_RCLONE_ALREADY_ABSENT_RE = re.compile(
+    r"object not found|doesn'?t exist|not found", re.IGNORECASE
+)
+
+
+def _rclone_already_absent(r: subprocess.CompletedProcess[str]) -> bool:
+    """True when rclone rc=4 reports the target is already permanently absent.
+
+    Concurrent peers converging on the same declared destination can enumerate
+    the same stale object: the first deletes it, the second gets rc=4 with an
+    "object not found" / "doesn't exist" stderr. The desired end state (permanent
+    absence) already holds, matching local `Path.unlink(missing_ok=True)`.
+    """
+    return r.returncode == 4 and bool(_RCLONE_ALREADY_ABSENT_RE.search(r.stderr or ""))
+
+
 def _delete_retention_item(it: RetentionItem, conf: str) -> None:
     """Permanently delete one local or remote backup copy (never a global trash purge)."""
     target = it.ref
@@ -339,10 +355,14 @@ def _delete_retention_item(it: RetentionItem, conf: str) -> None:
     if it.trashed:
         args.append("--drive-trashed-only")
     r = _rclone(args, conf)
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"rclone permanent delete failed for {target} (rc={r.returncode}): {(r.stderr or '').strip()}"
-        )
+    if r.returncode == 0:
+        return
+    if _rclone_already_absent(r):
+        fluidlog.info("backup remote delete already-absent target=%s", target)
+        return
+    raise RuntimeError(
+        f"rclone permanent delete failed for {target} (rc={r.returncode}): {(r.stderr or '').strip()}"
+    )
 
 
 def backup_destinations(bcfg: dict) -> list[BackupDestination]:
@@ -762,10 +782,16 @@ def _purge_remote_trash(conf: str, scope_root: str, include: str) -> None:
         ["delete", scope_root, "--drive-trashed-only", "--drive-use-trash=false", "--include", include],
         conf,
     )
-    if r.returncode != 0:
-        msg = f"pre-upload remote trash purge failed (rc={r.returncode}, scope={include}): {(r.stderr or '').strip()}"
-        print(f"warn: {msg}", file=sys.stderr)
-        fluidlog.warning("backup %s", msg)
+    if r.returncode == 0:
+        return
+    if _rclone_already_absent(r):
+        fluidlog.info(
+            "backup remote delete already-absent target=%s scope=%s", scope_root, include
+        )
+        return
+    msg = f"pre-upload remote trash purge failed (rc={r.returncode}, scope={include}): {(r.stderr or '').strip()}"
+    print(f"warn: {msg}", file=sys.stderr)
+    fluidlog.warning("backup %s", msg)
 
 
 def maybe_rclone(archive: Path, bcfg: dict, subdir: str) -> None:

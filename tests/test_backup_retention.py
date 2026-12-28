@@ -8,6 +8,7 @@ used anywhere: deletion is always direct and scoped to one backup prefix.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from datetime import datetime, timezone
@@ -727,6 +728,106 @@ def test_remote_enumeration_failure_still_enforces_local() -> None:
         assert any(c[0] in ("lsf", "lsjson") for c in fake.calls)
 
 
+def test_remote_delete_idempotent_when_object_already_absent() -> None:
+    """rc=4 absence errors mean the desired permanent absence already holds."""
+    cases = (
+        (
+            "remote-a:Backups/Stacks/svc/svc_20251230_000000.tar.gz",
+            False,
+            "ERROR : failed to delete: object not found",
+        ),
+        (
+            "remote-a:Trash/Backups/svc/svc_20251230_000000.tar.gz",
+            True,
+            "ERROR : failed to delete: doesn't exist",
+        ),
+    )
+    for target, trashed, stderr in cases:
+        calls: list[list[str]] = []
+
+        def fake_rclone(args: list[str], conf: str, *, capture: bool = True):
+            calls.append(list(args))
+            return subprocess.CompletedProcess(args, 4, "", stderr)
+
+        saved = bmod._rclone
+        bmod._rclone = fake_rclone
+        try:
+            bmod._delete_retention_item(
+                bmod.RetentionItem(Path(target).name, 0.0, 200, trashed, target), "rclone.conf"
+            )
+        finally:
+            bmod._rclone = saved
+        assert len(calls) == 1, calls
+        assert calls[0][0] == "deletefile" and calls[0][1] == target
+        assert "--drive-use-trash=false" in calls[0]
+        assert ("--drive-trashed-only" in calls[0]) == trashed
+
+
+def test_remote_delete_still_fails_closed_on_real_errors() -> None:
+    """Only rc=4 absence messages are idempotent; every other rclone error propagates."""
+    target = "remote-a:Backups/Stacks/svc/svc_20251230_000000.tar.gz"
+    cases = (
+        (4, "permission denied: insufficient access"),
+        (1, "invalid_grant: token has been expired or revoked"),
+        (1, "object not found"),
+    )
+    for rc, stderr in cases:
+        def fake_rclone(args: list[str], conf: str, *, capture: bool = True):
+            return subprocess.CompletedProcess(args, rc, "", stderr)
+
+        saved = bmod._rclone
+        bmod._rclone = fake_rclone
+        try:
+            bmod._delete_retention_item(
+                bmod.RetentionItem(Path(target).name, 0.0, 200, False, target), "rclone.conf"
+            )
+        except RuntimeError as e:
+            assert f"rc={rc}" in str(e), str(e)
+            assert stderr in str(e), str(e)
+            assert target in str(e), str(e)
+        else:
+            raise AssertionError(f"delete silently ignored rc={rc}: {stderr}")
+        finally:
+            bmod._rclone = saved
+
+
+def test_purge_remote_trash_idempotent_on_absent_trashed_object() -> None:
+    """Scoped pre-upload trash purge tolerates rc=4 absence, warns on real errors."""
+    calls: list[list[str]] = []
+
+    def fake_rclone(args: list[str], conf: str, *, capture: bool = True):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 4, "", "ERROR: object not found")
+
+    saved = bmod._rclone
+    bmod._rclone = fake_rclone
+    try:
+        with mock.patch("sys.stderr", new=io.StringIO()) as err, mock.patch.object(
+            bmod.fluidlog, "warning"
+        ) as warn:
+            bmod._purge_remote_trash("rclone.conf", "remote-a:", "Backups/Stacks/svc/**")
+    finally:
+        bmod._rclone = saved
+    assert calls and calls[0][0] == "delete"
+    assert "--drive-trashed-only" in calls[0] and "--drive-use-trash=false" in calls[0]
+    assert err.getvalue() == ""
+    warn.assert_not_called()
+
+    def failing_rclone(args: list[str], conf: str, *, capture: bool = True):
+        return subprocess.CompletedProcess(args, 1, "", "invalid_grant")
+
+    bmod._rclone = failing_rclone
+    try:
+        with mock.patch("sys.stderr", new=io.StringIO()) as err, mock.patch.object(
+            bmod.fluidlog, "warning"
+        ) as warn:
+            bmod._purge_remote_trash("rclone.conf", "remote-a:", "Backups/Stacks/svc/**")
+    finally:
+        bmod._rclone = saved
+    assert "invalid_grant" in err.getvalue()
+    warn.assert_called_once()
+
+
 def main() -> int:
     tests = [
         test_local_live_and_colocated_trash_union,
@@ -740,6 +841,9 @@ def main() -> int:
         test_per_destination_preserves_unrelated_and_general_trash,
         test_protected_name_never_deleted,
         test_remote_enumeration_failure_still_enforces_local,
+        test_remote_delete_idempotent_when_object_already_absent,
+        test_remote_delete_still_fails_closed_on_real_errors,
+        test_purge_remote_trash_idempotent_on_absent_trashed_object,
         test_config_keep_is_two_everywhere,
     ]
     for t in tests:
