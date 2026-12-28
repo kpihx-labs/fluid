@@ -251,8 +251,9 @@ class GatewayState:
     async def get_upstream_client(self, name: str, url: str) -> httpx.AsyncClient:
         """Return (and lazily create) an HTTP client pinned to one upstream URL."""
         key = (name, url)
+        loop_id = id(asyncio.get_running_loop())
         client = self.http_clients.get(key)
-        if client is None:
+        if client is None or getattr(client, "_bound_loop_id", loop_id) != loop_id:
             cfg = self.backends.get(name)
             read = float((cfg or {}).get("timeout_sec") or self.settings["stream_timeout_sec"])
             client = httpx.AsyncClient(
@@ -261,6 +262,7 @@ class GatewayState:
                 timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
                 follow_redirects=False,
             )
+            client._bound_loop_id = loop_id  # type: ignore[attr-defined]
             self.http_clients[key] = client
         return client
 
@@ -395,13 +397,12 @@ class GatewayState:
         if host_header:
             headers["Host"] = host_header
         try:
-            async with httpx.AsyncClient(
-                base_url=url,
-                verify=cfg["verify_tls"],
+            client = await self.get_upstream_client(name, url)
+            resp = await client.get(
+                cfg.get("health_path") or "/health",
+                headers=headers,
                 timeout=httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0),
-                follow_redirects=False,
-            ) as client:
-                resp = await client.get(cfg.get("health_path") or "/health", headers=headers)
+            )
             # Strict: ONLY 2xx is healthy. 3xx/403/404/5xx are all DOWN.
             status = "up" if 200 <= resp.status_code < 300 else "down"
             err = "" if status == "up" else f"HTTP {resp.status_code}"
@@ -417,27 +418,27 @@ class GatewayState:
     async def probe_backends(self, force: bool = False) -> list[dict[str, Any]]:
         """Best-effort lightweight per-upstream reachability probes (URLs sanitized)."""
         now = time.monotonic()
-        results: list[dict[str, Any]] = []
-        for name in sorted(self.backends):
+        names = sorted(self.backends)
+
+        async def _one(name: str) -> dict[str, Any]:
             cfg = self.backend_config(name)
             assert cfg is not None
             urls = self.backend_urls(name)
             if not cfg["enabled"] or not urls:
                 entry = self._disabled_entry(name, urls, cfg.get("health_path", "/health"))
                 self.probe_cache[name] = (now, entry)
-                results.append(entry)
-                continue
+                return entry
             cached = self.probe_cache.get(name)
-            if not force and cached and now - cached[0] < 10.0:
-                results.append(cached[1])
-                continue
+            if not force and cached and now - cached[0] < 35.0:
+                return cached[1]
             probes = await asyncio.gather(*(self._probe_upstream(name, cfg, u) for u in urls))
             for url, probe in zip(urls, probes):
                 self.upstream_health[(name, url)] = probe
             entry = self._build_entry(name, cfg, urls)
             self.probe_cache[name] = (now, entry)
-            results.append(entry)
-        return results
+            return entry
+
+        return list(await asyncio.gather(*(_one(n) for n in names)))
 
     def inflight_list(self) -> list[dict[str, Any]]:
         return sorted(self.inflight.values(), key=lambda x: x.get("started_ts", ""))

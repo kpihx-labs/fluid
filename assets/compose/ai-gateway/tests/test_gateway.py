@@ -1497,3 +1497,27 @@ def test_token_rotate_and_logs_token_prefix_filter(gw):
     assert new_try.json()["services"] == ["openvino"]
 
 
+def test_touch_token_deduplication_preserves_exact_count(gw):
+    db = gw.db
+    user = db.create_user(name="touch-dedup-user")
+    tok = db.create_token(
+        user_id=user["id"],
+        label="dedup-key",
+        prefix="sk-ai-dedup0",
+        token_hash="hash-dedup-0001",
+        scopes=["*"],
+    )
+    # 1st touch flushes immediately (last_flush=0), next 4 buffer in RAM for 30s
+    for _ in range(5):
+        db.touch_token(tok["id"])
+    assert tok["id"] in db._pending_touches
+    assert db._pending_touches[tok["id"]][0] == 4
+    # Reading get_token/list_tokens flushes atomically and exposes exact count=5
+    fetched = db.get_token(tok["id"])
+    assert fetched is not None
+    assert fetched["request_count"] == 5
+    assert fetched["last_used_at"] is not None
+    assert tok["id"] not in db._pending_touches
+
+
+

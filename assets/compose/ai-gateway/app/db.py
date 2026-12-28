@@ -11,6 +11,8 @@ import json
 import os
 import re
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -402,6 +404,10 @@ class Database:
         self.path = str(path or os.getenv("AI_GATEWAY_DB_PATH", DEFAULT_DB_PATH))
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._touch_lock = threading.Lock()
+        self._pending_touches: dict[int, tuple[int, str]] = {}
+        self._last_touch_flush: dict[int, float] = {}
+        self.touch_flush_interval_sec = 30.0
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=5.0, check_same_thread=False)
@@ -651,6 +657,7 @@ class Database:
         return data
 
     def list_tokens(self) -> list[dict[str, Any]]:
+        self.flush_touches()
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT t.*, u.name AS user_name FROM tokens t "
@@ -659,6 +666,7 @@ class Database:
         return [self._token_dict(r) for r in rows]
 
     def get_token(self, token_id: int) -> dict[str, Any] | None:
+        self.flush_touches(token_id)
         with self.connect() as conn:
             row = conn.execute(
                 "SELECT t.*, u.name AS user_name FROM tokens t "
@@ -784,11 +792,42 @@ class Database:
             return bool(cur.rowcount)
 
     def touch_token(self, token_id: int) -> None:
+        """Buffer request_count/last_used_at in memory and flush at most once per 30s per token."""
+        now_mono = time.monotonic()
+        now_iso = utc_now()
+        should_flush = False
+        with self._touch_lock:
+            prev_count, _ = self._pending_touches.get(token_id, (0, now_iso))
+            self._pending_touches[token_id] = (prev_count + 1, now_iso)
+            last_flush = self._last_touch_flush.get(token_id, 0.0)
+            if now_mono - last_flush >= self.touch_flush_interval_sec:
+                should_flush = True
+        if should_flush:
+            self.flush_touches(token_id)
+
+    def flush_touches(self, token_id: int | None = None) -> int:
+        """Persist buffered token touches to SQLite atomically."""
+        now_mono = time.monotonic()
+        with self._touch_lock:
+            if token_id is not None:
+                entry = self._pending_touches.pop(token_id, None)
+                if entry is None:
+                    return 0
+                batch = [(entry[1], entry[0], token_id)]
+                self._last_touch_flush[token_id] = now_mono
+            else:
+                if not self._pending_touches:
+                    return 0
+                batch = [(ts, cnt, tid) for tid, (cnt, ts) in self._pending_touches.items()]
+                for tid in self._pending_touches:
+                    self._last_touch_flush[tid] = now_mono
+                self._pending_touches.clear()
         with self.connect() as conn:
-            conn.execute(
-                "UPDATE tokens SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?",
-                (utc_now(), token_id),
+            conn.executemany(
+                "UPDATE tokens SET last_used_at = ?, request_count = request_count + ? WHERE id = ?",
+                batch,
             )
+        return len(batch)
 
     # --------------------------------------------------------------------- logs
 

@@ -835,13 +835,12 @@ function userModal(existing = null) {
   ));
 }
 
-async function tokenModal({ userId = null, editToken = null } = {}) {
+function tokenModal({ userId = null, editToken = null } = {}) {
   const isEdit = Boolean(editToken);
   if (!isEdit && !state.users.length) {
     toast('Create a user before issuing tokens', 'warn');
     return;
   }
-  try { await loadCatalog(); } catch (e) { toast('Catalog unavailable: ' + e.message, 'warn'); }
 
   const userSel = el('select', {}, state.users.map((u) =>
     el('option', {
@@ -974,6 +973,19 @@ async function tokenModal({ userId = null, editToken = null } = {}) {
   renderScopes();
   renderModels();
   updateMeta();
+
+  // Open modal immediately (0 ms) using cached catalog, refresh asynchronously in background.
+  const catalogAge = state.catalogFetchedAt ? (Date.now() - state.catalogFetchedAt) : Infinity;
+  if (!state.catalog || catalogAge > 30000) {
+    loadCatalog().then(() => {
+      state.catalogFetchedAt = Date.now();
+      renderScopes();
+      renderModels();
+      updateMeta();
+    }).catch((e) => {
+      catalogMeta.textContent = 'Catalog refresh warning: ' + e.message;
+    });
+  }
 
   const formId = 'token-form';
   const submitBtn = el('button', {

@@ -254,18 +254,28 @@ def _model_info_name(item: dict[str, Any]) -> str:
     return ""
 
 
-async def _fetch_model_info(cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+async def _fetch_model_info(
+    cfg: dict[str, Any],
+    *,
+    gw: GatewayState | None = None,
+    name: str = "",
+) -> tuple[list[dict[str, Any]], bool]:
     """Fetch LiteLLM /v1/model/info from upstreams that expose it; return (items, supported)."""
     headers = _upstream_headers(cfg)
+    short_timeout = httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0)
     for url in cfg["upstreams"]:
         try:
-            async with httpx.AsyncClient(
-                base_url=url,
-                verify=cfg["verify_tls"],
-                timeout=httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0),
-                follow_redirects=False,
-            ) as client:
-                resp = await client.get("/v1/model/info", headers=headers)
+            if gw is not None and name:
+                client = await gw.get_upstream_client(name, url)
+                resp = await client.get("/v1/model/info", headers=headers, timeout=short_timeout)
+            else:
+                async with httpx.AsyncClient(
+                    base_url=url,
+                    verify=cfg["verify_tls"],
+                    timeout=short_timeout,
+                    follow_redirects=False,
+                ) as client:
+                    resp = await client.get("/v1/model/info", headers=headers)
             if resp.status_code == 404:
                 return [], False
             if resp.status_code >= 400:
@@ -285,21 +295,31 @@ async def _fetch_model_info(cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     return [], False
 
 
-async def _fetch_catalog(cfg: dict[str, Any]) -> tuple[list[str], str]:
+async def _fetch_catalog(
+    cfg: dict[str, Any],
+    *,
+    gw: GatewayState | None = None,
+    name: str = "",
+) -> tuple[list[str], str]:
     """Fetch discovery data from the first reachable upstream in priority order."""
     path = cfg["discovery_path"]
     kind = cfg["discovery_kind"]
     last_err = "no upstreams"
     headers = _upstream_headers(cfg)
+    short_timeout = httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0)
     for url in cfg["upstreams"]:
         try:
-            async with httpx.AsyncClient(
-                base_url=url,
-                verify=cfg["verify_tls"],
-                timeout=httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0),
-                follow_redirects=False,
-            ) as client:
-                resp = await client.get(path, headers=headers)
+            if gw is not None and name:
+                client = await gw.get_upstream_client(name, url)
+                resp = await client.get(path, headers=headers, timeout=short_timeout)
+            else:
+                async with httpx.AsyncClient(
+                    base_url=url,
+                    verify=cfg["verify_tls"],
+                    timeout=short_timeout,
+                    follow_redirects=False,
+                ) as client:
+                    resp = await client.get(path, headers=headers)
             if resp.status_code >= 400:
                 last_err = f"HTTP {resp.status_code}"
                 continue
@@ -502,16 +522,58 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     timeout=httpx.Timeout(connect=10.0, read=read, write=30.0, pool=10.0),
                     follow_redirects=False,
                 )
+        async def _background_poller() -> None:
+            interval = max(5.0, float(os.getenv("AI_GATEWAY_POLL_INTERVAL_SEC", "25")))
+            initial_delay = max(0.0, float(os.getenv("AI_GATEWAY_POLL_INITIAL_DELAY_SEC", "1.5")))
+            if initial_delay > 0:
+                await asyncio.sleep(initial_delay)
+            while True:
+                try:
+                    await gw.probe_backends(force=True)
+                    now = time.monotonic()
+
+                    async def _refresh_one(bname: str, bcfg: dict[str, Any]) -> None:
+                        if not bcfg.get("enabled") or not bcfg.get("upstreams"):
+                            return
+                        items, err = await _fetch_catalog(bcfg, gw=gw, name=bname)
+                        prev = gw.catalog_cache.get(bname)
+                        if err and prev and prev[1].get("items"):
+                            gw.catalog_cache[bname] = (now, {"items": prev[1]["items"], "catalog_error": err})
+                        else:
+                            gw.catalog_cache[bname] = (now, {"items": items, "catalog_error": err})
+
+                    await asyncio.gather(*(_refresh_one(n, c) for n, c in gw.backends.items()))
+                    await build_studio_schema(gw, refresh=True, meta_registry=meta_registry)
+                    await asyncio.to_thread(gw.db.flush_touches)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.debug("background poller tick failed: %s", exc)
+                await asyncio.sleep(interval)
+
+        poller_enabled = os.getenv("AI_GATEWAY_POLLER_ENABLED", "true").strip().lower() not in ("0", "false", "no")
+        poller_task = asyncio.create_task(_background_poller()) if poller_enabled else None
         log.info(json.dumps({
             "event": "startup",
             "db": gw.db.path,
             "backends": sorted(gw.backends),
             "admin_configured": bool(gw.session and gw.admin_password_hash),
             "tokens_in_db": gw.db.metrics()["total_tokens"],
+            "poller_enabled": poller_enabled,
         }))
         try:
             yield
         finally:
+            if poller_task is not None:
+                poller_task.cancel()
+                try:
+                    await poller_task
+                except asyncio.CancelledError:
+                    pass
+            try:
+                gw.db.flush_touches()
+            except Exception:
+                pass
             for client in gw.http_clients.values():
                 await client.aclose()
             gw.http_clients.clear()
@@ -699,12 +761,17 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/admin/overview")
     async def admin_overview(_: dict = Depends(admin_read)) -> JSONResponse:
+        metrics, recent, backends = await asyncio.gather(
+            asyncio.to_thread(gw.db.metrics),
+            asyncio.to_thread(gw.db.list_logs, limit=8),
+            gw.probe_backends(),
+        )
         return JSONResponse({
-            "metrics": gw.db.metrics(),
+            "metrics": metrics,
             "inflight_count": len(gw.inflight),
             "inflight": gw.inflight_list(),
-            "backends": await gw.probe_backends(),
-            "recent": gw.db.list_logs(limit=8)["items"],
+            "backends": backends,
+            "recent": recent["items"],
             "server_time": utc_now(),
         })
 
@@ -730,7 +797,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 from_cache = True
                 used_cache = True
             else:
-                items, err = await _fetch_catalog(cfg)
+                items, err = await _fetch_catalog(cfg, gw=gw, name=name)
+                if err and cached and cached[1].get("items"):
+                    items = cached[1]["items"]
                 from_cache = False
                 gw.catalog_cache[name] = (now, {"items": items, "catalog_error": err})
             return {
@@ -768,8 +837,12 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             q = gw.hub.subscribe()
             last_hb = time.monotonic()
             try:
+                snap_metrics, snap_backends = await asyncio.gather(
+                    asyncio.to_thread(gw.db.metrics),
+                    gw.probe_backends(),
+                )
                 yield (
-                    f"event: snapshot\ndata: {json.dumps({'metrics': gw.db.metrics(), 'inflight': gw.inflight_list(), 'backends': await gw.probe_backends()}, separators=(',', ':'))}\n\n"
+                    f"event: snapshot\ndata: {json.dumps({'metrics': snap_metrics, 'inflight': gw.inflight_list(), 'backends': snap_backends}, separators=(',', ':'))}\n\n"
                 )
                 while True:
                     try:
@@ -779,8 +852,9 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                     except asyncio.TimeoutError:
                         yield ": ping\n\n"
                     if time.monotonic() - last_hb >= 15.0:
+                        hb_metrics = await asyncio.to_thread(gw.db.metrics)
                         yield (
-                            f"event: metrics\ndata: {json.dumps({'metrics': gw.db.metrics(), 'inflight_count': len(gw.inflight)}, separators=(',', ':'))}\n\n"
+                            f"event: metrics\ndata: {json.dumps({'metrics': hb_metrics, 'inflight_count': len(gw.inflight)}, separators=(',', ':'))}\n\n"
                         )
                         last_hb = time.monotonic()
             finally:
@@ -796,7 +870,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/admin/users")
     async def list_users(_: dict = Depends(admin_read)) -> JSONResponse:
-        return JSONResponse({"items": gw.db.list_users()})
+        return JSONResponse({"items": await asyncio.to_thread(gw.db.list_users)})
 
     @app.post("/api/admin/users", status_code=201)
     async def create_user(request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
@@ -854,7 +928,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/api/admin/tokens")
     async def list_tokens(_: dict = Depends(admin_read)) -> JSONResponse:
-        return JSONResponse({"items": [_public_token(t) for t in gw.db.list_tokens()]})
+        rows = await asyncio.to_thread(gw.db.list_tokens)
+        return JSONResponse({"items": [_public_token(t) for t in rows]})
 
     @app.post("/api/admin/tokens", status_code=201)
     async def create_token(request: Request, _: dict = Depends(admin_write)) -> JSONResponse:
@@ -937,10 +1012,12 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         _: dict = Depends(admin_read),
     ) -> JSONResponse:
         try:
-            return JSONResponse(gw.db.list_logs(
+            data = await asyncio.to_thread(
+                gw.db.list_logs,
                 user=user, token_prefix=token_prefix, backend=backend, status=status,
                 search=search, limit=limit, offset=offset,
-            ))
+            )
+            return JSONResponse(data)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -1067,7 +1144,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         cached = gw.catalog_cache.get(name)
         if cached and now - cached[0] < CATALOG_TTL_SEC:
             return cached[1]["items"]
-        items, err = await _fetch_catalog(cfg)
+        items, err = await _fetch_catalog(cfg, gw=gw, name=name)
         if err and cached and cached[1].get("items"):
             # Stale-while-error: never poison known live models with [] on transient timeout.
             gw.catalog_cache[name] = (now - CATALOG_TTL_SEC + 10.0, {
@@ -1086,7 +1163,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
                 return cached[2]
             if now - cached[0] < 60.0 and not cached[1]:
                 return []
-        items, supported = await _fetch_model_info(cfg)
+        items, supported = await _fetch_model_info(cfg, gw=gw, name=name)
         gw.model_info_cache[name] = (now, supported, items)
         return items if supported else []
 
