@@ -51,7 +51,7 @@
     // Central backup settings — stacks with backup=true are selected from stacks.jsonc.
     // Manual: fluid backup [stack|all]
     // Schedule: fluid backup schedule → fluid setup (sole installer)
-    // Retention cap: 2 copies per backup — local + colocated mount trash + remote live/trashed (direct delete via --drive-use-trash=false); never empty general user trash.
+    // Retention cap: 2 most recent copies per backup IN EACH destination (local staging + its trash, or rclone remote + its trash); extras permanently deleted (--drive-use-trash=false). Frequencies unchanged.
     "enabled": true,
     "interval_sec": 86400,
     "keep": 2,
