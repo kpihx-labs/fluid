@@ -452,7 +452,13 @@ def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str
         # Stage privately and only publish an encrypted, completed archive.
         with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=dest) as work:
             staged = Path(work) / archive.name
-            write_sqlite_archive(st["health"]["container"], source, staged, ["gzip", "-c"])
+            write_sqlite_archive(
+                st["health"]["container"],
+                source,
+                staged,
+                ["gzip", "-c"],
+                volume=vol,
+            )
             encrypted = maybe_encrypt(staged, bcfg)
             target = dest / encrypted.name
             encrypted.replace(target)

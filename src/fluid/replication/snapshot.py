@@ -438,7 +438,13 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
                 continue
             if sqlite_live_path:
                 try:
-                    write_sqlite_archive(container, sqlite_live_path, archive, _compress_cmd(archive))
+                    write_sqlite_archive(
+                        container,
+                        sqlite_live_path,
+                        archive,
+                        _compress_cmd(archive),
+                        volume=vol if resolved else None,
+                    )
                 except RuntimeError as exc:
                     fluidlog.error("snapshot failed stack=%s: %s", stack, exc)
                     return 1

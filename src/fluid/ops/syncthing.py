@@ -265,7 +265,13 @@ def main() -> int:
     args = ap.parse_args()
     if fluidlog:
         fluidlog.session_start("ensure-syncthing.py", sys.argv[1:])
-    rc = ensure(force_docker=args.force_docker)
+    try:
+        rc = ensure(force_docker=args.force_docker)
+    except RuntimeError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        if fluidlog:
+            fluidlog.session_end(1)
+        return 1
     if fluidlog:
         fluidlog.session_end(rc)
     return rc

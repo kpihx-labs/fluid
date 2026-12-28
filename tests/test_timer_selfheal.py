@@ -118,6 +118,75 @@ def test_is_elapsed_without_next() -> None:
     )
 
 
+def test_timer_has_next_rejects_systemd_sentinels() -> None:
+    sentinels = ("", "0", "0s", "infinity", "INFINITY", "n/a", "none", "-1", "NaN")
+    for value in sentinels:
+        assert not setup.timer_has_next(
+            {"NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": value}
+        ), value
+        assert not setup.timer_has_next(
+            {"NextElapseUSecRealtime": value, "NextElapseUSecMonotonic": ""}
+        ), value
+    assert not setup.timer_has_next(
+        {"NextElapseUSecRealtime": "infinity", "NextElapseUSecMonotonic": "infinity"}
+    )
+    assert placement.is_elapsed_without_next(
+        {
+            "SubState": "elapsed",
+            "NextElapseUSecRealtime": "infinity",
+            "NextElapseUSecMonotonic": "infinity",
+        }
+    ) is True
+
+
+def test_timer_has_next_accepts_finite_monotonic_and_realtime() -> None:
+    for value in ("15s", "1min 30s", "15000000", "0.5s"):
+        assert setup.timer_has_next(
+            {"NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": value}
+        ), value
+    for value in ("Wed 2026-12-23 12:00:00 UTC", "1766476800000000"):
+        assert setup.timer_has_next(
+            {"NextElapseUSecRealtime": value, "NextElapseUSecMonotonic": "infinity"}
+        ), value
+
+
+def test_timer_needs_rearm_with_elapsed_and_infinity() -> None:
+    out = (
+        "SubState=elapsed\n"
+        "NextElapseUSecRealtime=infinity\n"
+        "NextElapseUSecMonotonic=infinity\n"
+    )
+    with mock.patch.object(setup, "user_systemd_ok", return_value=True), mock.patch.object(
+        setup, "systemctl_user", return_value=_res(out)
+    ):
+        assert setup.timer_needs_rearm("fluid-watch.timer") is True
+    waiting = (
+        "SubState=waiting\n"
+        "NextElapseUSecRealtime=infinity\n"
+        "NextElapseUSecMonotonic=15s\n"
+    )
+    with mock.patch.object(setup, "user_systemd_ok", return_value=True), mock.patch.object(
+        setup, "systemctl_user", return_value=_res(waiting)
+    ):
+        assert setup.timer_needs_rearm("fluid-watch.timer") is False
+
+
+def test_service_unit_bounds_restart_storms() -> None:
+    base = "[Unit]\nDescription=Test\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n"
+    patched = setup.with_restart_policy(base)
+    burst = setup.require(setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc"), "setup.restart_burst")
+    interval = setup.require(setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc"), "setup.restart_interval_sec")
+    assert f"StartLimitBurst={burst}" in patched.split("[Service]")[0]
+    assert f"StartLimitIntervalSec={interval}" in patched.split("[Service]")[0]
+    assert "Restart=on-failure" in patched
+    assert "RestartSec=5s" in patched
+    assert setup.with_restart_policy(patched) == patched
+    for unit in (ROOT / "assets" / "systemd").glob("*.service"):
+        body = setup.with_restart_policy(unit.read_text(encoding="utf-8"))
+        assert "StartLimitBurst=" in body.split("[Service]")[0], unit.name
+        assert "StartLimitIntervalSec=" in body.split("[Service]")[0], unit.name
+
+
 def test_rearm_elapsed_timers_rearms_only_enabled_stuck_units() -> None:
     with tempfile.TemporaryDirectory() as td:
         unit_dir = Path(td)
@@ -149,6 +218,10 @@ def main() -> int:
         test_service_restart_policy_is_additive_and_idempotent,
         test_discover_fluid_timers_excludes_templates,
         test_is_elapsed_without_next,
+        test_timer_has_next_rejects_systemd_sentinels,
+        test_timer_has_next_accepts_finite_monotonic_and_realtime,
+        test_timer_needs_rearm_with_elapsed_and_infinity,
+        test_service_unit_bounds_restart_storms,
         test_rearm_elapsed_timers_rearms_only_enabled_stuck_units,
     ]
     for t in tests:

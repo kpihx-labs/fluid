@@ -1,6 +1,8 @@
 [Unit]
 Description=Fluid snapshot push for stack %i
 After=network-online.target
+StartLimitBurst=3
+StartLimitIntervalSec=300
 
 [Service]
 Type=oneshot

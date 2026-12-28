@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -81,30 +82,68 @@ def write_unit(name: str, body: str) -> Path:
     return path
 
 
-def with_restart_policy(body: str, restart_sec: str = "5s") -> str:
-    """Ensure a oneshot service can recover from transient failures without manual reset.
-
-    A failed oneshot otherwise leaves its monotonic timer `active (elapsed)` with
-    no next elapse once `OnBootSec` has passed. Idempotent and additive only.
-    """
-    lines = body.splitlines()
-    start = next((i for i, ln in enumerate(lines) if ln.strip() == "[Service]"), None)
+def _inject_section_settings(
+    lines: list[str], section: str, settings: list[str]
+) -> list[str]:
+    """Add missing key=value lines into an existing unit section (additive, idempotent)."""
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == f"[{section}]"), None)
     if start is None:
-        return body
+        return [f"[{section}]", *settings, "", *lines]
     end = next(
         (i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")),
         len(lines),
     )
-    section = lines[start + 1 : end]
-    inject: list[str] = []
-    if not any(re.match(r"^[ \t]*Restart[ \t]*=", ln) for ln in section):
-        inject.append("Restart=on-failure")
-    if not any(re.match(r"^[ \t]*RestartSec[ \t]*=", ln) for ln in section):
-        inject.append(f"RestartSec={restart_sec}")
+    section_lines = lines[start + 1 : end]
+    inject = [
+        setting
+        for setting in settings
+        if not any(
+            re.match(rf"^[ \t]*{re.escape(setting.split('=', 1)[0])}[ \t]*=", ln)
+            for ln in section_lines
+        )
+    ]
     if not inject:
+        return lines
+    return [*lines[: start + 1], *inject, *lines[start + 1 :]]
+
+
+def with_restart_policy(
+    body: str,
+    restart_sec: str = "5s",
+    *,
+    burst: int | None = None,
+    interval_sec: int | None = None,
+) -> str:
+    """Ensure a oneshot service can recover from transient failures without manual reset.
+
+    A failed oneshot otherwise leaves its monotonic timer `active (elapsed)` with
+    no next elapse once `OnBootSec` has passed. StartLimit* bounds permanent
+    failures so they cannot loop every RestartSec forever, while `fluid watch`
+    can still re-arm elapsed timers after the burst window. Idempotent, additive.
+    """
+    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    limit_burst = int(burst if burst is not None else require(cfg, "setup.restart_burst"))
+    limit_interval = int(
+        interval_sec if interval_sec is not None else require(cfg, "setup.restart_interval_sec")
+    )
+    lines = body.splitlines()
+    if not any(ln.strip() == "[Service]" for ln in lines):
         return body
-    lines[start + 1 : start + 1] = inject
-    return "\n".join(lines) + "\n"
+    lines = _inject_section_settings(
+        lines,
+        "Unit",
+        [
+            f"StartLimitBurst={limit_burst}",
+            f"StartLimitIntervalSec={limit_interval}",
+        ],
+    )
+    lines = _inject_section_settings(
+        lines,
+        "Service",
+        ["Restart=on-failure", f"RestartSec={restart_sec}"],
+    )
+    out = "\n".join(lines)
+    return out if out.endswith("\n") else out + "\n"
 
 
 def copy_service(name: str) -> Path:
@@ -282,11 +321,51 @@ def prune_stale_snapshot_units(
     return sorted(set(stale_timers) | set(stale_services))
 
 
+_SYSTEMD_TIMESPAN_PART = re.compile(
+    r"(\d+(?:\.\d+)?)\s*"
+    r"(?:us|µs|ms|s|sec|min|m|h|hr|d|day|days|w|week|weeks|month|months|y|year|years)",
+    re.IGNORECASE,
+)
+_SYSTEMD_TIMESPAN = re.compile(
+    r"^(?:\s*\d+(?:\.\d+)?\s*"
+    r"(?:us|µs|ms|s|sec|min|m|h|hr|d|day|days|w|week|weeks|month|months|y|year|years)\s*)+$",
+    re.IGNORECASE,
+)
+_SYSTEMD_REALTIME = re.compile(
+    r"^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?\d{4}-\d{2}-\d{2}"
+    r"(?:\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+[A-Za-z]{1,5})?)?$"
+)
+_NO_NEXT_ELAPSE = frozenset({"", "0", "infinity", "n/a", "na", "none", "null", "false", "-"})
+
+
+def _finite_next_elapse(value: str | None, *, realtime: bool) -> bool:
+    """True only for a finite positive systemd next-elapse value (never a sentinel).
+
+    systemd renders `*_USecMonotonic` as a timespan (e.g. `15s` or `infinity`)
+    and `*_USecRealtime` as a formatted timestamp (or `infinity`); older versions
+    emit raw microsecond integers. All of `""`, `"0"`, `"infinity"`, `"n/a"` and
+    non-numeric/negative values mean there is NO next elapse.
+    """
+    if value is None:
+        return False
+    text = str(value).strip()
+    if text.lower() in _NO_NEXT_ELAPSE:
+        return False
+    if _SYSTEMD_TIMESPAN.fullmatch(text):
+        parts = _SYSTEMD_TIMESPAN_PART.findall(text)
+        return sum(float(p) for p in parts) > 0
+    try:
+        numeric = float(text)
+    except ValueError:
+        return bool(realtime and _SYSTEMD_REALTIME.fullmatch(text))
+    return math.isfinite(numeric) and numeric > 0
+
+
 def timer_has_next(fields: dict[str, str]) -> bool:
     """A timer's next elapse may be realtime OR monotonic (OnUnitInactiveSec)."""
-    return bool(
-        fields.get("NextElapseUSecRealtime") or fields.get("NextElapseUSecMonotonic")
-    )
+    return _finite_next_elapse(
+        fields.get("NextElapseUSecRealtime"), realtime=True
+    ) or _finite_next_elapse(fields.get("NextElapseUSecMonotonic"), realtime=False)
 
 
 def timer_needs_rearm(timer: str) -> bool:

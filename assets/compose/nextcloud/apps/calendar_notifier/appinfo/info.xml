@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<info xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
+    <id>calendar_notifier</id>
+    <name>Calendar Notifier</name>
+    <summary>Emit Nextcloud notifications 1 hour before and at start time for all calendar events</summary>
+    <description>Runs a periodic background job across both local and subscribed calendars to emit standard Nextcloud notifications (bell + WebPush + notify_push) 1 hour before and at the start time of every event occurrence.</description>
+    <version>1.0.0</version>
+    <licence>agpl</licence>
+    <author>Fluid</author>
+    <namespace>CalendarNotifier</namespace>
+    <types>
+        <logging/>
+    </types>
+    <category>integration</category>
+    <dependencies>
+        <nextcloud min-version="28" max-version="36"/>
+    </dependencies>
+    <background-jobs>
+        <job>OCA\CalendarNotifier\BackgroundJob\CalendarReminderJob</job>
+    </background-jobs>
+</info>

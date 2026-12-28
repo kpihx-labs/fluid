@@ -1,7 +1,11 @@
-"""Archive a consistent SQLite database using the running container's Python."""
+"""Archive a consistent SQLite database using Python in the container or a generic helper."""
 
+import json
 import os
+import posixpath
+import re
 import subprocess
+from pathlib import Path
 
 # The container user owns the database and has access to its WAL shared memory.
 # Only the standalone backup is archived; the live WAL and SHM stay in place.
@@ -33,11 +37,148 @@ with tempfile.TemporaryDirectory(prefix="fluid-sqlite-") as work:
         archive.add(image, arcname=source.name)
 """
 
+DEFAULT_HELPER_IMAGE = "python:3-alpine"
+HELPER_MOUNT = "/data"
 
-def write_sqlite_archive(container, source, destination, compression):
-    command = ["docker", "exec", container, "python3", "-c", COPY_AND_TAR, source]
+
+def _container_has_python(container: str) -> bool:
+    """Probe Python availability inside the declared container (no assumed runtime)."""
+    try:
+        r = subprocess.run(
+            ["docker", "exec", container, "python3", "-c", ""],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def _docker_inspect_mounts(container: str) -> list[dict]:
+    try:
+        r = subprocess.run(
+            ["docker", "inspect", "--format", "{{json .Mounts}}", container],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    try:
+        data = json.loads(r.stdout.strip())
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _volume_mountpoint(volume: str) -> str:
+    try:
+        r = subprocess.run(
+            ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", volume],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _sqlite_owner_uid_gid(container: str, bind_source: str, rel: str, source: str) -> str:
+    """Derive UID:GID generically from the DB file stat so WAL/SHM access works."""
+    mp = bind_source if bind_source.startswith("/") else _volume_mountpoint(bind_source)
+    if mp:
+        try:
+            st = os.stat(Path(mp) / rel)
+            return f"{st.st_uid}:{st.st_gid}"
+        except OSError:
+            pass
+    try:
+        r = subprocess.run(
+            ["docker", "exec", container, "stat", "-c", "%u:%g", source],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        out = r.stdout.strip()
+        if r.returncode == 0 and re.fullmatch(r"\d+:\d+", out):
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    raise RuntimeError(f"cannot determine UID/GID for SQLite source {source}")
+
+
+def _helper_command(
+    container: str,
+    source: str,
+    volume: str | None = None,
+    helper_image: str | None = None,
+) -> list[str]:
+    """Build a generic Python helper command mounting the same Docker volume."""
+    candidates = []
+    for mount in _docker_inspect_mounts(container):
+        if not isinstance(mount, dict):
+            continue
+        dest = mount.get("Destination")
+        if not dest:
+            continue
+        rel = posixpath.relpath(posixpath.normpath(source), posixpath.normpath(dest))
+        if rel == ".." or rel.startswith("../"):
+            continue
+        if volume and mount.get("Name") != volume and mount.get("Source") != volume:
+            continue
+        candidates.append((len(posixpath.normpath(dest)), mount, rel))
+    if not candidates:
+        raise RuntimeError(f"cannot map SQLite source {source} to a Docker volume")
+    _, mount, rel = max(candidates, key=lambda c: c[0])
+    bind_source = volume or mount.get("Name") or mount.get("Source")
+    if not bind_source:
+        raise RuntimeError(f"cannot resolve Docker volume for SQLite source {source}")
+    helper_source = posixpath.normpath(posixpath.join(HELPER_MOUNT, rel))
+    uid_gid = _sqlite_owner_uid_gid(container, str(bind_source), rel, source)
+    image = helper_image or os.environ.get("FLUID_SQLITE_HELPER_IMAGE") or DEFAULT_HELPER_IMAGE
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--label",
+        "fluid.helper=true",
+        "--user",
+        uid_gid,
+        "-v",
+        f"{bind_source}:{HELPER_MOUNT}",
+        image,
+        "python3",
+        "-c",
+        COPY_AND_TAR,
+        helper_source,
+    ]
+
+
+def write_sqlite_archive(
+    container,
+    source,
+    destination,
+    compression,
+    *,
+    volume=None,
+    helper_image=None,
+):
+    """Stream a live SQLite backup into destination, with a generic helper fallback."""
     created = False
     try:
+        command = (
+            ["docker", "exec", container, "python3", "-c", COPY_AND_TAR, source]
+            if _container_has_python(container)
+            else _helper_command(container, source, volume, helper_image)
+        )
         # Exclusive, private creation also prevents local concurrent writers
         # from truncating another snapshot's archive.
         with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
@@ -57,4 +198,4 @@ def write_sqlite_archive(container, source, destination, compression):
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         if created:
             destination.unlink(missing_ok=True)
-        raise RuntimeError("Could not archive live SQLite database") from exc
+        raise RuntimeError(f"Could not archive live SQLite database: {exc}") from exc

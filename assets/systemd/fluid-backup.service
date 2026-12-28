@@ -1,6 +1,8 @@
 [Unit]
 Description=Fluid backup (all stacks with backup=true)
 After=network-online.target
+StartLimitBurst=3
+StartLimitIntervalSec=300
 
 [Service]
 Type=oneshot

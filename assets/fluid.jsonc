@@ -72,7 +72,10 @@
     "snapshot_on_boot": "2min",
     "snapshot_accuracy": "30s",
     "backup_on_boot": "5min",
-    "backup_accuracy": "1min"
+    "backup_accuracy": "1min",
+    // Cap restart storms for failing oneshot services (Restart=on-failure / RestartSec=5s)
+    "restart_burst": 3,
+    "restart_interval_sec": 300
   },
   "deploy": {
     "agents_dir": "/agents",

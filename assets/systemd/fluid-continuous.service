@@ -1,6 +1,8 @@
 [Unit]
 Description=Fluid continuous Syncthing reconcile (fluid continuous apply)
 After=network-online.target
+StartLimitBurst=3
+StartLimitIntervalSec=300
 
 [Service]
 Type=oneshot

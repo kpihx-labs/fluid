@@ -313,22 +313,131 @@ def marker_name_for(config_path: Path | None, folder: str = "") -> str:
     return DEFAULT_MARKER_NAME
 
 
-def ensure_folder_marker(path: Path, marker: str = DEFAULT_MARKER_NAME) -> bool:
-    """Idempotently create the Syncthing folder marker; never removes user data."""
+def declared_container(st: dict[str, Any] | None) -> str:
+    """Return the container declared in stack metadata (never guess a container name)."""
+    if not isinstance(st, dict):
+        return ""
+    for source in (st.get("health"), st.get("backup_spec"), st):
+        if isinstance(source, dict):
+            name = str(source.get("container") or "").strip()
+            if name:
+                return name
+    return ""
+
+
+def _container_mounts(container: str) -> list[dict[str, Any]]:
+    """Inspect the declared container's mounts to map host data_path -> container path."""
+    try:
+        r = subprocess.run(
+            ["docker", "inspect", "--format", "{{json .Mounts}}", container],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    try:
+        data = json.loads(r.stdout.strip())
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _container_marker_target(path: Path, marker: str, container: str) -> str:
+    """Resolve the marker path inside the declared container via its mounts."""
+    best: tuple[int, str] | None = None
+    for mount in _container_mounts(container):
+        if not isinstance(mount, dict):
+            continue
+        src, dst = mount.get("Source"), mount.get("Destination")
+        if not src or not dst:
+            continue
+        try:
+            src_path = Path(str(src)).resolve()
+            rel = path.relative_to(src_path)
+        except ValueError:
+            continue
+        score = len(src_path.parts)
+        dst_path = Path(str(dst))
+        mapped = dst_path / rel if str(rel) != "." else dst_path
+        if best is None or score > best[0]:
+            best = (score, str(mapped / marker))
+    # Identical bind mount or inspect unavailable: try the same path inside the container.
+    return best[1] if best is not None else str(path / marker)
+
+
+def _create_marker_in_container(
+    path: Path, marker: str, st: dict[str, Any] | None
+) -> tuple[bool, str]:
+    """Create the marker through the stack's declared container when host write is denied."""
+    container = declared_container(st)
+    if not container:
+        return False, "no container declared in stack metadata"
+    target = _container_marker_target(path, marker, container)
+    try:
+        r = subprocess.run(
+            ["docker", "exec", container, "sh", "-c", 'mkdir -p "$1"', "sh", target],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"docker exec {container}: {exc}"
+    if r.returncode != 0:
+        return False, f"docker exec {container}: {(r.stderr or r.stdout or '').strip()}"
+    marker_path = path / marker
+    if marker_path.exists() or marker_path.is_symlink():
+        return True, ""
+    return False, f"marker still missing at {marker_path} after docker exec {container}"
+
+
+def ensure_folder_marker(
+    path: Path,
+    marker: str = DEFAULT_MARKER_NAME,
+    *,
+    stack: dict[str, Any] | None = None,
+    stack_name: str = "",
+) -> bool:
+    """Idempotently create the Syncthing folder marker; never removes user data.
+
+    When the host user cannot write a container-owned data_path, fall back to the
+    stack's declared container via generic mount mapping. Fail closed with
+    RuntimeError if neither path can create the marker (no silent zero-file sync).
+    """
     if not marker or marker in (".", "..") or "/" in marker or "\\" in marker:
         return False
+    target = path / marker
     try:
         path.mkdir(parents=True, exist_ok=True)
-        target = path / marker
         if target.exists() or target.is_symlink():
             return True
         target.mkdir(parents=True, exist_ok=True)
         return True
-    except OSError as exc:
+    except OSError as direct_exc:
         fluidlog.warning(
-            "syncthing folder marker missing path=%s marker=%s err=%s", path, marker, exc
+            "syncthing folder marker host creation failed stack=%s path=%s marker=%s err=%s",
+            stack_name,
+            path,
+            marker,
+            direct_exc,
         )
-        return False
+    ok, reason = _create_marker_in_container(path, marker, stack)
+    if ok:
+        fluidlog.info(
+            "syncthing folder marker created via declared container stack=%s path=%s marker=%s",
+            stack_name,
+            path,
+            marker,
+        )
+        return True
+    raise RuntimeError(
+        f"{stack_name or 'unknown stack'}: cannot create Syncthing folder marker "
+        f"{marker} at {path}: {reason}"
+    )
 
 
 def ensure_folder_markers(
@@ -343,7 +452,12 @@ def ensure_folder_markers(
         except ValueError as exc:
             fluidlog.warning("syncthing marker skip stack=%s: %s", name, exc)
             continue
-        if ensure_folder_marker(path, marker_name_for(config_path, folder_id(name))):
+        if ensure_folder_marker(
+            path,
+            marker_name_for(config_path, folder_id(name)),
+            stack=info["stack"],
+            stack_name=name,
+        ):
             ensured.append(name)
     return ensured
 
@@ -829,7 +943,12 @@ def cmd_apply(args: argparse.Namespace) -> int:
         except ValueError as e:
             print(json.dumps({"ok": False, "stack": name, "error": str(e)}))
             return 1
-        ensure_folder_marker(path, marker_name_for(config_path, folder_id(name)))
+        ensure_folder_marker(
+            path,
+            marker_name_for(config_path, folder_id(name)),
+            stack=st,
+            stack_name=name,
+        )
         ftype = "sendonly" if args.identity == holder else "receiveonly"
         peers = [p for p in [holder, *window] if p != args.identity]
         fid = folder_id(name)
@@ -995,6 +1114,11 @@ def main() -> None:
         code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
         fluidlog.session_end(code)
         raise
+    except RuntimeError as exc:
+        fluidlog.fail(str(exc), rc=1)
+        fluidlog.session_end(1)
+        print(f"FAIL: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     except Exception as exc:  # noqa: BLE001
         fluidlog.fail(f"unhandled: {exc}", rc=1)
         fluidlog.session_end(1)

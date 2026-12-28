@@ -29,6 +29,7 @@ test:
 	python3 tests/test_timer_selfheal.py
 	python3 tests/test_snapshot_sqlite_volume.py
 	python3 tests/test_snapshot_partial.py
+	python3 tests/test_sqlite_helper.py
 
 install:
 	uv tool install --force --reinstall .

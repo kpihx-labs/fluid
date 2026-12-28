@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -194,9 +196,100 @@ def test_cmd_status_fails_closed_on_error_folder() -> None:
         assert written["healthy"] is False and written["completion_pct"] == 0
 
 
+def _deny_marker_mkdir(marker: str):
+    original = Path.mkdir
+
+    def patched(self: Path, *args, **kwargs):
+        if self.name == marker:
+            raise PermissionError(f"permission denied: {self}")
+        return original(self, *args, **kwargs)
+
+    return patched
+
+
+def test_marker_falls_back_to_declared_container_on_permission_denied() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        marker = ".stfolder"
+        container = "app-container"
+        stack = {"health": {"type": "docker", "container": container}}
+        assert continuous.declared_container(stack) == container
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "inspect"]:
+                mounts = [{"Source": str(data), "Destination": "/var/www/html"}]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(mounts), "")
+            if cmd[:2] == ["docker", "exec"]:
+                assert cmd[2] == container
+                assert cmd[-1] == "/var/www/html/.stfolder", cmd
+                os.mkdir(data / marker)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected command {cmd}")
+
+        with mock.patch.object(Path, "mkdir", _deny_marker_mkdir(marker)), mock.patch.object(
+            continuous.subprocess, "run", side_effect=fake_run
+        ):
+            assert continuous.ensure_folder_marker(
+                data, marker, stack=stack, stack_name="alpha"
+            ) is True
+        assert (data / marker).is_dir()
+        assert any(cmd[:2] == ["docker", "exec"] for cmd in calls)
+
+
+def test_marker_fail_closed_when_direct_and_container_fallback_both_fail() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        marker = ".stfolder"
+        stack = {"health": {"type": "docker", "container": "app-container"}}
+        cont = {
+            "alpha": {
+                "stack": stack,
+                "replication": {"mode": "continuous", "data_path": str(data)},
+            }
+        }
+
+        def fake_run(cmd: list[str], **_kw):
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if cmd[:2] == ["docker", "exec"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "exec failed")
+            raise AssertionError(f"unexpected command {cmd}")
+
+        with mock.patch.object(Path, "mkdir", _deny_marker_mkdir(marker)), mock.patch.object(
+            continuous.subprocess, "run", side_effect=fake_run
+        ):
+            try:
+                continuous.ensure_folder_markers(cont, {}, Path(td) / "config")
+            except RuntimeError as exc:
+                assert "alpha" in str(exc) and str(data) in str(exc)
+            else:
+                raise AssertionError("expected fail-closed RuntimeError")
+
+
+def test_existing_marker_needs_no_docker_call() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "data"
+        (data / ".stfolder").mkdir(parents=True)
+        with mock.patch.object(
+            continuous.subprocess,
+            "run",
+            side_effect=AssertionError("docker must not be called"),
+        ):
+            assert continuous.ensure_folder_marker(
+                data, ".stfolder", stack={"health": {"container": "app-container"}}, stack_name="alpha"
+            ) is True
+
+
 def main() -> int:
     tests = [
         test_marker_creation_is_idempotent_and_preserves_data,
+        test_marker_falls_back_to_declared_container_on_permission_denied,
+        test_marker_fail_closed_when_direct_and_container_fallback_both_fail,
+        test_existing_marker_needs_no_docker_call,
         test_marker_name_from_config,
         test_apikey_generation_persists_and_is_idempotent,
         test_build_config_xml_preserves_existing_apikey,

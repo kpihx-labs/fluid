@@ -1,6 +1,8 @@
 [Unit]
 Description=Fluid orphan watch (one-shot scan via fluid watch)
 After=network-online.target
+StartLimitBurst=3
+StartLimitIntervalSec=300
 
 [Service]
 Type=oneshot
