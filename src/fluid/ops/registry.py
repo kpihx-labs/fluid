@@ -219,7 +219,8 @@ def _op_snapshot(params: dict[str, Any]) -> dict[str, Any]:
     if not stack:
         return {"ok": False, "rc": 2, "error": "stack is required"}
     dry_run = bool(params.get("dry_run", False))
-    return _capture_rc(lambda: snapshot_push(stack, dry_run=dry_run))
+    force = bool(params.get("force", False))
+    return _capture_rc(lambda: snapshot_push(stack, dry_run=dry_run, force=force))
 
 
 def _op_continuous(params: dict[str, Any]) -> dict[str, Any]:
@@ -449,13 +450,14 @@ OPERATIONS: dict[str, OperationSpec] = {
             name="snapshot",
             group="snapshot",
             summary="Snapshot volumes and stream to K successors over HTTP (+Restic)",
-            cli_usage="fluid snapshot <stack> [--dry-run]",
+            cli_usage="fluid snapshot <stack> [--dry-run] [--force|-f]",
             mutating=True,
             danger="confirm",
             kind="job",
             params={
                 "stack": {"type": "string", "required": True},
                 "dry_run": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False},
             },
             handler=_op_snapshot,
         ),

@@ -6,8 +6,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -828,6 +830,64 @@ def cmd_watch() -> int:
         if r.returncode == 0 and "take" in (r.stdout or ""):
             fluidlog.notice("watch auto-adopt stack=%s infra=%s", name, infra)
             cmd_place(name, force=True, yes=True)
+    return 0
+
+
+WATCH_DAEMON_FALLBACK_SEC = 15.0
+
+
+def _watch_daemon_interval() -> float:
+    """Read sync.watch_sec from config; fall back safely on transient config errors."""
+    try:
+        from fluid.ops.setup import require
+
+        cfg = load_fluid_config()
+        interval = int(require(cfg, "sync.watch_sec"))
+        if interval >= 1:
+            return float(interval)
+        raise ValueError(f"sync.watch_sec must be >= 1 (got {interval})")
+    except (SystemExit, Exception) as exc:  # noqa: BLE001 — never kill the daemon on config errors
+        fluidlog.warning(
+            "watch daemon interval fallback to %ss: %s", WATCH_DAEMON_FALLBACK_SEC, exc
+        )
+        return WATCH_DAEMON_FALLBACK_SEC
+
+
+def cmd_watch_daemon() -> int:
+    """Resident watch loop: scan immediately, then every sync.watch_sec seconds.
+
+    SIGTERM/SIGINT set a threading.Event (idempotent, no re-entrancy) so the
+    interruptible wait exits promptly, or after the current scan finishes.
+    """
+    stop = threading.Event()
+
+    def _request_stop(_signum: int, _frame: Any) -> None:
+        stop.set()
+
+    previous: dict[int, Any] = {}
+    fluidlog.notice("watch daemon start")
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                previous[sig] = signal.signal(sig, _request_stop)
+            except (ValueError, OSError) as exc:
+                fluidlog.warning("watch daemon signal install failed sig=%s: %s", sig, exc)
+        while not stop.is_set():
+            try:
+                cmd_watch()
+            except (SystemExit, Exception) as exc:  # noqa: BLE001 — stay resident
+                fluidlog.warning("watch daemon scan failed: %s", exc)
+            if stop.is_set():
+                break
+            if stop.wait(_watch_daemon_interval()):
+                break
+    finally:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+        fluidlog.notice("watch daemon stop")
     return 0
 
 

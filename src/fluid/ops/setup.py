@@ -28,6 +28,27 @@ from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
 SYSTEMD_SRC = ROOT / "assets" / "systemd"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 
+# Low-priority scheduling for background units (static templates + rendered units stay aligned).
+LOW_PRIORITY_SETTINGS: dict[str, list[str]] = {
+    "fluid-snapshot@.service": [
+        "Nice=19",
+        "IOSchedulingClass=idle",
+        "CPUWeight=10",
+        "IOWeight=10",
+    ],
+    "fluid-backup.service": [
+        "Nice=19",
+        "IOSchedulingClass=idle",
+        "CPUWeight=10",
+        "IOWeight=10",
+    ],
+    "fluid-watch.service": [
+        "Nice=10",
+        "CPUWeight=20",
+        "IOWeight=20",
+    ],
+}
+
 
 def _log(level: str, msg: str) -> None:
     if fluidlog is None:
@@ -105,6 +126,23 @@ def _inject_section_settings(
     if not inject:
         return lines
     return [*lines[: start + 1], *inject, *lines[start + 1 :]]
+
+
+def with_low_priority_settings(name: str, body: str) -> str:
+    """Inject the low-priority directives for `name` into [Service], idempotently.
+
+    Returns `body` unchanged when every directive is already present, so static
+    templates that ship the settings stay byte-identical after rendering.
+    """
+    settings = LOW_PRIORITY_SETTINGS.get(name)
+    if not settings:
+        return body
+    lines = body.splitlines()
+    patched = _inject_section_settings(lines, "Service", settings)
+    if patched == lines:
+        return body
+    out = "\n".join(patched)
+    return out if out.endswith("\n") else out + "\n"
 
 
 def _set_section_settings(
@@ -218,10 +256,13 @@ def copy_service(
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     dst = UNIT_DIR / name
     dst.write_text(
-        with_restart_policy(
-            src.read_text(encoding="utf-8"),
-            cfg=cfg,
-            trigger_interval_sec=trigger_interval_sec,
+        with_low_priority_settings(
+            name,
+            with_restart_policy(
+                src.read_text(encoding="utf-8"),
+                cfg=cfg,
+                trigger_interval_sec=trigger_interval_sec,
+            ),
         ),
         encoding="utf-8",
     )
@@ -574,23 +615,10 @@ def apply_plan(
             act(f"ensure-syncthing rc={r.returncode} {(r.stdout or '').strip()[:160]}")
         return actions
 
-    # --- watch ---
-    act(
-        f"install fluid-watch.timer OnUnitInactiveSec={plan['watch_sec']}s "
-        f"OnBootSec={plan['watch_on_boot']}"
-    )
+    # --- watch (persistent low-priority daemon; no 15s oneshot timer) ---
+    act("install fluid-watch.service (daemon, low priority)")
     if not dry_run:
         copy_service("fluid-watch.service", cfg=cfg, trigger_interval_sec=plan["watch_sec"])
-        write_unit(
-            "fluid-watch.timer",
-            timer_body(
-                description=f"Timer: Fluid orphan watch every {plan['watch_sec']}s (sync.watch_sec)",
-                on_boot=plan["watch_on_boot"],
-                on_active=f"{plan['watch_sec']}s",
-                accuracy=plan["watch_accuracy"],
-                unit="fluid-watch.service",
-            ),
-        )
 
     # --- continuous ---
     act(
@@ -656,7 +684,10 @@ def apply_plan(
                 svc = "\n".join(lines) + "\n"
             write_unit(
                 "fluid-backup.service",
-                with_restart_policy(svc, cfg=cfg, trigger_interval_sec=plan["backup_sec"]),
+                with_low_priority_settings(
+                    "fluid-backup.service",
+                    with_restart_policy(svc, cfg=cfg, trigger_interval_sec=plan["backup_sec"]),
+                ),
             )
             write_unit(
                 "fluid-backup.timer",
@@ -677,7 +708,14 @@ def apply_plan(
         return actions
 
     systemctl_user("daemon-reload")
-    for unit in ("fluid-watch.timer", "fluid-continuous.timer"):
+    r = systemctl_user("disable", "--now", "fluid-watch.timer")
+    act(f"disable --now fluid-watch.timer rc={r.returncode}")
+    systemctl_user("reset-failed", "fluid-watch.timer", "fluid-watch.service")
+    r = systemctl_user("enable", "--now", "fluid-watch.service")
+    act(f"enable --now fluid-watch.service rc={r.returncode}")
+    r = systemctl_user("restart", "fluid-watch.service")
+    act(f"restart fluid-watch.service rc={r.returncode}")
+    for unit in ("fluid-continuous.timer",):
         r = systemctl_user("enable", "--now", unit)
         act(f"enable --now {unit} rc={r.returncode}")
     for name in plan["snapshot_stacks"]:
@@ -692,7 +730,6 @@ def apply_plan(
 
     # Re-arm any timer still `elapsed` with no next trigger after a user-manager restart.
     rearm_pairs = [
-        ("fluid-watch.timer", "fluid-watch.service"),
         ("fluid-continuous.timer", "fluid-continuous.service"),
         *[
             (f"fluid-snapshot@{name}.timer", f"fluid-snapshot@{name}.service")
@@ -732,7 +769,7 @@ def apply_plan(
 def cmd_status() -> int:
     rows = []
     for pattern in (
-        "fluid-watch.timer",
+        "fluid-watch.service",
         "fluid-continuous.timer",
         "fluid-backup.timer",
     ):

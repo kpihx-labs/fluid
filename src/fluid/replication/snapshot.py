@@ -12,6 +12,8 @@ Restic repository with keep-N retention. See ``fluid.api.v1``.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -20,8 +22,10 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +47,127 @@ from fluid.validate.assets import assert_sqlite_timeout_sec
 
 UPLOAD_PATH = "/api/v1/snapshot/upload"
 CHUNK_BYTES = 64 * 1024
+_FINGERPRINT_FILE = ".last_fingerprint"
+_FINGERPRINT_VOLUME_TIMEOUT_SEC = 5.0
+
+# Re-entrant within one Python process; separate processes serialize on flock.
+_LOCK_COUNT = 0
+_LOCK_PID = 0
+_LOCK_GUARD = threading.Lock()
+
+
+@contextmanager
+def _snapshot_lock(lock_path: Path):
+    """Exclusive blocking flock so two fluid-snapshot@* runs never overlap."""
+    global _LOCK_COUNT, _LOCK_PID
+    fh = None
+    pid = os.getpid()
+    with _LOCK_GUARD:
+        if pid != _LOCK_PID:  # fork inherits module counters, not the kernel lock
+            _LOCK_COUNT = 0
+            _LOCK_PID = pid
+        if _LOCK_COUNT == 0:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = lock_path.open("a+")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        _LOCK_COUNT += 1
+    try:
+        yield lock_path
+    finally:
+        with _LOCK_GUARD:
+            _LOCK_COUNT -= 1
+            release = _LOCK_COUNT == 0
+        if release and fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+
+def _volume_fingerprint(mp: Path) -> tuple[int, int, int] | None:
+    """Fast stat walk: (file count, total bytes, max mtime_ns); None if unreadable."""
+    if not os.access(mp, os.R_OK | os.X_OK):
+        return None
+    count = 0
+    total = 0
+    max_mtime = 0
+    pending = [mp]
+    while pending:
+        cur = pending.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return None
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    else:
+                        count += 1
+                        total += st.st_size
+                        max_mtime = max(max_mtime, st.st_mtime_ns)
+        except OSError:
+            return None
+    return count, total, max_mtime
+
+
+def _stack_fingerprint(vols: list[str]) -> str | None:
+    """Metadata fingerprint of stack volumes; None disables the dirty-check safely."""
+    if not shutil.which("docker"):
+        return None
+    records: list[list[Any]] = []
+    for vol in vols:
+        mp = _volume_mountpoint(vol, timeout=_FINGERPRINT_VOLUME_TIMEOUT_SEC)
+        if mp is None:
+            return None
+        fp = _volume_fingerprint(mp)
+        if fp is None:
+            return None
+        count, total, max_mtime = fp
+        records.append([vol, count, total, max_mtime])
+    return hashlib.sha256(
+        json.dumps(records, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def _load_last_fingerprint(stack_dir: Path) -> str | None:
+    try:
+        value = (stack_dir / _FINGERPRINT_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def _save_last_fingerprint(stack_dir: Path, fingerprint: str) -> None:
+    try:
+        stack_dir.mkdir(parents=True, exist_ok=True)
+        target = stack_dir / _FINGERPRINT_FILE
+        tmp = stack_dir / f".{_FINGERPRINT_FILE}.{os.getpid()}.tmp"
+        tmp.write_text(fingerprint + "\n", encoding="utf-8")
+        tmp.replace(target)
+    except OSError as exc:
+        fluidlog.warning(
+            "snapshot fingerprint persist failed stack_dir=%s err=%s",
+            stack_dir.name,
+            _safe_err(str(exc)),
+        )
+
+
+def _has_valid_local_snapshot(stack_dir: Path) -> bool:
+    """True when at least one committed snapshot has a complete matching manifest."""
+    if not stack_dir.is_dir():
+        return False
+    for snap in stack_dir.iterdir():
+        if not snap.is_dir() or snap.name.endswith(".partial"):
+            continue
+        try:
+            manifest = json.loads((snap / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(manifest, dict) and manifest.get("snapshot_id") == snap.name:
+            return True
+    return False
 
 
 def new_snapshot_id() -> str:
@@ -97,7 +222,7 @@ _LOG_VOL: ContextVar[str] = ContextVar("fluid_snapshot_vol", default="")
 
 def _compress_cmd(dest: Path) -> list[str]:
     if dest.name.endswith(".tar.zst"):
-        return ["zstd", "-q", "-c"]
+        return ["zstd", "-1", "-T1", "-q", "-c"]
     return ["gzip", "-c"]
 
 
@@ -271,6 +396,7 @@ def _tar_volume(vol: str, dest_tar: Path, *, stack: str | None = None) -> bool:
         dest_tar,
         [
             "docker", "run", "--rm", "--name", helper_name,
+            "--cpus=0.5", "--blkio-weight=100",
             "--label", "fluid.helper=true", "-v", f"{vol}:/src:ro", helper_image,
             "tar", "-C", "/src", "-cf", "-", ".",
         ],
@@ -299,13 +425,17 @@ def _container_mounts(container: str) -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
-def _volume_mountpoint(vol: str) -> Path | None:
-    r = subprocess.run(
-        ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", vol],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def _volume_mountpoint(vol: str, *, timeout: float | None = None) -> Path | None:
+    try:
+        r = subprocess.run(
+            ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", vol],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     mp = r.stdout.strip() if r.returncode == 0 else ""
     return Path(mp) if mp else None
 
@@ -486,8 +616,8 @@ def _notify(title: str, body: str, severity: str, identity: str, op: str) -> Non
         fluidlog.warning("snapshot notification failed: %s", exc)
 
 
-def snapshot_push(stack: str, dry_run: bool = False) -> int:
-    fluidlog.step("snapshot-push stack=%s dry=%s", stack, dry_run)
+def snapshot_push(stack: str, dry_run: bool = False, force: bool = False) -> int:
+    fluidlog.step("snapshot-push stack=%s dry=%s force=%s", stack, dry_run, force)
     load_root_env()  # deploy secret comes from the Fluid env file, never fluid.jsonc
     cfg = load_fluid_config()
     try:
@@ -506,6 +636,26 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
     snap_root = expand_path(str(snap_root_raw))
     snap_root.mkdir(parents=True, exist_ok=True)
 
+    # Exclusive blocking flock on a shared run/ lock file: two fluid-snapshot@*
+    # processes can never tar/compress/upload concurrently, regardless of stack.
+    lock_path = snap_root.parent / "run" / "snapshot.lock"
+    with _snapshot_lock(lock_path):
+        return _snapshot_push_locked(
+            stack, cfg, st, identity, k, snap_root, dry_run=dry_run, force=force
+        )
+
+
+def _snapshot_push_locked(
+    stack: str,
+    cfg: dict,
+    st: dict,
+    identity: str,
+    k: int,
+    snap_root: Path,
+    *,
+    dry_run: bool,
+    force: bool,
+) -> int:
     placement = str(st.get("placement") or "single-writer")
     if placement == "replicated":
         print(f"skip {stack}: replicated (no snapshot push)")
@@ -572,8 +722,25 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
             )
             return 1
 
-    snapshot_id = new_snapshot_id()
     stack_dir = snap_root / stack / identity
+    fingerprint: str | None = None
+    if not dry_run:
+        try:
+            fingerprint = _stack_fingerprint(vols)
+        except Exception as exc:  # noqa: BLE001 — fingerprint must never block a snapshot
+            fluidlog.warning("snapshot fingerprint skipped stack=%s err=%s", stack, _safe_err(str(exc)))
+            fingerprint = None
+        if (
+            not force
+            and fingerprint is not None
+            and fingerprint == _load_last_fingerprint(stack_dir)
+            and _has_valid_local_snapshot(stack_dir)
+        ):
+            fluidlog.info("snapshot skip stack=%s reason=unchanged", stack)
+            print(f"skip {stack}: unchanged")
+            return 0
+
+    snapshot_id = new_snapshot_id()
     partial_dir = stack_dir / f"{snapshot_id}.partial"
     final_dir = stack_dir / snapshot_id
     created_here = False
@@ -701,6 +868,8 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
         f"{identity} → {', '.join(dests)} · {len(files)} file(s) · "
         f"restic={restic.get('status', 'n/a')} · keep={keep}"
     )
+    if fingerprint is not None:
+        _save_last_fingerprint(stack_dir, fingerprint)
     _notify(f"Snapshot pushed: {stack}", body, "ok", identity, "snapshot.push")
     fluidlog.info("snapshot ok stack=%s dests=%s", stack, ",".join(dests))
     return 0

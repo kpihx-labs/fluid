@@ -24,13 +24,13 @@ Groups:
   place adopt <stack>    Adopt an already-running local compose stack
   place hold <stack>     Acquire lease without running docker compose
   release <stack|all>    Stop stack(s) locally and release lease(s)
-  watch                  One-shot zombie sweep + edge ensure + auto-adopt scan
+  watch [--daemon]       Zombie sweep + edge ensure + auto-adopt scan (--daemon: resident loop)
   auto [on|off|status]   Toggle or inspect auto-failover
   deploy [stack]         Trigger remote/local deploy via Fluid API
   setup [install|status] Install or inspect systemd --user timers + Syncthing
   ci [validate|list|render] Validate or inspect external CI contracts
   reload                 Trigger mesh config reload
-  snapshot <stack>       Snapshot volumes and POST to K successors over HTTP [--dry-run]
+  snapshot <stack>       Snapshot volumes and POST to K successors [--dry-run] [--force|-f]
   continuous [action]    Manage Syncthing continuous replication (status|apply|list|render)
   backup [stack|all]     Run GPG-encrypted backup(s) (see fluid.jsonc)
   notify test [msg]      Send a test notification via centralized Telegram notifier
@@ -150,7 +150,10 @@ def main(argv: list[str] | None = None) -> int:
         return placement.cmd_release(rest[0])
 
     if group == "watch":
-        return placement.cmd_watch()
+        unknown = [tok for tok in rest if tok != "--daemon"]
+        if unknown:
+            return _usage_error("invalid flags for watch (expected [--daemon])")
+        return placement.cmd_watch_daemon() if "--daemon" in rest else placement.cmd_watch()
 
     if group == "auto":
         return placement.cmd_auto(rest[0] if rest else "status")
@@ -178,10 +181,15 @@ def main(argv: list[str] | None = None) -> int:
         return placement.cmd_reload()
 
     if group == "snapshot":
-        if not rest:
+        if not rest or rest[0].startswith("-"):
             return _usage_error("snapshot requires <stack>")
-        dry = "--dry-run" in rest[1:]
-        return snapshot_push(rest[0], dry_run=dry)
+        flags = rest[1:]
+        unknown = [tok for tok in flags if tok not in ("--dry-run", "--force", "-f")]
+        if unknown:
+            return _usage_error("invalid flags for snapshot (expected [--dry-run] [--force|-f])")
+        dry = "--dry-run" in flags
+        force = "--force" in flags or "-f" in flags
+        return snapshot_push(rest[0], dry_run=dry, force=force)
 
     if group == "continuous":
         action = rest[0] if rest else "status"

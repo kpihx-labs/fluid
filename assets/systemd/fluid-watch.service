@@ -1,14 +1,20 @@
 [Unit]
-Description=Fluid orphan watch (one-shot scan via fluid watch)
+Description=Fluid orphan watch daemon (low priority)
 After=network-online.target
 StartLimitBurst=3
 StartLimitIntervalSec=300
 
 [Service]
-Type=oneshot
+Type=simple
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=FLUID_ROOT=%h/Labs/KpihX-Labs/fluid
 EnvironmentFile=-%h/.config/fluid/identity.conf
-ExecStart=%h/.local/bin/fluid watch
-Restart=on-failure
+ExecStart=%h/.local/bin/fluid watch --daemon
+Restart=always
 RestartSec=5s
+Nice=10
+CPUWeight=20
+IOWeight=20
+
+[Install]
+WantedBy=default.target

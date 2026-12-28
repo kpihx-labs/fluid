@@ -96,8 +96,13 @@ def test_service_restart_policy_is_additive_and_idempotent() -> None:
     assert "RestartSec=5s" in patched
     assert "ExecStart=/bin/true" in patched
     assert setup.with_restart_policy(patched) == patched
+    expected_restart = {
+        "fluid-watch.service": "Restart=always",
+    }
     for unit in (ROOT / "assets" / "systemd").glob("*.service"):
-        assert "Restart=on-failure" in unit.read_text(encoding="utf-8"), unit.name
+        assert expected_restart.get(unit.name, "Restart=on-failure") in unit.read_text(
+            encoding="utf-8"
+        ), unit.name
     for unit in (ROOT / "assets" / "systemd").glob("*.timer"):
         assert "Persistent=" not in unit.read_text(encoding="utf-8"), unit.name
 

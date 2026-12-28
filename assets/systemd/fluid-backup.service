@@ -11,3 +11,7 @@ Environment=FLUID_ROOT=%h/Labs/KpihX-Labs/fluid
 ExecStart=%h/.local/bin/fluid backup all
 Restart=on-failure
 RestartSec=5s
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
