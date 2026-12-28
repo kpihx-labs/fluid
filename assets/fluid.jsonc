@@ -76,6 +76,9 @@
     "continuous_accuracy": "5s",
     "snapshot_on_boot": "2min",
     "snapshot_accuracy": "30s",
+    // Spread snapshot timers across the full snapshot.interval_sec window so
+    // stacked timer instances do not all run at once on small carriers.
+    "snapshot_random_delay": "300s",
     "backup_on_boot": "5min",
     "backup_accuracy": "1min",
     // Cap restart storms for failing oneshot services (Restart=on-failure / RestartSec=5s).

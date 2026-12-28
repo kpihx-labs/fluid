@@ -510,6 +510,7 @@ def build_plan(cfg: dict, stacks: dict, infra: dict) -> dict[str, Any]:
     cont_acc = str(require(cfg, "setup.continuous_accuracy"))
     snap_boot = str(require(cfg, "setup.snapshot_on_boot"))
     snap_acc = str(require(cfg, "setup.snapshot_accuracy"))
+    snap_delay = str(require(cfg, "setup.snapshot_random_delay"))
     bak_boot = str(require(cfg, "setup.backup_on_boot"))
     bak_acc = str(require(cfg, "setup.backup_accuracy"))
 
@@ -536,6 +537,7 @@ def build_plan(cfg: dict, stacks: dict, infra: dict) -> dict[str, Any]:
         "continuous_accuracy": cont_acc,
         "snapshot_on_boot": snap_boot,
         "snapshot_accuracy": snap_acc,
+        "snapshot_random_delay": snap_delay,
         "backup_on_boot": bak_boot,
         "backup_accuracy": bak_acc,
         "snapshot_stacks": snaps,
@@ -627,7 +629,7 @@ def apply_plan(
                 on_active=f"{plan['snapshot_sec']}s",
                 accuracy=plan["snapshot_accuracy"],
                 unit="fluid-snapshot@%i.service",
-                randomized_delay="120s",
+                randomized_delay=plan["snapshot_random_delay"],
             ),
         )
 

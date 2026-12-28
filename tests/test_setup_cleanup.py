@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from fluid.ops.setup import (  # noqa: E402
+    build_plan,
+    load_jsonc,
     snapshot_instances,
     snapshot_stacks,
     stale_snapshot_instances,
@@ -109,6 +111,25 @@ def test_timer_body_rearms_from_inactive() -> None:
     assert "OnUnitActiveSec=" not in body, body
 
 
+def test_snapshot_timer_spreads_over_full_interval() -> None:
+    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
+    infra = load_jsonc(ROOT / "assets" / "infras.json")
+    plan = build_plan(cfg, stacks, infra)
+    delay = plan["snapshot_random_delay"]
+    assert delay == f"{plan['snapshot_sec']}s", (delay, plan["snapshot_sec"])
+    body = timer_body(
+        description="Test snapshot",
+        on_boot=plan["snapshot_on_boot"],
+        on_active=f"{plan['snapshot_sec']}s",
+        accuracy=plan["snapshot_accuracy"],
+        unit="fluid-snapshot@%i.service",
+        randomized_delay=delay,
+    )
+    assert f"RandomizedDelaySec={delay}" in body, body
+    assert "Persistent=true" not in body, body
+
+
 def test_timer_has_next_accepts_monotonic() -> None:
     assert timer_has_next({"NextElapseUSecRealtime": "", "NextElapseUSecMonotonic": "1h"})
     assert timer_has_next({"NextElapseUSecRealtime": "Wed 2026-12-23", "NextElapseUSecMonotonic": ""})
@@ -122,6 +143,7 @@ def main() -> int:
         test_no_stale_when_all_wanted,
         test_snapshot_stacks_includes_external_manifest,
         test_timer_body_rearms_from_inactive,
+        test_snapshot_timer_spreads_over_full_interval,
         test_timer_has_next_accepts_monotonic,
     ]
     for t in tests:

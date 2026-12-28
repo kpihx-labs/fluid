@@ -245,6 +245,7 @@ def main() -> int:
         "continuous_accuracy",
         "snapshot_on_boot",
         "snapshot_accuracy",
+        "snapshot_random_delay",
         "backup_on_boot",
         "backup_accuracy",
     ):
