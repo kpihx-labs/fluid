@@ -21,6 +21,8 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -80,31 +82,170 @@ def _snapshot_ext() -> str:
     return ".tar.zst" if shutil.which("zstd") else ".tar.gz"
 
 
+_TAR_HELPER_IMAGE_ENV = "FLUID_TAR_HELPER_IMAGE"
+_DEFAULT_TAR_HELPER_IMAGE = "alpine:latest"
+
+# GNU tar exit 1 on a live filesystem is a warning, not a truncated archive, when
+# the produced archive still passes full integrity verification below.
+_BENIGN_TAR_WARNINGS = ("file changed as we read it",)
+_ERR_MAX = 400
+
+# Snapshot context for logging from generic tar helpers without changing call sites.
+_LOG_STACK: ContextVar[str] = ContextVar("fluid_snapshot_stack", default="")
+_LOG_VOL: ContextVar[str] = ContextVar("fluid_snapshot_vol", default="")
+
+
 def _compress_cmd(dest: Path) -> list[str]:
     if dest.name.endswith(".tar.zst"):
         return ["zstd", "-q", "-c"]
     return ["gzip", "-c"]
 
 
-def _tar_dir(source: Path, dest: Path) -> bool:
-    """Stream `tar -C source .` through zstd/gzip into dest without shell."""
-    with dest.open("wb") as out:
-        comp = subprocess.Popen(
-            _compress_cmd(dest), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.DEVNULL
+def _decompress_cmd(dest: Path) -> list[str]:
+    cmd = _compress_cmd(dest)
+    if cmd and cmd[0] == "zstd":
+        return ["zstd", "-q", "-dc"]
+    if cmd and cmd[0] == "gzip":
+        return ["gzip", "-dc"]
+    return ["cat"]
+
+
+def _safe_err(raw: bytes | str) -> str:
+    """Sanitize a captured stderr excerpt for logs (never emit secrets)."""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    return fluidlog.redact(text).strip().replace("\r", " ").replace("\n", " | ")[:_ERR_MAX]
+
+
+def _verify_archive(dest: Path) -> tuple[bool, str]:
+    """Verify decompressor integrity and tar structure of a produced archive."""
+    try:
+        if not dest.is_file() or dest.stat().st_size == 0:
+            return False, "empty or missing archive"
+        decomp = subprocess.Popen(
+            _decompress_cmd(dest) + [str(dest)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        assert comp.stdin is not None
+        assert decomp.stdout is not None and decomp.stderr is not None
         tar = subprocess.Popen(
-            ["tar", "-C", str(source), "-cf", "-", "."],
-            stdout=comp.stdin,
-            stderr=subprocess.DEVNULL,
+            ["tar", "-tf", "-"],
+            stdin=decomp.stdout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
-        comp.stdin.close()
-        rc_tar = tar.wait()
-        rc_comp = comp.wait()
-    return rc_tar == 0 and rc_comp == 0
+        decomp.stdout.close()
+        _, tar_err = tar.communicate()
+        dec_err = decomp.stderr.read()
+        rc_dec = decomp.wait()
+        rc_tar = tar.returncode
+        err = _safe_err(dec_err) or _safe_err(tar_err)
+        if rc_dec != 0 or rc_tar != 0:
+            return False, err or f"verify rc_dec={rc_dec} rc_tar={rc_tar}"
+        return True, ""
+    except OSError as exc:
+        return False, _safe_err(str(exc))
 
 
-def _tar_volume(vol: str, dest_tar: Path) -> bool:
+def _discard_archive(dest: Path) -> None:
+    """Remove an incomplete or corrupt archive so no debris enters the snapshot."""
+    try:
+        dest.unlink(missing_ok=True)
+    except OSError as exc:
+        fluidlog.warning("snapshot archive cleanup failed path=%s err=%s", dest.name, _safe_err(str(exc)))
+
+
+def _is_benign_tar_warning(raw: bytes | str) -> bool:
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    return all(any(w in ln.lower() for w in _BENIGN_TAR_WARNINGS) for ln in lines)
+
+
+def _stream_tar(
+    dest: Path,
+    tar_cmd: list[str],
+    *,
+    vol: str | None = None,
+    stack: str | None = None,
+    helper: bool = False,
+) -> bool:
+    """Stream a tar command through zstd/gzip, verify the archive, log precisely."""
+    label_vol = vol if vol is not None else _LOG_VOL.get()
+    label_stack = stack if stack is not None else _LOG_STACK.get()
+    try:
+        with dest.open("wb") as out:
+            comp = subprocess.Popen(
+                _compress_cmd(dest), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.PIPE
+            )
+            assert comp.stdin is not None and comp.stderr is not None
+            try:
+                tar = subprocess.Popen(tar_cmd, stdout=comp.stdin, stderr=subprocess.PIPE)
+            except OSError:
+                comp.stdin.close()
+                comp.wait()
+                raise
+            comp.stdin.close()
+            assert tar.stderr is not None
+            tar_err = tar.stderr.read()
+            rc_tar = tar.wait()
+            comp_err = comp.stderr.read()
+            rc_comp = comp.wait()
+    except OSError as exc:
+        fluidlog.error(
+            "snapshot volume tar failed stack=%s vol=%s err=%s",
+            label_stack,
+            label_vol,
+            _safe_err(str(exc)),
+        )
+        _discard_archive(dest)
+        return False
+    tar_msg = _safe_err(tar_err)
+    comp_msg = _safe_err(comp_err)
+    details = "; ".join(
+        part
+        for part in (
+            f"helper_rc={rc_tar}" if helper else "",
+            f"tar={tar_msg}" if tar_msg else "",
+            f"compressor={comp_msg}" if comp_msg else "",
+        )
+        if part
+    )
+    ok, verify_err = _verify_archive(dest)
+    if ok and rc_comp == 0 and rc_tar == 1 and _is_benign_tar_warning(tar_err):
+        fluidlog.warning(
+            "snapshot volume tar warning stack=%s vol=%s rc_tar=%s rc_comp=%s — archive verified OK",
+            label_stack,
+            label_vol,
+            rc_tar,
+            rc_comp,
+        )
+        return True
+    if ok and rc_tar == 0 and rc_comp == 0:
+        return True
+    fluidlog.error(
+        "snapshot volume tar failed stack=%s vol=%s rc_tar=%s rc_comp=%s err=%s",
+        label_stack,
+        label_vol,
+        rc_tar,
+        rc_comp,
+        "; ".join(part for part in (details, f"verify={verify_err}" if verify_err else "") if part)[:_ERR_MAX],
+    )
+    _discard_archive(dest)
+    return False
+
+
+def _tar_dir(source: Path, dest: Path, *, vol: str | None = None, stack: str | None = None) -> bool:
+    """Stream `tar -C source .` through zstd/gzip into dest without shell."""
+    return _stream_tar(
+        dest,
+        ["tar", "-C", str(source), "-cf", "-", "."],
+        vol=vol,
+        stack=stack,
+    )
+
+
+def _tar_volume(vol: str, dest_tar: Path, *, stack: str | None = None) -> bool:
     r = subprocess.run(
         ["docker", "volume", "inspect", "-f", "{{.Mountpoint}}", vol],
         capture_output=True,
@@ -112,28 +253,31 @@ def _tar_volume(vol: str, dest_tar: Path) -> bool:
         check=False,
     )
     if r.returncode != 0 or not r.stdout.strip():
+        fluidlog.error(
+            "snapshot volume tar failed stack=%s vol=%s rc_inspect=%s err=%s",
+            stack if stack is not None else _LOG_STACK.get(),
+            vol,
+            r.returncode,
+            _safe_err(r.stderr),
+        )
         return False
     mp = Path(r.stdout.strip())
     if os.access(mp, os.R_OK | os.X_OK):
-        return _tar_dir(mp, dest_tar)
-    # Unreadable mountpoint (root-owned volume): stream via a short-lived alpine.
-    with dest_tar.open("wb") as out:
-        comp = subprocess.Popen(
-            _compress_cmd(dest_tar), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.DEVNULL
-        )
-        assert comp.stdin is not None
-        res = subprocess.run(
-            [
-                "docker", "run", "--rm", "--name", f"fluid-tar-snapshot-{dest_tar.stem}-{os.getpid()}", "--label", "fluid.helper=true", "-v", f"{vol}:/src:ro", "alpine:latest",
-                "tar", "-C", "/src", "-cf", "-", ".",
-            ],
-            stdout=comp.stdin,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        comp.stdin.close()
-        rc_comp = comp.wait()
-    return res.returncode == 0 and rc_comp == 0
+        return _tar_dir(mp, dest_tar, vol=vol, stack=stack)
+    # Unreadable mountpoint (root-owned volume): stream via a short-lived helper.
+    helper_image = os.environ.get(_TAR_HELPER_IMAGE_ENV) or _DEFAULT_TAR_HELPER_IMAGE
+    helper_name = f"fluid-tar-snapshot-{dest_tar.stem}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    return _stream_tar(
+        dest_tar,
+        [
+            "docker", "run", "--rm", "--name", helper_name,
+            "--label", "fluid.helper=true", "-v", f"{vol}:/src:ro", helper_image,
+            "tar", "-C", "/src", "-cf", "-", ".",
+        ],
+        vol=vol,
+        stack=stack,
+        helper=True,
+    )
 
 
 def _container_mounts(container: str) -> list[dict[str, Any]]:
@@ -444,26 +588,36 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
 
         print(f"snapshot {stack}@{identity} → {dests} keep={keep} (HTTP {UPLOAD_PATH})")
         ext = _snapshot_ext()
-        for v in vols:
-            archive = partial_dir / f"{v}{ext}"
-            if dry_run:
-                print(f"DRY {'SQLite online backup' if sqlite_live_path else 'tar'} volume {v} → {archive}")
-                continue
-            if sqlite_live_path:
+        stack_token = _LOG_STACK.set(stack)
+        try:
+            for v in vols:
+                vol_token = _LOG_VOL.set(v)
                 try:
-                    write_sqlite_archive(
-                        container,
-                        sqlite_live_path,
-                        archive,
-                        _compress_cmd(archive),
-                        volume=vol if resolved else None,
-                        sqlite_timeout_sec=assert_sqlite_timeout_sec(cfg),
-                    )
-                except RuntimeError as exc:
-                    fluidlog.error("snapshot failed stack=%s: %s", stack, exc)
-                    return 1
-            elif not _tar_volume(v, archive):
-                fluidlog.warning("snapshot volume skipped/failed stack=%s vol=%s", stack, v)
+                    archive = partial_dir / f"{v}{ext}"
+                    if dry_run:
+                        print(f"DRY {'SQLite online backup' if sqlite_live_path else 'tar'} volume {v} → {archive}")
+                        continue
+                    if sqlite_live_path:
+                        try:
+                            write_sqlite_archive(
+                                container,
+                                sqlite_live_path,
+                                archive,
+                                _compress_cmd(archive),
+                                volume=vol if resolved else None,
+                                sqlite_timeout_sec=assert_sqlite_timeout_sec(cfg),
+                            )
+                        except RuntimeError as exc:
+                            fluidlog.error("snapshot failed stack=%s: %s", stack, exc)
+                            return 1
+                    elif not _tar_volume(v, archive):
+                        # _tar_volume already logged the precise level/reason (verified
+                        # benign warning vs genuine failure) and removed corrupt output.
+                        return 1
+                finally:
+                    _LOG_VOL.reset(vol_token)
+        finally:
+            _LOG_STACK.reset(stack_token)
 
         if dry_run:
             for peer in dests:

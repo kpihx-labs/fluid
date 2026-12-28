@@ -31,6 +31,7 @@ test:
 	python3 tests/test_timer_selfheal.py
 	python3 tests/test_snapshot_sqlite_volume.py
 	python3 tests/test_snapshot_partial.py
+	python3 tests/test_snapshot_volume_tar.py
 	python3 tests/test_sqlite_helper.py
 	python3 tests/test_global_keep_cap.py
 

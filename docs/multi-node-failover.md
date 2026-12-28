@@ -112,7 +112,7 @@ Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **2** (`backup.
 | `native` | Service-owned HA (Postgres streaming, Vault raft, …) — Fluid does not push snapshots |
 | `continuous` | Syncthing: holder **sendonly**, K successors **receiveonly**, on `data_path`; default resync **30s**; `continuous apply` idempotently ensures `.stfolder` markers in every `data_path` and generates/persists a non-empty Syncthing GUI `apikey`, then `continuous/<stack>.json` + `fluid continuous status` reflect `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%) |
 
-The live SQLite helper archive timeout is configurable via `snapshot.sqlite_timeout_sec` in `fluid.jsonc` (validated `int > 0`); both `subprocess.run` and the helper's internal deadline derive from it.
+The live SQLite helper archive timeout is configurable via `snapshot.sqlite_timeout_sec` in `fluid.jsonc` (validated `int > 0`); both `subprocess.run` and the helper's internal deadline derive from it. Tar volume/dir snapshots (`_tar_volume`, `_tar_dir`) capture tar/compressor/helper stderr and verify the produced archive (full decompression + tar listing) before failing: a benign `tar` exit 1 (`file changed as we read it` on live files) with a verified archive logs `snapshot volume tar warning ... — archive verified OK` and continues, while a genuine failure logs `snapshot volume tar failed ... rc_tar rc_comp err`, removes the corrupt archive and fails the snapshot; the helper container name carries a short UUID suffix and its image is overridable via `FLUID_TAR_HELPER_IMAGE`.
 
 ### Continuous mode (Syncthing)
 
