@@ -51,24 +51,6 @@ def assert_sqlite_timeout_sec(cfg: dict) -> int:
     return raw
 
 
-def assert_backup_destinations(cfg: dict) -> list[str]:
-    """Return declared backup.destinations (empty = defaults), fail-closed on bad shape."""
-    bak = cfg.get("backup") or {}
-    if not isinstance(bak, dict):
-        raise AssertionError("fluid.jsonc backup section required")
-    raw = bak.get("destinations")
-    if raw is None:
-        return []
-    if not isinstance(raw, list) or not raw:
-        raise AssertionError("backup.destinations must be a non-empty list of strings")
-    for entry in raw:
-        if not isinstance(entry, str) or not entry.strip():
-            raise AssertionError("backup.destinations entries must be non-empty strings")
-    if len(set(raw)) != len(raw):
-        raise AssertionError("backup.destinations must not contain duplicates")
-    return raw
-
-
 def assert_no_hardcoded_identity(systemd_dir: pathlib.Path) -> None:
     """Forbid FLUID_IDENTITY= in systemd units; identity.conf + current_infra() only."""
     for unit in sorted(systemd_dir.glob("*.service")):
@@ -138,7 +120,6 @@ def main() -> int:
     assert bak.get("gpg_bin"), "backup.gpg_bin required"
     rc = bak.get("rclone") or {}
     assert "enabled" in rc and rc["enabled"] in (True, False), "backup.rclone.enabled bool"
-    assert_backup_destinations(cfg)
 
     for name, st in stacks["stacks"].items():
         assert st.get("placement") in ("single-writer", "replicated"), name
