@@ -219,6 +219,7 @@ def main() -> int:
     ):
         assert key in cont and cont[key] not in (None, ""), f"continuous.{key} required"
     assert int(cont["resync_interval_sec"]) >= 10
+    assert float(cont["helper_timeout_sec"]) > 0, "continuous.helper_timeout_sec > 0 required"
     assert int(sync.get("watch_sec") or 0) >= 1, "sync.watch_sec >= 1"
     snap = cfg.get("snapshot") or {}
     for key in ("interval_sec", "keep", "root"):

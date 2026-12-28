@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import posixpath
+import secrets
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,16 @@ from fluid.replication.sqlite_archive import write_sqlite_archive
 
 UPLOAD_PATH = "/api/v1/snapshot/upload"
 CHUNK_BYTES = 64 * 1024
+
+
+def new_snapshot_id() -> str:
+    """Unique, sortable snapshot id: UTC timestamp + short random suffix.
+
+    Concurrent invocations in the same second never share a `.partial` directory
+    or receiver id; the timestamp prefix keeps lexical rotation chronological.
+    """
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return f"{ts}-{secrets.token_hex(4)}"
 
 
 def _is_linux(infras: dict, peer: str) -> bool:
@@ -416,17 +427,17 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
             )
             return 1
 
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    snapshot_id = new_snapshot_id()
     stack_dir = snap_root / stack / identity
-    partial_dir = stack_dir / f"{ts}.partial"
-    final_dir = stack_dir / ts
+    partial_dir = stack_dir / f"{snapshot_id}.partial"
+    final_dir = stack_dir / snapshot_id
     created_here = False
     committed = False
     try:
         try:
             partial_dir.mkdir(parents=True, mode=0o700, exist_ok=not sqlite_online)
         except FileExistsError:
-            print(f"FAIL: {stack} snapshot already in progress for {ts}", file=sys.stderr)
+            print(f"FAIL: {stack} snapshot already in progress for {snapshot_id}", file=sys.stderr)
             return 1
         created_here = True
 
@@ -462,7 +473,7 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
         manifest = {
             "stack": stack,
             "source": identity,
-            "snapshot_id": ts,
+            "snapshot_id": snapshot_id,
             "volumes": vols,
             "keep": keep,
             "format": ext.lstrip("."),
@@ -495,7 +506,7 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
                 headers = {
                     "X-Fluid-Source": identity,
                     "X-Fluid-Stack": stack,
-                    "X-Fluid-Snapshot-Id": ts,
+                    "X-Fluid-Snapshot-Id": snapshot_id,
                     "X-Fluid-File": path.name,
                     "X-Fluid-Keep": str(keep),
                 }

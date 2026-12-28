@@ -40,7 +40,9 @@
     "status_dir": "$HOME/.local/share/fluid/continuous",
     "data_root": "$HOME/.local/share/fluid/data",
     "listen_addr": "tcp://0.0.0.0:22000",
-    "gui_addr": "127.0.0.1:8384"
+    "gui_addr": "127.0.0.1:8384",
+    // Timeout for generic root helper containers under load (config.xml / .stignore)
+    "helper_timeout_sec": 45
   },
   "backup": {
     // Central backup settings — stacks with backup=true are selected from stacks.jsonc.

@@ -76,6 +76,7 @@ def test_build_config_xml_preserves_existing_apikey() -> None:
             "data_root": "/tmp/unused-data",
             "listen_addr": "tcp://0.0.0.0:22000",
             "gui_addr": "127.0.0.1:8384",
+            "helper_timeout_sec": 45,
         }
     }
     stacks = {
@@ -167,6 +168,7 @@ def test_cmd_status_fails_closed_on_error_folder() -> None:
                 "data_root": str(Path(td) / "data"),
                 "listen_addr": "tcp://0.0.0.0:22000",
                 "gui_addr": "127.0.0.1:8384",
+                "helper_timeout_sec": 45,
             }
         }
         stacks = {
@@ -456,6 +458,7 @@ def test_cmd_apply_fails_closed_on_daemon_uid_mismatch() -> None:
                 "data_root": str(Path(td) / "data"),
                 "listen_addr": "tcp://0.0.0.0:22000",
                 "gui_addr": "127.0.0.1:8384",
+                "helper_timeout_sec": 45,
             }
         }
         stacks = {
@@ -511,6 +514,7 @@ def test_cmd_apply_writes_config_via_root_helper_when_config_dir_0700() -> None:
                 "data_root": str(Path(td) / "data"),
                 "listen_addr": "tcp://0.0.0.0:22000",
                 "gui_addr": "127.0.0.1:8384",
+                "helper_timeout_sec": 45,
             }
         }
         stacks = {

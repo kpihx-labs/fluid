@@ -16,9 +16,11 @@ import json
 import os
 import re
 import secrets
+import stat as stat_module
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -91,6 +93,23 @@ def continuous_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
         "listen_addr": str(c["listen_addr"]),
         "gui_addr": str(c["gui_addr"]),
     }
+
+
+def helper_timeout_sec(cfg: dict[str, Any] | None = None) -> float:
+    """Generic root helper timeout from fluid.jsonc (fail closed, no invented default)."""
+    c = (cfg if cfg is not None else load_cfg()).get("continuous") or {}
+    raw = c.get("helper_timeout_sec")
+    if raw in (None, ""):
+        raise SystemExit(
+            "FAIL: fluid.jsonc continuous.helper_timeout_sec required (no invented default)"
+        )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit("FAIL: fluid.jsonc continuous.helper_timeout_sec must be > 0") from exc
+    if value <= 0:
+        raise SystemExit("FAIL: fluid.jsonc continuous.helper_timeout_sec must be > 0")
+    return value
 
 
 def continuous_stacks(
@@ -281,14 +300,20 @@ def _apikey_from_xml_text(text: str) -> str:
 
 
 def _helper_config_exec(
-    config_dir: Path, script: str, *args: str, staged: Path | None = None
+    config_dir: Path,
+    script: str,
+    *args: str,
+    staged: Path | None = None,
+    timeout: float | None = None,
 ) -> tuple[bool, str]:
     """Run a minimal root helper container against the Fluid-owned Syncthing config dir.
 
     Respects Syncthing's 0700 `config/` — never chmod/chowns the directory or user
-    data, only reads or copies `config.xml` inside it.
+    data, only reads or copies `config.xml` inside it. Timeout comes from
+    `continuous.helper_timeout_sec` (no hardcoded magic in call sites).
     """
     image = (os.environ.get(MARKER_HELPER_IMAGE_ENV) or "").strip() or DEFAULT_MARKER_HELPER_IMAGE
+    effective_timeout = helper_timeout_sec() if timeout is None else timeout
     cmd = [
         "docker",
         "run",
@@ -313,7 +338,7 @@ def _helper_config_exec(
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=effective_timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"docker run helper: {exc}"
@@ -322,14 +347,14 @@ def _helper_config_exec(
     return True, r.stdout
 
 
-def read_config_text(path: Path) -> str:
+def read_config_text(path: Path, *, timeout: float | None = None) -> str:
     """Read a Fluid-owned Syncthing config file; fall back to a root helper on EACCES."""
     try:
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
     except PermissionError as exc:
-        ok, out = _helper_config_exec(path.parent, 'cat "/config/$1"', path.name)
+        ok, out = _helper_config_exec(path.parent, 'cat "/config/$1"', path.name, timeout=timeout)
         if not ok:
             raise RuntimeError(
                 f"cannot read Syncthing config {path} as host uid {os.getuid()} "
@@ -338,7 +363,7 @@ def read_config_text(path: Path) -> str:
         return out
 
 
-def write_config_text(path: Path, text: str) -> None:
+def write_config_text(path: Path, text: str, *, timeout: float | None = None) -> None:
     """Stage-and-copy config.xml via the minimal root helper container (always).
 
     Syncthing re-secures its `config/` directory to 0700 on startup. Host-side
@@ -366,6 +391,7 @@ def write_config_text(path: Path, text: str) -> None:
             str(daemon_uid),
             str(os.getgid()),
             staged=staged_path,
+            timeout=timeout,
         )
     finally:
         staged_path.unlink(missing_ok=True)
@@ -374,6 +400,371 @@ def write_config_text(path: Path, text: str) -> None:
             f"cannot write Syncthing config {path} via root helper: {reason}. "
             "Run `fluid setup` / check docker helper."
         )
+
+
+# --- Generic automatic .stignore for daemon-inaccessible paths -----------------
+
+STIGNORE_NAME = ".stignore"
+GENERATED_IGNORE_BEGIN = "# >>> fluid-generated: unwritable paths"
+GENERATED_IGNORE_END = "# <<< fluid-generated"
+IGNORE_SCAN_MAX_ENTRIES = 100_000
+IGNORE_SCAN_MAX_DEPTH = 32
+IGNORE_SCAN_MAX_SECONDS = 10.0
+IGNORE_MAX_PATTERNS = 5000
+_IGNORE_SPECIAL_RE = re.compile(r"([\\*?\[\]#!])")
+
+
+def daemon_can_access(st: os.stat_result, uid: int, gid: int) -> bool:
+    """POSIX check: can the daemon UID chmod/write this entry?
+
+    Root bypasses permissions. Otherwise chmod requires ownership; write access
+    requires group write for the daemon's group or world write.
+    """
+    if uid == 0:
+        return True
+    mode = st.st_mode
+    return (
+        st.st_uid == uid
+        or (st.st_gid == gid and bool(mode & 0o020))
+        or bool(mode & 0o002)
+    )
+
+
+def daemon_can_traverse(st: os.stat_result, uid: int, gid: int) -> bool:
+    """Can the daemon read and traverse this directory?"""
+    if daemon_can_access(st, uid, gid):
+        return True
+    mode = st.st_mode
+    return (
+        (st.st_gid == gid and (mode & 0o050) == 0o050)
+        or (mode & 0o005) == 0o005
+    )
+
+
+def _escape_ignore_pattern(rel: str) -> str:
+    """Escape gitignore metacharacters in a relative path (no leading slash)."""
+    escaped = _IGNORE_SPECIAL_RE.sub(r"\\\1", rel)
+    if escaped and escaped[0] in ("#", "!"):
+        escaped = "\\" + escaped
+    return escaped
+
+
+def scan_inaccessible_entries(
+    path: Path, uid: int, gid: int
+) -> list[tuple[str, bool]]:
+    """Bounded read-only scan of `path` for entries the daemon cannot chmod/write.
+
+    Returns `(pattern, is_dir)` pairs with patterns relative to `path`. Symlinks
+    are never followed; an inaccessible subtree is recorded without descending.
+    Entries whose ownership/mode cannot be stat'ed are never ignored (no guessing).
+    """
+    entries: list[tuple[str, bool]] = []
+    seen = 0
+    truncated = False
+    deadline = time.monotonic() + IGNORE_SCAN_MAX_SECONDS
+    skip_names = {DEFAULT_MARKER_NAME, STIGNORE_NAME}
+
+    for dirpath, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        if time.monotonic() > deadline or seen >= IGNORE_SCAN_MAX_ENTRIES:
+            truncated = True
+            dirnames[:] = []
+            break
+        cur = Path(dirpath)
+        try:
+            rel_dir = cur.relative_to(path)
+        except ValueError:
+            dirnames[:] = []
+            continue
+        depth = 0 if str(rel_dir) == "." else len(rel_dir.parts)
+        if depth >= IGNORE_SCAN_MAX_DEPTH:
+            truncated = True
+            dirnames[:] = []
+            continue
+
+        keep_dirs: list[str] = []
+        for name in [*dirnames, *filenames]:
+            if seen >= IGNORE_SCAN_MAX_ENTRIES:
+                truncated = True
+                break
+            if name in skip_names:
+                if name in dirnames:
+                    keep_dirs.append(name)
+                continue
+            child = cur / name
+            try:
+                st = os.lstat(child)
+            except OSError:
+                if name in dirnames:
+                    keep_dirs.append(name)
+                continue
+            seen += 1
+            rel = (rel_dir / name).as_posix() if str(rel_dir) != "." else name
+            is_dir = stat_module.S_ISDIR(st.st_mode)
+            if daemon_can_access(st, uid, gid):
+                if is_dir:
+                    keep_dirs.append(name)
+                continue
+            escaped = _escape_ignore_pattern(rel)
+            if is_dir:
+                entries.append((f"{escaped}/**", True))
+                if not daemon_can_traverse(st, uid, gid):
+                    entries.append((escaped, True))
+            else:
+                entries.append((escaped, False))
+        dirnames[:] = keep_dirs
+
+    if truncated:
+        fluidlog.warning(
+            "syncthing ignore scan bound reached path=%s entries=%d", path, seen
+        )
+    entries.sort(key=lambda item: item[0])
+    return entries[:IGNORE_MAX_PATTERNS]
+
+
+def _clean_ignore_patterns(patterns: list[str] | tuple[str, ...] | str | None) -> list[str]:
+    raw = [patterns] if isinstance(patterns, str) else list(patterns or [])
+    out: list[str] = []
+    for item in raw:
+        line = str(item).strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("/") or ".." in Path(line).parts:
+            continue
+        out.append(line)
+    return out
+
+
+def declared_ignore_patterns(
+    st: dict[str, Any] | None,
+    rep: dict[str, Any],
+    cfg: dict[str, Any],
+) -> list[str]:
+    """Collect declarative ignore patterns from replication.ignore / continuous.ignore."""
+    sources: list[Any] = [
+        (cfg.get("continuous") or {}).get("ignore"),
+        ((st or {}).get("replication") or {}).get("ignore"),
+        rep.get("ignore"),
+    ]
+    out: list[str] = []
+    for source in sources:
+        out.extend(_clean_ignore_patterns(source))
+    return list(dict.fromkeys(out))
+
+
+def _strip_generated_block(text: str) -> list[str]:
+    """Remove every delimited fluid-generated block, preserving all other lines verbatim."""
+    lines: list[str] = []
+    in_block = False
+    for line in text.splitlines():
+        if line.strip() == GENERATED_IGNORE_BEGIN:
+            in_block = True
+            continue
+        if in_block:
+            if line.strip() == GENERATED_IGNORE_END:
+                in_block = False
+            continue
+        lines.append(line)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def merge_stignore_text(
+    existing: str, declared: list[str], generated: list[str]
+) -> str:
+    """Idempotently merge user patterns, declared patterns and the generated block."""
+    user_lines = _strip_generated_block(existing)
+    user_set = set(user_lines)
+    patterns = list(
+        dict.fromkeys(
+            [
+                *(p for p in _clean_ignore_patterns(declared) if p not in user_set),
+                *_clean_ignore_patterns(generated),
+            ]
+        )
+    )
+    if not patterns:
+        return ("\n".join(user_lines) + "\n") if user_lines else ""
+    block = [GENERATED_IGNORE_BEGIN, *patterns, GENERATED_IGNORE_END]
+    return "\n".join([*user_lines, *([""] if user_lines else []), *block]) + "\n"
+
+
+def _helper_root_exec(
+    data_path: Path,
+    script: str,
+    *args: str,
+    staged: Path | None = None,
+    timeout: float | None = None,
+) -> tuple[bool, str]:
+    """Run a minimal root helper container against a declared data_path.
+
+    Mirrors `_helper_config_exec`: stages a payload outside the mounted directory,
+    never chmod/chowns user data recursively, and fails closed with a clear reason.
+    """
+    image = (os.environ.get(MARKER_HELPER_IMAGE_ENV) or "").strip() or DEFAULT_MARKER_HELPER_IMAGE
+    effective_timeout = helper_timeout_sec() if timeout is None else timeout
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--label",
+        "fluid.helper=true",
+        "--user",
+        "0:0",
+        *(["-v", f"{staged}:/src/payload:ro"] if staged is not None else []),
+        "-v",
+        f"{data_path}:/data",
+        image,
+        "sh",
+        "-c",
+        script,
+        "sh",
+        *args,
+    ]
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=effective_timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"docker run helper: {exc}"
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "").strip() or f"rc={r.returncode}"
+    return True, r.stdout
+
+
+def read_stignore_text(path: Path, *, timeout: float | None = None) -> str:
+    """Read `.stignore` directly, falling back to the generic root helper on EACCES."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except PermissionError as exc:
+        ok, out = _helper_root_exec(path.parent, 'cat "/data/$1"', path.name, timeout=timeout)
+        if not ok:
+            raise RuntimeError(
+                f"cannot read Syncthing ignore file {path} as host uid {os.getuid()} "
+                f"or via root helper: {out}"
+            ) from exc
+        return out
+
+
+def write_stignore_text(
+    path: Path, text: str, *, timeout: float | None = None
+) -> None:
+    """Write `.stignore` directly when permitted, else via the generic root helper.
+
+    Preserves an existing file's ownership/mode (in-place truncate); a new file is
+    owned by the declared data_path owner. Fails closed if the helper cannot write.
+    """
+    try:
+        path.write_text(text, encoding="utf-8")
+        return
+    except PermissionError as exc:
+        try:
+            st = path.parent.stat()
+        except OSError as stat_exc:
+            raise RuntimeError(
+                f"cannot stat data_path {path.parent} for ignore write: {stat_exc}"
+            ) from stat_exc
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix="fluid-ignore-", suffix=".stignore", delete=False
+        ) as staged:
+            staged.write(text)
+            staged_path = Path(staged.name)
+        try:
+            ok, reason = _helper_root_exec(
+                path.parent,
+                'dest="/data/$1"; '
+                'if [ -f "$dest" ]; then cat /src/payload > "$dest"; '
+                'else cat /src/payload > "$dest" && chown "$2:$3" "$dest" && chmod 644 "$dest"; fi',
+                path.name,
+                str(st.st_uid),
+                str(st.st_gid),
+                staged=staged_path,
+                timeout=timeout,
+            )
+        finally:
+            staged_path.unlink(missing_ok=True)
+        if not ok:
+            raise RuntimeError(
+                f"cannot write Syncthing ignore file {path} via root helper: {reason}. "
+                "Run `fluid setup` / check docker helper."
+            ) from exc
+
+
+def _post_rest(gui_addr: str, apikey: str, path: str, timeout: float = 2.0) -> bool:
+    base = gui_addr if "://" in gui_addr else f"http://{gui_addr}"
+    req = urllib.request.Request(
+        base + path, data=b"", headers={"X-API-Key": apikey}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+def trigger_folder_rescan(gui_addr: str, apikey: str, folder: str) -> bool:
+    """Ask Syncthing to rescan one folder after `.stignore` changes (API key never logged)."""
+    if not apikey:
+        return False
+    return _post_rest(
+        gui_addr,
+        apikey,
+        f"/rest/db/scan?folder={urllib.parse.quote(folder, safe='')}",
+    )
+
+
+def ensure_ignore_file(
+    path: Path,
+    *,
+    daemon_identity: tuple[int, int] | None = None,
+    cont: dict[str, dict[str, Any]] | None = None,
+    declared: list[str] | None = None,
+    folder: str = "",
+    gui_addr: str = "",
+    apikey: str = "",
+    stack_name: str = "",
+    timeout: float | None = None,
+) -> bool:
+    """Regenerate the delimited `.stignore` block for daemon-inaccessible paths.
+
+    Only entries the daemon provably cannot chmod/write are ignored, so genuine
+    pull errors still surface in `folder_health`. Returns True when changed.
+    """
+    if daemon_identity is None:
+        daemon_identity = desired_syncthing_identity(cont)
+    if daemon_identity is None:
+        return False
+    ignore_path = path / STIGNORE_NAME
+    existing = read_stignore_text(ignore_path, timeout=timeout)
+    declared_list = declared or []
+    detected = scan_inaccessible_entries(path, daemon_identity[0], daemon_identity[1])
+    generated = [pattern for pattern, _is_dir in detected]
+    if not declared_list and not generated and GENERATED_IGNORE_BEGIN not in existing:
+        return False
+    merged = merge_stignore_text(existing, declared_list, generated)
+    if merged == existing:
+        return False
+    write_stignore_text(ignore_path, merged, timeout=timeout)
+    fluidlog.info(
+        "syncthing ignore regenerated stack=%s path=%s patterns=%d",
+        stack_name,
+        path,
+        len(generated),
+    )
+    if folder and gui_addr and apikey:
+        if not trigger_folder_rescan(gui_addr, apikey, folder):
+            fluidlog.warning(
+                "syncthing rescan request failed stack=%s folder=%s (retry on next status)",
+                stack_name,
+                folder,
+            )
+    return True
 
 
 def config_apikey(config_dir: Path) -> str | None:
@@ -387,7 +778,7 @@ def config_apikey(config_dir: Path) -> str | None:
     return None
 
 
-def ensure_apikey(config_path: Path) -> str:
+def ensure_apikey(config_path: Path, *, timeout: float | None = None) -> str:
     """Persist a non-empty random GUI API key in config.xml (idempotent, value never logged).
 
     An empty `gui.apikey` makes Syncthing reject every `/rest/*` call with 403.
@@ -407,7 +798,7 @@ def ensure_apikey(config_path: Path) -> str:
         elem = ET.SubElement(gui, "apikey")
     elem.text = key
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    write_config_text(config_path, pretty_xml(root))
+    write_config_text(config_path, pretty_xml(root), timeout=timeout)
     return key
 
 
@@ -497,7 +888,7 @@ def _create_marker_in_container(
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=helper_timeout_sec(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"docker exec {container}: {exc}"
@@ -549,7 +940,7 @@ def _create_marker_in_helper(path: Path, marker: str) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=helper_timeout_sec(),
         )
         reason = (r.stderr or r.stdout or "").strip()
         if r.returncode != 0:
@@ -1169,7 +1560,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
         name: info for name, info in cont.items()
         if args.identity in (info["stack"].get("carriers") or [])
     }
-    check_syncthing_identity(local_cont)
+    daemon_identity = check_syncthing_identity(local_cont)
+    helper_timeout = helper_timeout_sec(cfg)
 
     # Persist our real Syncthing device ID so peer carriers can discover it via /api/v1/replication
     real_local = local_device_id_from_home(config_dir)
@@ -1188,7 +1580,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
     # `folder marker missing (this indicates potential data loss)`.
     ensure_folder_markers(cont, cfg, config_dir)
     config_path = active_config_path(config_dir)
-    old_xml = read_config_text(config_path)
+    old_xml = read_config_text(config_path, timeout=helper_timeout)
     existing_apikey = _apikey_from_xml_text(old_xml)
     root, meta = build_config_xml(
         identity=args.identity,
@@ -1207,9 +1599,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
     config_changed = old_xml != xml_text
     if config_changed:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        write_config_text(config_path, xml_text)
+        write_config_text(config_path, xml_text, timeout=helper_timeout)
         if config_path != config_dir / "config.xml":
-            write_config_text(config_dir / "config.xml", xml_text)
+            write_config_text(config_dir / "config.xml", xml_text, timeout=helper_timeout)
         # Reload fluid-syncthing container so it picks up updated devices/folders/apikey
         subprocess.run(
             ["docker", "restart", "fluid-syncthing"],
@@ -1218,7 +1610,11 @@ def cmd_apply(args: argparse.Namespace) -> int:
             check=False,
         )
     # Final safety net: never leave an empty GUI apikey (403 on every /rest/* call).
-    apikey = ensure_apikey(config_path) or existing_apikey or secrets.token_hex(16)
+    apikey = (
+        ensure_apikey(config_path, timeout=helper_timeout)
+        or existing_apikey
+        or secrets.token_hex(16)
+    )
     ensure_folder_markers(cont, cfg, config_dir)
     (config_dir / "fluid-meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
@@ -1255,6 +1651,16 @@ def cmd_apply(args: argparse.Namespace) -> int:
         ftype = "sendonly" if args.identity == holder else "receiveonly"
         peers = [p for p in [holder, *window] if p != args.identity]
         fid = folder_id(name)
+        ensure_ignore_file(
+            path,
+            daemon_identity=daemon_identity,
+            declared=declared_ignore_patterns(st, rep, cfg),
+            folder=fid,
+            gui_addr=gui,
+            apikey=apikey,
+            stack_name=name,
+            timeout=helper_timeout,
+        )
         db = probe_db_status(gui, apikey, fid)
         health = folder_health(db, probe_connections(gui, apikey) if db is not None else None)
         latencies: dict[str, Any] = {

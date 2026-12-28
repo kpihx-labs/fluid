@@ -154,11 +154,18 @@ def replication_of(
             cap = global_snapshot_keep(fluid_cfg) if fluid_cfg is not None else None
         except ValueError:
             cap = None  # continuous-only cfg may omit snapshot.keep
+        declared_ignore: list[str] = []
+        for source in (cont.get("ignore"), r.get("ignore")):
+            if isinstance(source, str):
+                declared_ignore.extend([source])
+            elif isinstance(source, (list, tuple)):
+                declared_ignore.extend(str(item) for item in source)
         return {
             "mode": "continuous",
             "interval_sec": max(10, interval),
             "data_path": data_path,
             "data_volume": r.get("data_volume") or "",
+            "ignore": list(dict.fromkeys(p.strip() for p in declared_ignore if p.strip())),
             "keep": max(1, min(int(r["keep"]), cap)) if "keep" in r and cap is not None else (
                 int(r["keep"]) if "keep" in r else None
             ),
