@@ -603,3 +603,24 @@ skipped, leaving the running stack untouched until the next watch cycle.
 `test_watch_skips_zombie_stop_on_api_lookup_failure` in `tests/test_zombie_guard.py`
 asserts `compose_down` is never called on a timed-out `/status/<stack>` lookup;
 `make test` → **16/16 pass**.
+
+---
+
+## 2026-12-28 — 24. History Explorer human-readable Range presets & UI audit
+
+**What changed.** Fixed the History Explorer preset chips that rendered raw seconds
+(`3600`, `21600`, `86400`, `604800`, `2592000`, `7776000`) and an empty button for the unbounded
+preset: `initExplorerControls()` had destructured `rangePresets` as `[key, label]` while the second
+tuple element is the duration in seconds. Chips now render `1h`, `6h`, `24h`, `7d`, `30d`, `90d`,
+`All`, with seconds kept only in JS config and `data-seconds` attributes; `aria-pressed`,
+`applyPreset()`, `openHistory({hours})`, and the `#history-range-hint` summary stay aligned.
+
+**Human-readability audit.** `durationLabel()` now formats days (`2h 15m`, `5d 3h`); stats show
+singular/plural fix counts, a human duration span, `X of Y fixes` when downsampled, and named
+sources instead of raw keys; popups use source names and `±100 m` accuracy; source chips use
+consistent human names; the Sources hint reads `All sources`; accuracy/no-fix labels carry plain
+tooltips. Zero inline scripts/handlers (strict CSP preserved), `node --check www/app.js` OK.
+
+**Verification.** Regression test `test_history_explorer_range_presets_are_human_readable` in
+`tests/test_history_explorer.py`; `uv run --offline pytest -q` → **57 passed**; root `make test` →
+**PASS**.

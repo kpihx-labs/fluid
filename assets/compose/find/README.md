@@ -806,3 +806,44 @@ WebSocket-auth and volume-mount iterations — see [CHANGELOG.md](CHANGELOG.md).
 | SSE agent shows no `Live SSE` badge | `find-agent.py` requires an HTTPS `FIND_URL` and a device-scoped token (connector tokens get `403`). Verify `/api/device/stream` with `curl -N -H "Authorization: Bearer $FIND_TOKEN"`; check that the reverse proxy does not buffer `text/event-stream` (`X-Accel-Buffering: no` is set by Find). |
 | Collector exits silently on schedule | `flock -n` on `$FIND_STATE_DIR/collector.lock` means an overlapping run exits `0` by design. Check for long `ring` actions or a stuck previous run. |
 | Location stuck on `ip` or `derp` | No GPS, BeaconDB, phone witness or anchor matched. Add a phone/tablet with GPS on the same Wi-Fi, or create a manual network anchor in **Manage → Locations**; a phone GPS fix with `accuracy_m <= 150` auto-learns nearby BSSIDs. DERP regions are ~500 km coarse estimates, and global `public_ip` always beats DERP. |
+
+---
+
+## 13. History Explorer (unified location trails & playback)
+
+The **History** button in the top bar opens the History Explorer: a unified, multi-device location
+trail view with timeline playback and data export. It supersedes the per-device "History Trail"
+control while keeping the legacy endpoint for compatibility.
+
+**Controls (all visible text is human-readable, no raw second counts):**
+- **Range** — quick presets `1h`, `6h`, `24h`, `7d`, `30d`, `90d`, `All`, plus exact `From` / `To`
+  `datetime-local` fields (second precision). Seconds are kept only in JS config / `data-seconds`
+  attributes; the range hint spells out the active selection (`Last 24 hours`,
+  `All recorded history`, `Custom range`).
+- **Devices** — multi-select checkboxes with trail colour swatches, `Select all` / `None`.
+- **Sources** — human-named chips (`GPS`, `OwnTracks`, `OsmAnd`, `Find Hub`, `FMD`, `BeaconDB`,
+  `Known location`, `Witness`, `IP estimate`, `Coarse region`); no chip selected means all sources.
+- **Max accuracy (m)** and **Include no-fix** — strict accuracy cap (`accuracy_m <= value`, with
+  unknown accuracy excluded) and optional reports without coordinates.
+- **Load History** / **Clear Trail**, **Export** (`GPX`, `GeoJSON`, `CSV`, `JSON`), and the
+  playback bar (`▶ Play` / `❚❚ Pause`, `1x` / `5x` / `20x`, scrubber, timestamp readout).
+- Results show singular/plural fix counts, total trail distance in `km`, a human duration span
+  (e.g. `2h 15m`, `5d 3h`), per-device source breakdowns, and popups with `±<n> m` accuracy.
+  When tile servers are unavailable, trails render on the offline grid.
+
+**API (admin session + CSRF):**
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/admin/history` | Unified structured payload: `from_ts`, `to_ts`, `total_points`, `devices[]` with `id`, `name`, `category`, `count`, `raw_count`, `distance_km`, `first_ts`, `last_ts`, `sources`, and ordered `points[]` (`ts`, `received_at`, `lat`, `lon`, `accuracy_m`, `source`, `battery`, `attribution`). |
+| `GET /api/admin/history/export` | Same filters with `format=gpx\|geojson\|csv\|json` (default `geojson`) and `raw=true\|false` (default `true`); returns `Content-Disposition: attachment; filename="find-history_..."`. |
+| `GET /api/admin/devices/{id}/history` | Backward-compatible flat `list[dict]` per device; accepts the same filters. |
+
+Common query parameters: `from_ts` / `to_ts` (UNIX epoch seconds or ISO-8601; naive ISO is UTC),
+`hours` (fallback range only when no explicit bounds are given), `device_ids` (comma-separated),
+`sources` (comma-separated), `max_accuracy_m`, `include_no_fix=true`, `max_points` (default `5000`,
+`0` = raw; downsampling always preserves endpoints). Ranges are inclusive to the second.
+
+**Retention:** `FIND_HISTORY_DAYS` (config `history_days`, default **`365`**) prunes reports older
+than the window; **`0` = unlimited** (no report age pruning, while sessions and login attempts are
+still pruned). Invalid values (< `0`) fail startup. Increasing the window or setting `0` never
+deletes existing history; decreasing it prunes old reports on the next prune cycle.

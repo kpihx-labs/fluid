@@ -421,3 +421,37 @@ def test_ui_contract_and_strict_csp(factory):
         ):
             assert marker in script
         assert client.get("/static/style.css").text.find(".explorer {") >= 0
+
+
+def test_history_explorer_range_presets_are_human_readable():
+    """Preset chips show clean human labels; raw seconds stay in config / data attributes."""
+    html = (ROOT / "www/index.html").read_text()
+    script = (ROOT / "www/app.js").read_text()
+    assert 'id="range-presets"' in html
+    assert 'id="history-range-hint"' in html
+    block = re.search(r"const rangePresets = \[(.*?)\];", script, re.S)
+    assert block, "rangePresets definition missing"
+    entries = re.findall(r"\[\s*'([^']*)'\s*,\s*(\d+|null)\s*\]", block.group(1))
+    assert [label for label, _ in entries] == ["1h", "6h", "24h", "7d", "30d", "90d", "All"]
+    assert [seconds for _, seconds in entries] == [
+        "3600", "21600", "86400", "604800", "2592000", "7776000", "null",
+    ]
+    assert all(label.strip() for label, _ in entries), "no empty preset label"
+    render = re.search(
+        r"\$\('range-presets'\)\.replaceChildren\(\.\.\.rangePresets\.map"
+        r"\(\(\[\s*label\s*,\s*seconds\s*\]\)(.*?)\}\)\);",
+        script, re.S,
+    )
+    assert render, "preset chip renderer missing"
+    assert "button(label, () => applyPreset(label)" in render.group(1)
+    assert "chip.dataset.seconds = String(seconds)" in render.group(1)
+    assert "button(seconds" not in script
+    for raw in ("3600", "21600", "86400", "604800", "2592000", "7776000"):
+        assert f"'{raw}'" not in script and f'"{raw}"' not in script
+        assert raw not in html
+    assert "All recorded history" in script and "Custom range" in script
+    # Other visible History Explorer surfaces also use human formatting.
+    assert "All sources" in html
+    assert "sourceName(point.source)" in script
+    assert "`±${point.accuracy_m} m`" in script
+    assert "[86400, 'd'], [3600, 'h'], [60, 'm'], [1, 's']" in script

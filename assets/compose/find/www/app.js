@@ -17,15 +17,29 @@ const trailColors = [
   '#73e5c7', '#f0bf6a', '#7cb7ff', '#ff8fa3', '#c39bff', '#9be870',
   '#ff9f68', '#5ce1e6', '#f7d774', '#ff7ec9', '#8fa8ff', '#b4f07a',
 ];
+// [visible label, seconds] — seconds stay in data-only config, never in button text.
 const rangePresets = [
   ['1h', 3600], ['6h', 21600], ['24h', 86400], ['7d', 604800],
-  ['30d', 2592000], ['90d', 7776000], ['all', null],
+  ['30d', 2592000], ['90d', 7776000], ['All', null],
 ];
+const rangeHints = {
+  '1h': 'Last 1 hour', '6h': 'Last 6 hours', '24h': 'Last 24 hours',
+  '7d': 'Last 7 days', '30d': 'Last 30 days', '90d': 'Last 90 days',
+  All: 'All recorded history', custom: 'Custom range',
+};
+const sourceShortNames = {
+  gps: 'GPS', anchor: 'Known location', beacondb: 'BeaconDB',
+  'phone-witness': 'Phone witness', 'ble-witness': 'BLE witness',
+  ip: 'IP estimate', derp: 'Coarse region', fmdn: 'Find Hub', fmd: 'FMD',
+  owntracks: 'OwnTracks', osmand: 'OsmAnd',
+};
+const sourceName = (key) => sourceShortNames[key] || (key ? String(key) : 'Unknown source');
 const historySourceChips = [
-  ['gps', 'GPS'], ['owntracks', 'OwnTracks'], ['osmand', 'OsmAnd'],
-  ['fmdn', 'Find Hub'], ['fmd', 'FMD'], ['beacondb', 'Wi-Fi'],
-  ['anchor', 'Anchor'], ['phone-witness,ble-witness', 'Witness'],
-  ['ip', 'IP'], ['derp', 'DERP'],
+  ['gps', sourceShortNames.gps], ['owntracks', sourceShortNames.owntracks],
+  ['osmand', sourceShortNames.osmand], ['fmdn', sourceShortNames.fmdn],
+  ['fmd', sourceShortNames.fmd], ['beacondb', sourceShortNames.beacondb],
+  ['anchor', sourceShortNames.anchor], ['phone-witness,ble-witness', 'Witness'],
+  ['ip', sourceShortNames.ip], ['derp', sourceShortNames.derp],
 ];
 let csrf, fleet = [], selected, poll, noticeTimer, refreshing = false, sessionVersion = 0;
 let map, markers, trail, tiles, mapAttempt, tileCount = 0;
@@ -155,12 +169,14 @@ function inputEpoch(text) {
 }
 
 function durationLabel(seconds) {
-  const units = [[3600, 'h'], [60, 'm'], [1, 's']];
-  return units.flatMap(([size, unit]) => {
-    const count = Math.floor(seconds / size);
-    seconds %= size;
+  let left = Math.max(0, Math.round(seconds));
+  const units = [[86400, 'd'], [3600, 'h'], [60, 'm'], [1, 's']];
+  const parts = units.flatMap(([size, unit]) => {
+    const count = Math.floor(left / size);
+    left %= size;
     return count ? [`${count}${unit}`] : [];
-  }).join(' ');
+  });
+  return parts.join(' ') || '0s';
 }
 
 function visibleDevices() {
@@ -537,9 +553,9 @@ function explorerColor(deviceId) {
   return trailColors[(index < 0 ? 0 : index) % trailColors.length];
 }
 
-function applyPreset(key) {
-  explorer.preset = key;
-  const preset = rangePresets.find(([name]) => name === key);
+function applyPreset(label) {
+  explorer.preset = label;
+  const preset = rangePresets.find(([name]) => name === label);
   if (preset && preset[1] != null) {
     const now = Math.floor(Date.now() / 1000);
     $('history-to').value = localInputValue(now);
@@ -555,6 +571,7 @@ function renderPresetChips() {
   for (const chip of $('range-presets').querySelectorAll('button')) {
     chip.setAttribute('aria-pressed', String(chip.dataset.preset === explorer.preset));
   }
+  $('history-range-hint').textContent = rangeHints[explorer.preset] || rangeHints.custom;
 }
 
 function renderSourceChips() {
@@ -569,9 +586,10 @@ function setCustomRange() {
 }
 
 function initExplorerControls() {
-  $('range-presets').replaceChildren(...rangePresets.map(([key, label]) => {
-    const chip = button(label, () => applyPreset(key), 'chip-button');
-    chip.dataset.preset = key;
+  $('range-presets').replaceChildren(...rangePresets.map(([label, seconds]) => {
+    const chip = button(label, () => applyPreset(label), 'chip-button');
+    chip.dataset.preset = label;
+    if (seconds != null) chip.dataset.seconds = String(seconds);
     return chip;
   }));
   $('history-sources').replaceChildren(...historySourceChips.map(([value, label]) => {
@@ -660,8 +678,8 @@ async function openHistory(options = {}) {
   }
   if (options.deviceIds) explorer.devices = new Set(options.deviceIds);
   if (options.hours) {
-    const key = rangePresets.find(([, seconds]) => seconds === options.hours * 3600)?.[0];
-    applyPreset(key || '24h');
+    const label = rangePresets.find(([, seconds]) => seconds === options.hours * 3600)?.[0];
+    applyPreset(label || '24h');
   } else if (!$('history-from').value) applyPreset('24h');
   renderExplorerDevices();
   renderSourceChips();
@@ -753,26 +771,36 @@ async function loadExplorerHistory() {
   } catch (error) { notify(error.message); }
 }
 
+function fixLabel(count) {
+  return `${count} ${count === 1 ? 'fix' : 'fixes'}`;
+}
+
 function renderHistoryStats(payload) {
   const bar = $('history-stats');
   const first = payload.from_ts ?? payload.devices.find((device) => device.first_ts != null)?.first_ts;
   const last = payload.to_ts ?? [...payload.devices].reverse().find((device) => device.last_ts != null)?.last_ts;
   const distance = payload.devices.reduce((sum, device) => sum + device.distance_km, 0);
+  const span = first != null && last != null
+    ? `${exactDate(first)} → ${exactDate(last)} (${durationLabel(last - first)})`
+    : 'No time span';
   const summary = element('div', '', 'stats-summary');
   summary.append(
-    element('span', `${payload.total_points} fixes`),
+    element('span', fixLabel(payload.total_points)),
     element('span', `${distance.toFixed(2)} km`),
-    element('span', first != null && last != null ? `${exactDate(first)} → ${exactDate(last)}` : 'No time span'),
+    element('span', span),
   );
   const breakdown = element('div', '', 'stats-devices');
   for (const device of payload.devices) {
     const item = element('span', '', 'stats-device');
     const swatch = element('span', '', 'trail-swatch');
     swatch.style.background = explorerColor(device.id);
-    const sourceSummary = Object.entries(device.sources).map(([name, count]) => `${name}:${count}`).join(', ');
+    const sourceSummary = Object.entries(device.sources)
+      .map(([name, count]) => `${sourceName(name)}: ${count}`).join(', ');
+    const fixes = device.raw_count !== device.count
+      ? `${device.count} of ${device.raw_count} fixes`
+      : fixLabel(device.count);
     item.append(swatch, element('strong', device.name), element('small',
-      `${device.count}${device.raw_count !== device.count ? ` / ${device.raw_count} raw` : ''} fixes · ` +
-      `${device.distance_km.toFixed(2)} km · ${sourceSummary}`));
+      `${fixes} · ${device.distance_km.toFixed(2)} km · ${sourceSummary}`));
     breakdown.append(item);
   }
   bar.replaceChildren(summary, breakdown);
@@ -794,8 +822,8 @@ function pointPopup(point) {
   const details = element('dl');
   for (const [label, value] of [
     ['Time', exactDate(point.ts)],
-    ['Source', sources[point.source] || point.source || '—'],
-    ['Accuracy', point.accuracy_m == null ? '—' : `± ${point.accuracy_m} m`],
+    ['Source', sourceName(point.source)],
+    ['Accuracy', point.accuracy_m == null ? '—' : `±${point.accuracy_m} m`],
     ['Battery', point.battery == null ? '—' : `${point.battery}%`],
     ['Coordinates', `${point.lat.toFixed(6)}, ${point.lon.toFixed(6)}`],
   ]) details.append(element('dt', label), element('dd', value));
