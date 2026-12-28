@@ -102,12 +102,15 @@ foreach ($accounts as $acc) {
     exec($cmd, $out, $rc);
 
     $failFile = "/tmp/mail-sync-fail-{$id}.cnt";
+    $okFile = "/tmp/mail-sync-ok-{$id}.ts";
     if ($rc !== 0) {
         $fails = (is_file($failFile) ? (int)trim((string)@file_get_contents($failFile)) : 0) + 1;
         @file_put_contents($failFile, (string)$fails);
         $detail = trim(implode(' | ', array_slice($out, 0, 3)));
         fwrite(STDERR, sprintf("[mail-fast-sync] WARN account=%d email=%s rc=%d fails=%d %s\n", $id, $email, $rc, $fails, $detail));
-        if ($fails >= 3) {
+        $lastOk = is_file($okFile) ? (int)trim((string)@file_get_contents($okFile)) : 0;
+        $stale = $lastOk > 0 && ($now - $lastOk) > $staleThresholdSec;
+        if ($fails >= 3 || $stale) {
             maybeAlert(
                 $id,
                 $userId,
@@ -120,25 +123,6 @@ foreach ($accounts as $acc) {
     }
 
     @unlink($failFile);
-
-    // Re-check last_mailbox_sync after sync to detect silent auth skips.
-    try {
-        $check = $pdo->prepare("SELECT last_mailbox_sync FROM {$accountsTable} WHERE id = ?");
-        $check->execute([$id]);
-        $lastSync = (int)$check->fetchColumn();
-        if ($lastSync > 0 && ($now - $lastSync) > $staleThresholdSec) {
-            $staleMin = (int)floor(($now - $lastSync) / 60);
-            maybeAlert(
-                $id,
-                $userId,
-                $email,
-                sprintf('Account has not updated its mailbox sync for %d minutes. Re-check IMAP/OAuth status.', $staleMin),
-                $alertCooldownSec
-            );
-        } else {
-            @unlink("/tmp/mail-sync-alert-{$id}.ts");
-        }
-    } catch (Throwable) {
-        // Non-fatal
-    }
+    @unlink("/tmp/mail-sync-alert-{$id}.ts");
+    @file_put_contents($okFile, (string)time());
 }
