@@ -4,6 +4,9 @@
  * 1. Sidebar Nested Tree (Vaultwarden-style)
  * ========================================================================= */
 .cl-section {
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-x: hidden;
   border-top: 1px solid var(--color-border, #e5e5e5);
   margin-top: 8px;
   padding: 10px 8px 14px;
@@ -141,6 +144,7 @@
   list-style: none;
   margin: 0;
   padding: 0;
+  min-width: 0;
 }
 
 .cl-tree-children {
@@ -158,6 +162,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   min-height: 32px;
   padding: 2px 6px;
   border-radius: var(--border-radius-large, 8px);
@@ -313,9 +318,9 @@
   padding: 12px 20px 12px 54px;
   border-bottom: 1px solid var(--color-border, #e5e5e5);
   background: var(--color-main-background, #fff);
-  position: sticky;
-  top: 0;
-  z-index: 10;
+  /* Static flow inside `.cl-listview-main`: no needless stacking context that
+     could paint over Nextcloud's pickers, popovers or mobile navigation. */
+  position: static;
 }
 
 .cl-toolbar-left {
@@ -546,8 +551,8 @@
 }
 
 .cl-badge-recurring {
-  background: rgba(0, 130, 201, 0.18) !important;
-  color: #4db8ff !important;
+  background: var(--color-primary-element-light, rgba(0, 130, 201, 0.18)) !important;
+  color: var(--color-primary-element, #0082c9) !important;
   border: 1px solid rgba(0, 130, 201, 0.4);
 }
 
@@ -579,6 +584,7 @@
  * 3. Right Detail & Quick-Edit Sidebar Panel
  * ========================================================================= */
 .cl-detail-panel {
+  box-sizing: border-box;
   width: 390px;
   max-width: 92vw;
   flex-shrink: 0;
@@ -651,10 +657,13 @@
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.48);
-  z-index: 9900;
+  /* Above Nextcloud's sticky full-editor header (z-index 10000) and popovers,
+     but below core NcDialog confirmations (z-index 1000000). */
+  z-index: 100100;
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow-y: auto;
   padding: 14px;
 }
 
@@ -878,26 +887,52 @@
   cursor: not-allowed;
 }
 
+/* Labels chip picker injected into Nextcloud's native Calendar/Tasks editors.
+ * Dedicated, full-width, normal-flow block: never positioned or stacked over
+ * the From/To date, time, timezone, All day, Repeat or Save controls. */
 .cl-native-helper {
+  position: static;
+  clear: both;
+  grid-column: 1 / -1;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 6px 0 4px;
+  align-content: flex-start;
+  gap: 5px 6px;
+  margin: 4px 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border, rgba(128, 128, 128, 0.3));
+  border-radius: var(--border-radius-large, 10px);
+  background: var(--color-background-hover, rgba(128, 128, 128, 0.06));
   font-size: 11px;
+  z-index: auto;
 }
 
 .cl-native-helper-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
   color: var(--color-text-maxcontrast, #888);
   font-weight: 600;
   margin-right: 4px;
+}
+
+.cl-native-helper .cl-suggestion-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cl-toast {
   position: fixed;
   top: 64px;
   right: 20px;
-  z-index: 9950;
+  z-index: 100200;
   padding: 10px 16px;
   border-radius: 10px;
   background: var(--color-main-text, #222);
@@ -980,7 +1015,7 @@
     right: 0;
     bottom: 0;
     left: 0;
-    z-index: 9850;
+    z-index: 100000;
     width: 100%;
     max-width: 100%;
     height: calc(100dvh - var(--header-height, 50px));

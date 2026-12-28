@@ -2507,44 +2507,136 @@
    * 8. Native Editor Helper & Resilient Observer
    * ========================================================================= */
 
+  /**
+   * Locate a live native editor and a full-width, normal-flow container for
+   * the Labels picker.
+   *
+   * NEVER inject inside NcInputField's `.input-field__main-wrapper`: that
+   * wrapper is a fixed-height (`--default-clickable-area`, ~44px) relative box
+   * whose child input has `height: 100% !important`. A sibling block inserted
+   * there overflows the title box and paints directly over the From/To date,
+   * time and timezone rows in the popover content below.
+   */
+  function findNativeEditorTarget() {
+    const isUsable = (el) => el && el.getClientRects().length > 0 && !el.closest('.cl-native-hidden');
+
+    // Nextcloud Calendar simple event popover (NC 28–35 / calendar 4–6.x)
+    const popoverContent = Array.from(document.querySelectorAll('.event-popover__content')).find(isUsable);
+    if (popoverContent) {
+      const popover = popoverContent.closest('.event-popover') || popoverContent;
+      const titleInput =
+        popover.querySelector('.property-title input[type="text"]') ||
+        popover.querySelector('input[type="text"]');
+      if (titleInput && isUsable(titleInput)) {
+        // Sits after the From/To date/time/timezone picker and the
+        // All day / Repeat row, in the scrollable flex-column content flow.
+        const anchor =
+          popoverContent.querySelector('.event-popover__date-options') ||
+          popoverContent.querySelector('.property-title-time-picker');
+        return {
+          container: popoverContent,
+          before: anchor ? anchor.nextSibling : null,
+          scope: popover,
+        };
+      }
+    }
+
+    // Nextcloud Calendar full-page / full-screen editor
+    const fullEditor = Array.from(document.querySelectorAll('.app-full, .calendar-edit-full')).find(isUsable);
+    if (fullEditor) {
+      const titleInput =
+        fullEditor.querySelector('.app-full__header__top__first .property-title input[type="text"]') ||
+        fullEditor.querySelector('.property-title input[type="text"]');
+      const header = fullEditor.querySelector('.app-full__header') || fullEditor;
+      if (titleInput && isUsable(titleInput)) {
+        // `.app-full__header` is a flex column; this lands after the date/time
+        // pickers, All day / Repeat and calendar row, before Location/Description.
+        const anchor = fullEditor.querySelector('.app-full__header__details');
+        return {
+          container: header,
+          before: anchor && anchor.parentElement === header ? anchor.nextSibling : null,
+          scope: fullEditor,
+        };
+      }
+    }
+
+    // Tasks quick-add / other native forms
+    const taskInput = Array.from(document.querySelectorAll('.add-task input[type="text"]')).find(isUsable);
+    if (taskInput) {
+      const scope = taskInput.closest('.add-task') || taskInput.parentElement;
+      const field = taskInput.closest('.input-field');
+      return {
+        container: scope,
+        before: field && field.parentElement === scope ? field.nextSibling : null,
+        scope,
+      };
+    }
+
+    return null;
+  }
+
+  function insertLabelPrefix(titleInput, prefixStr) {
+    if (!titleInput) return;
+    const cur = titleInput.value || '';
+    const stripped = cur.replace(/^(\s*\[[^\]]+\])+\s*/, '');
+    const next = `${prefixStr} ${stripped}`.trim();
+    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    nativeSetter.call(titleInput, next);
+    titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    titleInput.focus();
+  }
+
+  // Delegated click handler so the picker always targets the live title input
+  // even if Vue re-renders it while our flow block stays mounted.
+  document.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
+    const pill = e.target.closest('.cl-native-helper .cl-suggestion-pill[data-cl-prefix]');
+    if (!pill) return;
+    const scope = pill.closest('.event-popover, .app-full, .calendar-edit-full, .add-task');
+    const titleInput = scope && (scope.querySelector('.property-title input[type="text"]') || scope.querySelector('input[type="text"]'));
+    insertLabelPrefix(titleInput, pill.dataset.clPrefix);
+  });
+
   function enhanceNativeEventEditor() {
-    const titleInput =
-      document.querySelector('.event-popover input[type="text"]') ||
-      document.querySelector('.app-sidebar-header input[type="text"]') ||
-      document.querySelector('.add-task input[type="text"]');
-    if (!titleInput || titleInput.dataset.clEnhanced) return;
-    titleInput.dataset.clEnhanced = '1';
-
+    const target = findNativeEditorTarget();
+    if (!target) return;
+    const { container, before, scope } = target;
     const paths = collectAllPaths(state.tree.nodes, []).slice(0, 8);
-    if (paths.length === 0) return;
+    const signature = paths.join('\u0000');
 
-    const bar = document.createElement('div');
-    bar.className = 'cl-native-helper';
+    let bar = scope.querySelector('.cl-native-helper');
+    if (bar && bar.parentElement !== container) {
+      bar.remove();
+      bar = null;
+    }
+    if (paths.length === 0) {
+      if (bar) bar.remove();
+      return;
+    }
+    if (bar && bar.dataset.clPaths === signature) return;
+
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'cl-native-helper';
+      container.insertBefore(bar, before);
+    }
+    bar.dataset.clPaths = signature;
+    bar.innerHTML = '';
+
     const lbl = document.createElement('span');
     lbl.className = 'cl-native-helper-label';
     lbl.textContent = 'Labels:';
     bar.appendChild(lbl);
-
-    const insertPrefix = (prefixStr) => {
-      const cur = titleInput.value || '';
-      const stripped = cur.replace(/^(\s*\[[^\]]+\])+\s*/, '');
-      const next = `${prefixStr} ${stripped}`.trim();
-      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-      nativeSetter.call(titleInput, next);
-      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
-      titleInput.focus();
-    };
 
     for (const p of paths) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cl-suggestion-pill';
       btn.textContent = p.split('/').join('▸');
-      btn.addEventListener('click', () => insertPrefix(p.split('/').map((s) => `[${s}]`).join('')));
+      btn.title = `Prefix title with [${p.split('/').join('][')}]`;
+      btn.dataset.clPrefix = p.split('/').map((s) => `[${s}]`).join('');
       bar.appendChild(btn);
     }
-
-    titleInput.parentNode.insertBefore(bar, titleInput.nextSibling);
   }
 
   let obsTimer = null;

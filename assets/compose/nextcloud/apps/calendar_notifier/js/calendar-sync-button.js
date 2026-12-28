@@ -40,7 +40,7 @@
       if (btn.disabled) return;
       btn.disabled = true;
       btn.style.opacity = '0.65';
-      btn.textContent = '↻ Synchronisation…';
+      btn.textContent = '↻ Syncing…';
       try {
         const res = await fetch('/apps/calendar_notifier/sync', {
           method: 'POST',
@@ -53,11 +53,11 @@
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.ok) {
           const sec = typeof data.duration_s === 'number' ? ` (${data.duration_s}s)` : '';
-          btn.textContent = `✓ Synchronisé${sec}`;
+          btn.textContent = `✓ Synced${sec}`;
           setTimeout(() => window.location.reload(), 700);
         } else {
           const detail = data.error || (data.vdirsyncer && data.vdirsyncer.error) || `HTTP ${res.status}`;
-          btn.textContent = '✗ Échec sync';
+          btn.textContent = '✗ Sync failed';
           btn.title = String(detail);
           setTimeout(() => {
             btn.disabled = false;
@@ -66,7 +66,7 @@
           }, 3500);
         }
       } catch (err) {
-        btn.textContent = '✗ Erreur réseau';
+        btn.textContent = '✗ Network error';
         btn.title = String(err);
         setTimeout(() => {
           btn.disabled = false;

@@ -40,8 +40,8 @@ class CalendarNotifier implements INotifier {
 		$start = trim((string)($params['start'] ?? ''));
 		$location = trim((string)($params['location'] ?? ''));
 
-		$prefix = $subjectKey === 'before_1h' ? 'Dans 1h' : 'Maintenant';
-		$notification->setParsedSubject($prefix . ' : ' . $summary);
+		$prefix = $subjectKey === 'before_1h' ? 'In 1h' : 'Now';
+		$notification->setParsedSubject($prefix . ': ' . $summary);
 
 		$parts = array_values(array_filter([$calendar, $start, $location], static fn(string $v): bool => $v !== ''));
 		if (!empty($parts)) {
