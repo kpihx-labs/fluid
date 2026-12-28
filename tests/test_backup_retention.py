@@ -132,7 +132,7 @@ class FakeRclone:
             return subprocess.CompletedProcess(
                 args, 0, json.dumps(self.meta.get(args[1], [])), ""
             )
-        if cmd in ("copy", "delete"):
+        if cmd in ("copy", "copyto", "delete"):
             return subprocess.CompletedProcess(args, 0, "", "")
         if cmd == "deletefile":
             self.deleted.append(args[1])
@@ -450,7 +450,12 @@ class _UnionRclone:
                 subdir = self._subdir_for(args)
                 data = self._lsjson(self.live.get(subdir, []) if subdir else [], False)
             return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
-        if cmd in ("copy", "delete"):
+        if cmd == "copyto" and ":" not in str(args[2]):
+            part = Path(args[2])
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(b"x" * 200)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if cmd in ("copy", "copyto", "delete"):
             return subprocess.CompletedProcess(args, 0, "", "")
         if cmd == "deletefile":
             target = args[1].rstrip("/")

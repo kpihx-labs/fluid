@@ -11,6 +11,7 @@ trash purge, no hardcoded deployment names.
 from __future__ import annotations
 
 import fnmatch
+import io
 import json
 import os
 import subprocess
@@ -39,6 +40,7 @@ SERVICES = (
 )
 REMOTE_A = "remote-a:Backups/Core"
 REMOTE_B = "remote-b:Backups/Core"
+AUTH_REMOTE = "remote-broken:Backups/Core"
 KEEP = 2
 SIZE = 200
 
@@ -176,6 +178,26 @@ class FakeRclone:
             }
             return subprocess.CompletedProcess(args, 0, "", "")
         return subprocess.CompletedProcess(args, 1, "", f"unexpected rclone {cmd}")
+
+
+class _InvalidGrantRclone(FakeRclone):
+    """One declared remote fails every rclone operation with an OAuth invalid_grant."""
+
+    def __init__(self, broken: str) -> None:
+        super().__init__()
+        self.broken = broken
+        self.broken_calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], conf: str, *, capture: bool = True):
+        if any(str(a).startswith(self.broken) for a in args[1:]):
+            self.broken_calls.append(list(args))
+            return subprocess.CompletedProcess(
+                args,
+                1,
+                "",
+                "ERROR: oauth2: invalid_grant (Token has been expired or revoked.)",
+            )
+        return super().__call__(args, conf, capture=capture)
 
 
 def _make_destinations(root: Path, fake: FakeRclone) -> tuple[dict, Path, Path]:
@@ -692,6 +714,124 @@ def test_backup_dir_publishes_and_mount_root_trash_scoped() -> None:
         assert (other_files / "notes.pdf").is_file()
 
 
+def test_one_auth_broken_destination_isolated_and_run_reports_degraded() -> None:
+    """One invalid_grant remote never aborts convergence of the other 3 destinations."""
+    with tempfile.TemporaryDirectory(prefix="fluid-dests-auth-") as td:
+        root = Path(td)
+        fake = _InvalidGrantRclone(AUTH_REMOTE)
+        cfg, local_work, external = _make_destinations(root, fake)
+        # Four declared destinations: backup.dir + 3 destinations, one auth-broken.
+        cfg["backup"]["rclone"]["remote"] = REMOTE_B
+        cfg["backup"]["destinations"] = [AUTH_REMOTE, REMOTE_B, str(external)]
+        for name, subdir in SERVICES:
+            fake.add(f"{REMOTE_B}/{subdir}/{_fname(name, '20261228_052626')}")
+        fake.add(f"{AUTH_REMOTE}/Alpha/{_fname('alpha', '20251230_000000')}", trashed=True)
+        fake.add("remote-broken:Misc/notes.pdf", trashed=True, size=300)
+        general_trash = root / "home" / ".local" / "share" / "Trash"
+        _write(general_trash / "files" / _fname("alpha", "20251230_000000"))
+        _write(general_trash / "info" / f"{_fname('alpha', '20251230_000000')}.trashinfo", 40)
+        _write(general_trash / "files" / "unrelated.txt", 100)
+
+        sent: list[str] = []
+        error_logs: list[str] = []
+        real_error = bmod.fluidlog.error
+
+        def spy_send_event(**kwargs) -> None:
+            html, _level = notify_mod.format_event(**kwargs)
+            sent.append(html)
+
+        def spy_error(msg: str, *a) -> None:
+            error_logs.append(msg % a if a else msg)
+            real_error(msg, *a)
+
+        saved = (bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone)
+        bmod.load_all_stacks = _stacks
+        bmod.load_jsonc = lambda path: cfg
+        bmod._rclone = fake
+        try:
+            with mock.patch("fluid.core.compose.compose_is_up", return_value=False), mock.patch.object(
+                notify_mod, "send_event", side_effect=spy_send_event
+            ), mock.patch.object(
+                bmod.fluidlog, "error", side_effect=spy_error
+            ), mock.patch("sys.stderr", new=io.StringIO()) as err:
+                rc = bmod.run_backup("all")
+        finally:
+            bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone = saved
+
+        assert rc == 1, rc
+        assert sent == [], sent
+        assert not any("[FLUID · ERR]" in msg for msg in sent)
+        # Failure is explicit in logs and run report, never silently ignored.
+        assert any(
+            AUTH_REMOTE in line and "invalid_grant" in line for line in error_logs
+        ), error_logs
+        assert "DEGRADED" in err.getvalue()
+        assert AUTH_REMOTE in err.getvalue()
+        assert "invalid_grant" in err.getvalue()
+        # Bounded retries: broken destination skipped for the rest of the run.
+        assert 1 <= len(fake.broken_calls) <= 4, fake.broken_calls
+
+        expected = _expected_newest()
+        expected_names = {n for names in expected.values() for n in names}
+        healthy_remote = {
+            p: meta for p, meta in fake.live.items() if p.startswith(REMOTE_B)
+        }
+        assert len(healthy_remote) == len(SERVICES) * KEEP, healthy_remote
+        for name, _subdir in SERVICES:
+            got = sorted(Path(p).name for p in healthy_remote if Path(p).name.startswith(f"{name}_"))
+            assert got == sorted(expected[name]), (name, got)
+        assert sorted(_live_files(external)) == sorted(expected_names)
+        assert sorted(_live_files(local_work)) == sorted(expected_names)
+        # No backup names left in healthy trash, unrelated trash untouched.
+        assert "remote-broken:Misc/notes.pdf" in fake.trashed
+        assert sorted(p.name for p in (external / ".Trash-1000" / "files").iterdir()) == ["notes.pdf"]
+        assert sorted(p.name for p in (external / ".Trash-1000" / "info").iterdir()) == [
+            "notes.pdf.trashinfo"
+        ]
+        assert (general_trash / "files" / _fname("alpha", "20251230_000000")).is_file()
+        assert (general_trash / "files" / "unrelated.txt").is_file()
+        assert all(call[0] != "cleanup" for call in fake.calls)
+
+
+def test_convergence_result_and_maybe_rclone_report_degraded_destination() -> None:
+    """Convergence returns explicit degraded status and maybe_rclone isolates auth errors."""
+    with tempfile.TemporaryDirectory(prefix="fluid-dests-result-") as td:
+        root = Path(td)
+        fake = _InvalidGrantRclone(AUTH_REMOTE)
+        cfg, local_work, external = _make_destinations(root, fake)
+        cfg["backup"]["rclone"]["remote"] = AUTH_REMOTE
+        cfg["backup"]["destinations"] = [AUTH_REMOTE, REMOTE_B, str(external)]
+        for name, subdir in SERVICES:
+            fake.add(f"{REMOTE_B}/{subdir}/{_fname(name, '20261228_052626')}")
+        fake.add("remote-broken:Misc/notes.pdf", trashed=True, size=300)
+        saved = (bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone)
+        bmod.load_all_stacks = _stacks
+        bmod.load_jsonc = lambda path: cfg
+        bmod._rclone = fake
+        try:
+            with mock.patch.object(bmod.fluidlog, "error"), mock.patch("sys.stderr", new=io.StringIO()):
+                archive = local_work / _fname("alpha", "20261228_060000")
+                failure = bmod.maybe_rclone(archive, cfg["backup"], "Alpha")
+                result = bmod.converge_backup_destinations(
+                    cfg["backup"], local_work, KEEP, stacks=_stacks(), strict=True
+                )
+        finally:
+            bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone = saved
+
+        assert isinstance(failure, bmod.DestinationFailure)
+        assert failure.destination == AUTH_REMOTE
+        assert "invalid_grant" in failure.reason
+        assert isinstance(result, bmod.ConvergenceResult)
+        assert result.ok is False
+        assert [f.destination for f in result.degraded] == [AUTH_REMOTE]
+        assert "invalid_grant" in result.degraded[0].reason
+        assert len(fake.broken_calls) <= 3, fake.broken_calls
+        expected_names = {n for names in _expected_newest().values() for n in names}
+        assert sorted(_live_files(external)) == sorted(expected_names)
+        assert sorted(_live_files(local_work)) == sorted(expected_names)
+        assert "remote-broken:Misc/notes.pdf" in fake.trashed
+
+
 def main() -> int:
     tests = [
         test_three_destinations_seven_services_converge_via_backup_all,
@@ -700,6 +840,8 @@ def main() -> int:
         test_concurrent_peers_idempotent_remote_delete_no_error_notification,
         test_destination_config_defaults_and_validation,
         test_backup_dir_publishes_and_mount_root_trash_scoped,
+        test_one_auth_broken_destination_isolated_and_run_reports_degraded,
+        test_convergence_result_and_maybe_rclone_report_degraded_destination,
     ]
     for t in tests:
         t()

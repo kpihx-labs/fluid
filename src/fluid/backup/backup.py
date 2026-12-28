@@ -368,7 +368,13 @@ def _collect_remote_items(
                     mt = _name_mtime(name)
                 items.append(RetentionItem(name, mt, size, False, f"{dest.rstrip('/')}/{name}"))
         except Exception as e:
-            fluidlog.warning("backup remote live enumeration failed for %s: %s", dest, e)
+            if is_destination_unavailable(e):
+                raise RuntimeError(
+                    f"rclone remote {remote} unavailable while enumerating {dest}: {_sanitize_cause(e)}"
+                ) from e
+            fluidlog.warning(
+                "backup remote live enumeration failed for %s: %s", dest, _sanitize_cause(e)
+            )
         for scope_root, include in _remote_trash_scopes(remote, subdir, rc):
             try:
                 trashed = _rclone_lines(
@@ -392,13 +398,94 @@ def _collect_remote_items(
                         RetentionItem(name, mt, size, True, f"{scope_root}{rel.lstrip('/')}")
                     )
             except Exception as e:
-                fluidlog.warning("backup remote trash enumeration failed for %s: %s", include, e)
+                if is_destination_unavailable(e):
+                    raise RuntimeError(
+                        f"rclone remote {remote} unavailable while enumerating trash {include}: "
+                        f"{_sanitize_cause(e)}"
+                    ) from e
+                fluidlog.warning(
+                    "backup remote trash enumeration failed for %s: %s",
+                    include,
+                    _sanitize_cause(e),
+                )
     return items
 
 
 _RCLONE_ALREADY_ABSENT_RE = re.compile(
     r"object not found|doesn'?t exist|not found", re.IGNORECASE
 )
+_RCLONE_DEST_UNAVAILABLE_RE = re.compile(
+    r"(?i)\b("
+    r"invalid_grant|oauth2|unauthorized|forbidden|access\s+denied|"
+    r"401|403|invalid\s+(?:access\s+)?token|token\s+has\s+been\s+(?:expired|revoked)|"
+    r"token\s+(?:expired|revoked)|authentication\s+failed|authorization\s+failed|"
+    r"couldn'?t\s+connect|connection\s+refused|connection\s+reset|"
+    r"no\s+such\s+host|network\s+is\s+unreachable|dial\s+tcp|"
+    r"i/o\s+timeout|timed?\s+out"
+    r")\b"
+)
+
+
+def is_destination_unavailable(err: Exception | str) -> bool:
+    """True for rclone auth/credential or unreachable-remote failures."""
+    return bool(_RCLONE_DEST_UNAVAILABLE_RE.search(str(err)))
+
+
+def _sanitize_cause(err: Exception | str) -> str:
+    """One-line redacted cause for logs and reports (never prints tokens)."""
+    return fluidlog.redact(" ".join(str(err).split()))[:400]
+
+
+@dataclass(frozen=True)
+class DestinationFailure:
+    """One isolated per-destination failure recorded during a backup run."""
+
+    destination: str
+    operation: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ConvergenceResult:
+    """Kept items plus every isolated per-destination failure of one convergence."""
+
+    items: list[RetentionItem]
+    degraded: tuple[DestinationFailure, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.degraded
+
+
+class DestinationTracker:
+    """Aggregates isolated per-destination failures and skips broken destinations."""
+
+    def __init__(self) -> None:
+        self.failures: dict[str, DestinationFailure] = {}
+
+    def record(
+        self,
+        destination: str,
+        operation: str,
+        err: Exception | str,
+        *,
+        is_error: bool | None = None,
+    ) -> DestinationFailure:
+        """Log one destination failure and mark it degraded (never re-raise)."""
+        cause = _sanitize_cause(err)
+        severe = is_destination_unavailable(err) if is_error is None else is_error
+        log = fluidlog.error if severe else fluidlog.warning
+        log("backup destination degraded dest=%s op=%s cause=%s", destination, operation, cause)
+        failure = DestinationFailure(destination, operation, cause)
+        self.failures.setdefault(destination, failure)
+        return self.failures[destination]
+
+    def is_broken(self, destination: str) -> bool:
+        return destination in self.failures
+
+    @property
+    def degraded(self) -> tuple[DestinationFailure, ...]:
+        return tuple(self.failures.values())
 
 
 def _rclone_already_absent(r: subprocess.CompletedProcess[str]) -> bool:
@@ -530,8 +617,15 @@ def enforce_destination_keep(
     scope: str = "all",
     strict: bool = True,
     destinations: list[BackupDestination] | None = None,
+    tracker: DestinationTracker | None = None,
 ) -> list[RetentionItem]:
-    """Cap each backup prefix IN EACH destination independently (never a global union)."""
+    """Cap each backup prefix IN EACH destination independently (never a global union).
+
+    Enumeration and delete failures are isolated per destination and recorded in
+    `tracker` (visible via log + degraded run status) so healthy destinations always
+    complete their cap and scoped trash purge. `strict` keeps failing closed on the
+    affected destination's deletes; it never aborts other declared destinations.
+    """
     if keep < 1:
         raise ValueError("keep must be >= 1")
     if scope not in ("all", "local", "remote"):
@@ -546,6 +640,7 @@ def enforce_destination_keep(
         local_dest = BackupDestination("local", os.path.normpath(expand(str(dest))), "")
         if local_dest not in destinations:
             destinations = [local_dest, *destinations]
+    tracker = tracker if tracker is not None else DestinationTracker()
 
     def _delete(it: RetentionItem, conf: str) -> None:
         try:
@@ -553,7 +648,7 @@ def enforce_destination_keep(
         except Exception as e:
             if strict:
                 raise
-            fluidlog.warning("backup retention delete failed for %s: %s", it.ref, e)
+            fluidlog.warning("backup retention delete failed for %s: %s", it.ref, _sanitize_cause(e))
 
     kept: list[RetentionItem] = []
     for d in destinations:
@@ -561,21 +656,21 @@ def enforce_destination_keep(
             continue
         if scope == "remote" and d.kind != "remote":
             continue
+        if tracker.is_broken(d.root):
+            continue
         try:
             items = _destination_items(d, prefix_map, local_prefixes, bcfg)
-        except Exception as e:
-            if strict:
-                raise
-            fluidlog.warning("backup retention enumeration failed for %s: %s", d.root, e)
-            continue
-        kept.extend(
-            _cap_destination_items(
-                items,
-                keep,
-                lambda it, c=d.conf: _delete(it, c),
-                protected_name=protected_name,
+            kept.extend(
+                _cap_destination_items(
+                    items,
+                    keep,
+                    lambda it, c=d.conf: _delete(it, c),
+                    protected_name=protected_name,
+                )
             )
-        )
+        except Exception as e:
+            tracker.record(d.root, "retention", e)
+            continue
     return sorted(kept, key=lambda it: it.sort_key, reverse=True)
 
 
@@ -658,7 +753,8 @@ def converge_backup_destinations(
     stacks: dict | None = None,
     prefix_map: dict[str, tuple[str, ...]] | None = None,
     strict: bool = False,
-) -> list[RetentionItem]:
+    tracker: DestinationTracker | None = None,
+) -> ConvergenceResult:
     """Publish the `keep` newest valid archives to every destination, then cap each.
 
     Two passes, both per-destination: (1) select the `keep` most recent live valid
@@ -666,6 +762,12 @@ def converge_backup_destinations(
     missing copies to every declared destination (never overwriting a newer archive);
     (2) enforce the per-destination cap so each destination holds at most `keep`
     live copies and zero matching trashed copies. No global-union budget.
+
+    Every declared destination is isolated inside bounded try/except: an auth,
+    credential or unreachable-remote failure for ONE destination is logged via
+    `tracker`, recorded as degraded and skipped for the rest of the run, while all
+    other destinations still converge. Integrity gates on the archive and idempotent
+    rc=4 "object not found" deletes stay fail-closed.
     """
     if prefix_map is None:
         prefix_map = backup_prefix_map(stacks if stacks is not None else load_all_stacks())
@@ -675,20 +777,18 @@ def converge_backup_destinations(
     sources = list(declared)
     if local_dest not in sources:
         sources.append(local_dest)
+    tracker = tracker if tracker is not None else DestinationTracker()
     if not sources:
-        return []
-
-    def _warn_or_raise(msg: str, err: Exception) -> None:
-        if strict:
-            raise err
-        fluidlog.warning("backup destination convergence failed: %s: %s", msg, err)
+        return ConvergenceResult([], tracker.degraded)
 
     live_by_dest: dict[BackupDestination, list[RetentionItem]] = {}
     for d in sources:
+        if tracker.is_broken(d.root):
+            continue
         try:
             items = _destination_items(d, prefix_map, local_prefixes, bcfg)
         except Exception as e:
-            _warn_or_raise(f"enumerate {d.root}", e)
+            tracker.record(d.root, "enumerate", e)
             continue
         live_by_dest[d] = [
             it
@@ -712,6 +812,8 @@ def converge_backup_destinations(
         )[:keep]
         target_dirs: dict[BackupDestination, Path] = {}
         for d in declared:
+            if tracker.is_broken(d.root):
+                continue
             existing = by_dest.get(d, [])
             if d.kind == "local" and existing:
                 ref = existing[0].ref
@@ -719,24 +821,28 @@ def converge_backup_destinations(
                     target_dirs[d] = ref.parent.relative_to(Path(d.root))
         for it, src_dest in newest:
             for d in declared:
+                if tracker.is_broken(d.root):
+                    continue
                 if any(x.name == it.name for x in by_dest.get(d, [])):
                     continue
                 conf = d.conf or src_dest.conf
                 try:
                     copied = _publish_archive(it, src_dest, d, subdir, conf, target_dirs.get(d))
                 except Exception as e:
-                    _warn_or_raise(f"publish {it.name} → {d.root}", e)
+                    tracker.record(d.root, "publish", e)
                     continue
                 by_dest.setdefault(d, []).append(copied)
                 live_by_dest.setdefault(d, []).append(copied)
-    return enforce_destination_keep(
+    kept = enforce_destination_keep(
         bcfg,
         dest,
         keep,
         protected_name=protected_name,
         prefix_map=prefix_map,
         strict=strict,
+        tracker=tracker,
     )
+    return ConvergenceResult(kept, tracker.degraded)
 
 
 def maybe_encrypt(archive: Path, bcfg: dict) -> Path:
@@ -846,11 +952,19 @@ def _remote_trash_scopes(remote: str, subdir: str, rc: dict) -> list[tuple[str, 
     return scopes
 
 
-def _purge_remote_trash(conf: str, scope_root: str, include: str) -> None:
+def _purge_remote_trash(
+    conf: str,
+    scope_root: str,
+    include: str,
+    *,
+    destination: str = "",
+    tracker: DestinationTracker | None = None,
+) -> None:
     """Pre-upload permanent purge of trashed copies under this backup prefix only.
 
     Non-fatal by design (frees quota without aborting the backup); never calls
-    `rclone cleanup <remote>:` which would empty the whole Drive trash.
+    `rclone cleanup <remote>:` which would empty the whole Drive trash. Auth or
+    unreachable-remote failures also mark the destination degraded in `tracker`.
     """
     r = _rclone(
         ["delete", scope_root, "--drive-trashed-only", "--drive-use-trash=false", "--include", include],
@@ -865,47 +979,81 @@ def _purge_remote_trash(conf: str, scope_root: str, include: str) -> None:
         return
     msg = f"pre-upload remote trash purge failed (rc={r.returncode}, scope={include}): {(r.stderr or '').strip()}"
     print(f"warn: {msg}", file=sys.stderr)
-    fluidlog.warning("backup %s", msg)
+    fluidlog.warning("backup %s", _sanitize_cause(msg))
+    if tracker is not None and is_destination_unavailable(r.stderr or ""):
+        tracker.record(destination or scope_root, "trash-purge", r.stderr or msg, is_error=False)
 
 
-def maybe_rclone(archive: Path, bcfg: dict, subdir: str) -> None:
+def maybe_rclone(
+    archive: Path,
+    bcfg: dict,
+    subdir: str,
+    *,
+    tracker: DestinationTracker | None = None,
+) -> DestinationFailure | None:
+    """Upload to the configured rclone remote; isolate auth/unreachable failures.
+
+    Returns a `DestinationFailure` when this remote is degraded (never prints
+    tokens), so the caller still converges all other declared destinations.
+    Configuration / retention integrity errors stay fail-closed.
+    """
     rc = bcfg.get("rclone") or {}
     if not rc.get("enabled"):
-        return
+        return None
     conf = expand(rc.get("config") or "")
     remote = rc.get("remote") or ""
     if not conf or not Path(conf).is_file() or not remote:
         print("warn: rclone enabled but config/remote incomplete — skip upload")
         fluidlog.warning("rclone enabled but config/remote incomplete — skip")
-        return
+        return None
     if "keep" not in bcfg:
         raise RuntimeError("backup.keep required for remote retention")
     keep = int(bcfg["keep"])
     if keep < 1:
         raise ValueError("backup.keep must be >= 1")
-    dest = f"{remote.rstrip('/')}/{subdir.strip('/')}/"
+    dest_root = remote.rstrip("/")
+    dest = f"{dest_root}/{subdir.strip('/')}/"
     scopes = _remote_trash_scopes(remote, subdir, rc)
-    for scope_root, include in scopes:
-        _purge_remote_trash(conf, scope_root, include)
-    fluidlog.step("backup rclone upload archive=%s dest=%s", archive.name, dest)
-    res = _rclone(["copy", str(archive), dest, "--stats-one-line"], conf, capture=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"rclone upload failed for {archive.name} → {dest} (rc={res.returncode})")
-    # Post-upload retention: cap this remote destination on its own (no global union).
-    tail = subdir.rstrip("/").rsplit("/", 1)[-1]
-    enforce_destination_keep(
-        bcfg,
-        Path(expand(str(bcfg.get("dir") or "."))),
-        keep,
-        protected_name=archive.name,
-        prefix_map={
-            subdir.strip("/"): tuple(dict.fromkeys([_filename_prefix(archive.name), tail]))
-        },
-        stacks={},
-        scope="remote",
-        strict=True,
-        destinations=[BackupDestination("remote", remote.rstrip("/"), conf)],
-    )
+    try:
+        for scope_root, include in scopes:
+            _purge_remote_trash(
+                conf, scope_root, include, destination=dest_root, tracker=tracker
+            )
+        if tracker is not None and tracker.is_broken(dest_root):
+            return tracker.failures[dest_root]
+        fluidlog.step("backup rclone upload archive=%s dest=%s", archive.name, dest)
+        res = _rclone(["copy", str(archive), dest, "--stats-one-line"], conf, capture=True)
+        if res.returncode != 0:
+            err = (res.stderr or "").strip()
+            if err:
+                print(f"warn: {_sanitize_cause(err)}", file=sys.stderr)
+            raise RuntimeError(
+                f"rclone upload failed for {archive.name} → {dest} (rc={res.returncode}): {err}"
+            )
+        # Post-upload retention: cap this remote destination on its own (no global union).
+        tail = subdir.rstrip("/").rsplit("/", 1)[-1]
+        enforce_destination_keep(
+            bcfg,
+            Path(expand(str(bcfg.get("dir") or "."))),
+            keep,
+            protected_name=archive.name,
+            prefix_map={
+                subdir.strip("/"): tuple(dict.fromkeys([_filename_prefix(archive.name), tail]))
+            },
+            stacks={},
+            scope="remote",
+            strict=True,
+            destinations=[BackupDestination("remote", dest_root, conf)],
+            tracker=tracker,
+        )
+    except Exception as e:
+        if is_destination_unavailable(e):
+            local_tracker = tracker if tracker is not None else DestinationTracker()
+            return local_tracker.record(dest_root, "upload", e)
+        raise
+    if tracker is not None and tracker.is_broken(dest_root):
+        return tracker.failures[dest_root]
+    return None
 
 
 def tar_dir(src: Path, archive: Path) -> None:
@@ -1105,11 +1253,14 @@ def run_backup(target: str) -> int:
             print(f"no backupable stack matching {target!r} (backup=true?)", file=sys.stderr)
             fluidlog.error("no backupable stack matching %r", target)
             return 2
+    tracker = DestinationTracker()
     # Pre-pass: on full runs, converge & cap every declared destination even on
     # non-holder hosts (targeted runs rotate only after a valid new archive).
     if target in ("all", "force", ""):
         fluidlog.step("backup destinations convergence pre-pass dest=%s keep=%s", dest, keep)
-        converge_backup_destinations(bcfg, dest, keep, stacks=stacks, strict=False)
+        converge_backup_destinations(
+            bcfg, dest, keep, stacks=stacks, strict=False, tracker=tracker
+        )
     rc = 0
     failed_stacks: list[str] = []
     for name, st, spec in selected:
@@ -1139,9 +1290,15 @@ def run_backup(target: str) -> int:
                     f"empty/suspiciously small archive ({size} bytes < {MIN_BACKUP_BYTES})"
                 )
             # Integrity gate passed: upload, then converge + cap every destination.
-            maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name)
+            maybe_rclone(archive, bcfg, spec.get("rclone_subdir") or name, tracker=tracker)
             converge_backup_destinations(
-                bcfg, dest, keep, protected_name=archive.name, stacks=stacks, strict=True
+                bcfg,
+                dest,
+                keep,
+                protected_name=archive.name,
+                stacks=stacks,
+                strict=True,
+                tracker=tracker,
             )
             print(f"OK {name} -> {archive}")
             fluidlog.info("backup ok stack=%s archive=%s", name, archive.name)
@@ -1164,7 +1321,21 @@ def run_backup(target: str) -> int:
             )
         except Exception:
             pass
-    fluidlog.notice("backup run done target=%s rc=%s", target, rc)
+    # Degraded destinations are visible in the run result (log + stderr + non-zero
+    # rc) without emitting a stack-level [FLUID · ERR] notification: other declared
+    # destinations converged normally.
+    for failure in tracker.degraded:
+        print(
+            f"DEGRADED destination={failure.destination} op={failure.operation} "
+            f"cause={failure.reason}",
+            file=sys.stderr,
+        )
+    if tracker.degraded:
+        fluidlog.error("backup run degraded destinations=%d", len(tracker.degraded))
+        rc = 1
+    fluidlog.notice(
+        "backup run done target=%s rc=%s degraded=%d", target, rc, len(tracker.degraded)
+    )
     return rc
 
 
