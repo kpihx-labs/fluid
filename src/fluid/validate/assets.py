@@ -63,7 +63,8 @@ def main() -> int:
     assert sync.get("auto_adopt") in (True, False), "auto_adopt bool"
     assert "reload_poll_sec" in sync, "sync.reload_poll_sec required"
     assert int(sync.get("successor_window_k", 1)) >= 1, "successor_window_k >= 1"
-    assert (cfg.get("snapshot") or {}).get("keep", 3) >= 1, "snapshot.keep"
+    snap_keep = (cfg.get("snapshot") or {}).get("keep")
+    assert snap_keep is not None and int(snap_keep) >= 1, "snapshot.keep required and >= 1"
     assert "node-b" in (infra.get("infras") or {}), "infras.json incomplete"
 
     deploy = cfg.get("deploy") or {}

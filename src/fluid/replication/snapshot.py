@@ -34,7 +34,7 @@ from fluid.core.paths import (
 )
 from fluid.core.peer_url import peer_host_candidates
 from fluid.ops.p2p import api_token
-from fluid.ops.window import replication_of, successors_of
+from fluid.ops.window import global_snapshot_keep, replication_of, successors_of
 from fluid.replication.sqlite_archive import write_sqlite_archive
 
 UPLOAD_PATH = "/api/v1/snapshot/upload"
@@ -371,7 +371,8 @@ def snapshot_push(stack: str, dry_run: bool = False) -> int:
         _notify(f"Snapshot push failed: {stack}", msg, "error", identity, "snapshot.push")
         return 1
 
-    keep = int(rep.get("keep") or (cfg.get("snapshot") or {}).get("keep") or 2)
+    global_keep = global_snapshot_keep(cfg)
+    keep = max(1, min(int(rep.get("keep") or global_keep), global_keep))
     timeout = float(
         os.environ.get("FLUID_SNAPSHOT_HTTP_TIMEOUT_SEC")
         or (cfg.get("snapshot") or {}).get("http_timeout_sec")

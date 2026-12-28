@@ -19,6 +19,11 @@ Throttling: only ``ok``/``success`` events are debounced (default 1800s per
 infra|op|title key). Errors always pass immediately and clear the key, so a
 recovery success is never suppressed. ``force=True`` bypasses the throttle
 (used by explicit ``fluid notify test``).
+
+Offline/test guard: setting ``FLUID_NO_NOTIFY`` to a truthy value (``1``,
+``true``, ``yes`` — case-insensitive, stripped) disables all dispatch before
+any throttle, formatting, UI, credential or network access. Intended for
+tests/CI only; production never sets it.
 """
 
 from __future__ import annotations
@@ -71,6 +76,12 @@ SEVERITY_PREFIX = {
     "purge": "PURGE",
 }
 SUCCESS_SEVERITIES = {"ok", "success"}
+NO_NOTIFY_TRUTHY = {"1", "true", "yes"}
+
+
+def _no_notify() -> bool:
+    """True when FLUID_NO_NOTIFY disables notifications (test/CI offline guard)."""
+    return os.environ.get("FLUID_NO_NOTIFY", "").strip().lower() in NO_NOTIFY_TRUTHY
 
 
 def emoji_for(level: str) -> str:
@@ -220,9 +231,11 @@ def notify_feed(limit: int = 20) -> list[dict[str, Any]]:
 
 def notify_status() -> dict[str, Any]:
     """Return non-secret configuration state for UI/API diagnostics."""
-    tok, cid = _resolve_credentials()
+    disabled = _no_notify()
+    tok, cid = ("", "") if disabled else _resolve_credentials()
     return {
-        "configured": bool(tok and cid),
+        "disabled": disabled,
+        "configured": (not disabled) and bool(tok and cid),
         "token_present": bool(tok),
         "chat_id_present": bool(cid),
         "chat_id_hint": (f"...{cid[-4:]}" if len(cid) >= 4 else ("set" if cid else "")),
@@ -314,6 +327,8 @@ def send_html(
     disable_notification: bool = False,
 ) -> dict[str, Any]:
     """Send pre-formatted HTML text to Telegram (chunked at 4096 chars)."""
+    if _no_notify():
+        return {"ok": False, "skipped": True, "reason": "disabled"}
     tok, cid = _resolve_credentials(token, chat_id)
     if not tok or not cid:
         return {
@@ -450,7 +465,10 @@ def send_event(
 
     Success events are throttled per (severity, infra, op, title) so recurring
     timer completions do not flood either channel; errors are never throttled.
+    When FLUID_NO_NOTIFY is truthy, returns immediately with no side effects.
     """
+    if _no_notify():
+        return {"ok": False, "skipped": True, "reason": "disabled"}
     sev = severity.lower()
     key = _throttle_key(infra, op, title)
     allowed, _state = _throttle_allows(key, sev, force, infra, op)

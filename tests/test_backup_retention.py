@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -292,7 +293,8 @@ def test_integrity_gate_blocks_remote_and_local_rotation() -> None:
         bmod.maybe_rclone = lambda *a, **k: calls.append("rclone")
         bmod.rotate_keep = lambda *a, **k: calls.append("rotation")
         try:
-            rc = bmod.run_backup("svc")
+            with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}):
+                rc = bmod.run_backup("svc")
         finally:
             (
                 bmod.load_all_stacks,

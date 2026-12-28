@@ -42,7 +42,7 @@ from fluid.core import logging as fluidlog
 from fluid.core import notify as fluid_notify
 from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config
 from fluid.ops.registry import OPERATIONS, get_operation, list_operations, run_operation
-from fluid.ops.window import replication_of
+from fluid.ops.window import global_snapshot_keep, replication_of
 
 DOCKER_SOCK = "/var/run/docker.sock"
 MAX_JOBS_RETAINED = 100
@@ -544,12 +544,18 @@ def handle_snapshot_upload(
         handler._send(400, {"error": f"snapshot upload must target {state.identity}"})
         return True
     try:
+        global_keep = global_snapshot_keep(getattr(state, "cfg", None) or load_fluid_config())
+    except ValueError as exc:
+        handler._send(500, {"error": f"global snapshot.keep invalid: {exc}"})
+        return True
+    try:
         source = _safe_header(handler, "X-Fluid-Source")
         stack = _safe_header(handler, "X-Fluid-Stack")
         snapshot_id = _safe_header(handler, "X-Fluid-Snapshot-Id")
         filename = Path(_safe_header(handler, "X-Fluid-File")).name
         keep_raw = str(handler.headers.get("X-Fluid-Keep") or "").strip()
-        keep = max(0, min(100, int(keep_raw))) if keep_raw.isdigit() else 2
+        requested_keep = max(0, min(100, int(keep_raw))) if keep_raw.isdigit() else global_keep
+        keep = max(1, min(requested_keep, global_keep))
         try:
             length = int(handler.headers.get("Content-Length") or 0)
         except ValueError:

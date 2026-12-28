@@ -100,6 +100,20 @@ def decide_relay(
     }
 
 
+def global_snapshot_keep(fluid_cfg: dict[str, Any] | None) -> int:
+    """Global snapshot.keep cap from fluid.jsonc — fail-closed, no invented default."""
+    snap = (fluid_cfg or {}).get("snapshot") or {}
+    if "keep" not in snap or snap["keep"] in (None, ""):
+        raise ValueError("snapshot.keep required in fluid.jsonc")
+    try:
+        cap = int(snap["keep"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("snapshot.keep must be int >= 1 in fluid.jsonc") from exc
+    if cap < 1:
+        raise ValueError("snapshot.keep must be >= 1 in fluid.jsonc")
+    return cap
+
+
 def replication_of(
     stack: dict[str, Any] | None,
     fluid_cfg: dict[str, Any] | None = None,
@@ -136,12 +150,18 @@ def replication_of(
         data_path = r.get("data_path") or r.get("path") or ""
         if not data_path:
             raise ValueError("continuous requires replication.data_path")
+        try:
+            cap = global_snapshot_keep(fluid_cfg) if fluid_cfg is not None else None
+        except ValueError:
+            cap = None  # continuous-only cfg may omit snapshot.keep
         return {
             "mode": "continuous",
             "interval_sec": max(10, interval),
             "data_path": data_path,
             "data_volume": r.get("data_volume") or "",
-            "keep": int(r["keep"]) if "keep" in r else None,
+            "keep": max(1, min(int(r["keep"]), cap)) if "keep" in r and cap is not None else (
+                int(r["keep"]) if "keep" in r else None
+            ),
         }
 
     raw_iv = r.get("interval_sec", r.get("interval", None))
@@ -156,6 +176,7 @@ def replication_of(
             "snapshot.interval_sec missing in fluid.jsonc"
         )
     interval = int(raw_iv)
+    cap = global_snapshot_keep(fluid_cfg) if fluid_cfg is not None else None
 
     if "keep" in r:
         keep = int(r["keep"])
@@ -167,4 +188,6 @@ def replication_of(
         raise ValueError(
             "snapshot keep missing on stack and snapshot.keep missing in fluid.jsonc"
         )
+    if cap is not None:
+        keep = min(keep, cap)
     return {"mode": mode, "interval_sec": max(60, interval), "keep": max(1, keep)}

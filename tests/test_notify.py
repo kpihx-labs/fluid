@@ -78,6 +78,40 @@ class TestNotify(unittest.TestCase):
         self.assertIn("Stack &lt;traefik&gt; moved", calls[0][2])
         self.assertIn("a &amp; b", calls[0][2])
 
+    def test_no_notify_guard_blocks_all_dispatch(self) -> None:
+        def forbidden(*_a: object, **_kw: object) -> object:
+            raise AssertionError("notification side effect must not run")
+
+        env = {
+            "FLUID_NO_NOTIFY": "1",
+            "TELEGRAM_FLUID_TOKEN": "123456:REAL_LOOKING_BOT_TOKEN_XYZ",
+            "TELEGRAM_CHAT_ID": "-1001234567890",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            notify, "_throttle_allows", side_effect=forbidden
+        ), mock.patch.object(notify, "format_event", side_effect=forbidden), mock.patch.object(
+            notify, "notify_ui", side_effect=forbidden
+        ), mock.patch.object(notify, "_resolve_credentials", side_effect=forbidden), mock.patch.object(
+            notify, "_post_chunk", side_effect=forbidden
+        ), mock.patch("urllib.request.urlopen", side_effect=forbidden):
+            expected = {"ok": False, "skipped": True, "reason": "disabled"}
+            self.assertEqual(notify.send_event(title="Backup failure", severity="error"), expected)
+            self.assertEqual(notify.send_html("<b>hello</b>"), expected)
+            st = notify.notify_status()
+            self.assertTrue(st["disabled"])
+            self.assertFalse(st["configured"])
+            self.assertFalse(st["token_present"])
+            self.assertFalse(st["chat_id_present"])
+            self.assertEqual(st["chat_id_hint"], "")
+
+    def test_no_notify_truthy_variants(self) -> None:
+        for value in ("1", " TRUE ", "yes", "YeS"):
+            with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": value}, clear=False):
+                self.assertTrue(notify.notify_status()["disabled"])
+        for value in ("", "0", "false", "no"):
+            with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": value}, clear=False):
+                self.assertFalse(notify.notify_status()["disabled"])
+
 
 if __name__ == "__main__":
     unittest.main()
