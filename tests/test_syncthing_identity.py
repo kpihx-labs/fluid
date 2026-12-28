@@ -46,9 +46,16 @@ def test_start_docker_syncthing_derives_puid_from_data_path_owner() -> None:
             calls.append({"cmd": cmd, "env": kw.get("env") or {}})
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
+        orig_path_stat = Path.stat
+
+        def data_only_stat(self: Path, *args, **kwargs):
+            # Scope the derived-owner stat strictly to the declared data_path:
+            # compose.yaml is_file() and every other path must see real stats.
+            return owner if self == data else orig_path_stat(self, *args, **kwargs)
+
         with mock.patch.object(
             syncthing, "desired_daemon_identity", return_value=(33, 33, [data])
-        ), mock.patch.object(Path, "stat", return_value=owner), mock.patch.object(
+        ), mock.patch.object(Path, "stat", autospec=True, side_effect=data_only_stat), mock.patch.object(
             syncthing.os, "walk", return_value=[]
         ), mock.patch.object(syncthing.subprocess, "run", side_effect=fake_run):
             assert syncthing.start_docker_syncthing(home, root=root, gui="127.0.0.1:8384", cfg=cfg) is True
@@ -56,7 +63,7 @@ def test_start_docker_syncthing_derives_puid_from_data_path_owner() -> None:
         assert len(compose) == 1
         env = compose[0]["env"]
         assert env["PUID"] == "33"
-        assert env["PGID"] == "1000"
+        assert env["PGID"] == str(os.getgid())
         assert env["UMASK"] == "0002"
         assert not any("docker" in c["cmd"] and "run" in c["cmd"] for c in calls)
 
@@ -105,6 +112,7 @@ def test_helper_ownership_repair_uses_numeric_ids_and_root_only_chmod() -> None:
     with tempfile.TemporaryDirectory() as td:
         home = Path(td) / "syncthing"
         home.mkdir()
+        daemon_uid, host_gid = os.getuid() + 1, os.getgid()
         st = types.SimpleNamespace(st_uid=1000, st_gid=1000, st_mode=0o40700)
         calls: list[list[str]] = []
 
@@ -112,32 +120,86 @@ def test_helper_ownership_repair_uses_numeric_ids_and_root_only_chmod() -> None:
             calls.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        st_dir = types.SimpleNamespace(st_uid=33, st_gid=1000, st_mode=0o40770)
-        st_file = types.SimpleNamespace(st_uid=33, st_gid=1000, st_mode=0o100660)
+        st_other = types.SimpleNamespace(st_uid=1000, st_gid=1000, st_mode=0o40700)
+        st_fixed = types.SimpleNamespace(st_uid=daemon_uid, st_gid=host_gid, st_mode=0o42770)
         with mock.patch.object(
-            syncthing.os, "lstat", side_effect=[st, st_dir, st_file]
+            syncthing.os, "lstat", side_effect=[st_other, st_fixed]
         ), mock.patch.object(
-            syncthing.os, "walk", return_value=[(str(home), ["config"], ["config.xml"])]
+            syncthing.os,
+            "walk",
+            return_value=[
+                (str(home), ["other", "config"], []),
+                (str(home / "config"), [], ["config.xml"]),
+            ],
         ), mock.patch.object(syncthing.subprocess, "run", side_effect=fake_run):
-            syncthing.ensure_syncthing_home_access(home, 33, 1000)
+            syncthing.ensure_syncthing_home_access(home, daemon_uid, host_gid)
         assert len(calls) == 1
         assert calls[0][calls[0].index("--user") + 1] == "0:0"
         script = calls[0][-1]
-        assert "chown -R 33:1000 /data" in script
-        assert "chmod 2770" in script and "chmod 660" in script
+        assert f"chown -R {daemon_uid}:{host_gid} /data" in script
+        # Syncthing's 0700 config/ is pruned from mode enforcement (no tug-of-war).
+        assert "-path /data/config -prune -o -type d -exec chmod 2770" in script
+        assert "-path /data/config -prune -o -type f -exec chmod 660" in script
 
     with tempfile.TemporaryDirectory() as td:
         data = Path(td) / "data"
         data.mkdir()
-        st = types.SimpleNamespace(st_uid=33, st_gid=33, st_mode=0o40550)
-        st_ok = types.SimpleNamespace(st_uid=33, st_gid=33, st_mode=0o40750)
+        st = types.SimpleNamespace(st_uid=daemon_uid, st_gid=daemon_uid, st_mode=0o40550)
+        st_ok = types.SimpleNamespace(st_uid=daemon_uid, st_gid=daemon_uid, st_mode=0o40750)
         calls = []
         with mock.patch.object(Path, "stat", side_effect=[st, st_ok]), mock.patch.object(
             syncthing.subprocess, "run", side_effect=fake_run
         ):
-            syncthing.ensure_data_paths_writable([data], 33)
+            syncthing.ensure_data_paths_writable([data], daemon_uid)
         assert len(calls) == 1
         assert calls[0][-1] == "chmod u+rwx /data"
+
+
+def test_home_repair_respects_syncthing_0700_config_dir() -> None:
+    """Daemon uid != host uid with config/ 0700 <daemon_uid>:<host_gid>: no mode fight."""
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td) / "syncthing"
+        (home / "config").mkdir(parents=True)
+        config_xml = home / "config" / "config.xml"
+        config_xml.write_text(
+            "<configuration><gui><apikey>keep-me</apikey></gui></configuration>",
+            encoding="utf-8",
+        )
+        daemon_uid, host_gid = os.getuid() + 1, os.getgid()
+        st_config_dir = types.SimpleNamespace(st_uid=daemon_uid, st_gid=host_gid, st_mode=0o40700)
+        st_root = types.SimpleNamespace(st_uid=daemon_uid, st_gid=host_gid, st_mode=0o42770)
+        before = (home / "config").stat().st_mode
+        assert st_config_dir.st_uid != os.getuid()  # daemon uid differs from host uid
+        with mock.patch.object(
+            syncthing.os,
+            "lstat",
+            side_effect=AssertionError("0700 config/ must not be inspected for mode repair"),
+        ), mock.patch.object(
+            syncthing.os,
+            "walk",
+            return_value=[
+                (str(home), ["config"], []),
+                (str(home / "config"), [], ["config.xml"]),
+            ],
+        ), mock.patch.object(
+            syncthing.subprocess,
+            "run",
+            side_effect=AssertionError("0700 config/ must not trigger a repair"),
+        ):
+            syncthing.ensure_syncthing_home_access(home, daemon_uid, host_gid)
+        assert (home / "config").stat().st_mode == before  # 0700 reported by st_config_dir, untouched
+        assert config_xml.read_text(encoding="utf-8") == (
+            "<configuration><gui><apikey>keep-me</apikey></gui></configuration>"
+        )
+        # Idempotency of home alignment with no entries needing repair.
+        with mock.patch.object(syncthing.os, "lstat", return_value=st_root), mock.patch.object(
+            syncthing.os, "walk", return_value=[]
+        ), mock.patch.object(
+            syncthing.subprocess,
+            "run",
+            side_effect=AssertionError("no helper when home is aligned"),
+        ):
+            syncthing.ensure_syncthing_home_access(home, daemon_uid, host_gid)
 
 
 def main() -> int:
@@ -145,6 +207,7 @@ def main() -> int:
         test_start_docker_syncthing_derives_puid_from_data_path_owner,
         test_ensure_realigns_existing_daemon_with_wrong_uid,
         test_helper_ownership_repair_uses_numeric_ids_and_root_only_chmod,
+        test_home_repair_respects_syncthing_0700_config_dir,
     ]
     for t in tests:
         t()

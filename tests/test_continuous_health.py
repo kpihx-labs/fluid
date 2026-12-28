@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import io
 import json
 import os
@@ -485,6 +486,177 @@ def test_cmd_apply_fails_closed_on_daemon_uid_mismatch() -> None:
                 raise AssertionError("expected fail-closed RuntimeError")
 
 
+def test_cmd_apply_writes_config_via_root_helper_when_config_dir_0700() -> None:
+    """Daemon uid != host uid, config/ 0700: stage-and-copy through root helper, keep apikey."""
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td) / "syncthing"
+        config_dir = home / "config"
+        config_dir.mkdir(parents=True)
+        config_xml = config_dir / "config.xml"
+        apikey = "persisted-key-1234567890"
+        existing = (
+            "<configuration><gui enabled='true'><apikey>" + apikey + "</apikey></gui>"
+            "<device id='DEVLOCAL123' name='local'/></configuration>"
+        )
+        config_xml.write_text(existing, encoding="utf-8")
+        data = Path(td) / "data" / "alpha"
+        data.mkdir(parents=True)
+        (data / ".stfolder").mkdir()
+        cfg = {
+            "sync": {"successor_window_k": 1},
+            "continuous": {
+                "resync_interval_sec": 30,
+                "config_dir": str(home),
+                "status_dir": str(Path(td) / "continuous"),
+                "data_root": str(Path(td) / "data"),
+                "listen_addr": "tcp://0.0.0.0:22000",
+                "gui_addr": "127.0.0.1:8384",
+            }
+        }
+        stacks = {
+            "stacks": {
+                "alpha": {
+                    "carriers": ["node-a", "node-b"],
+                    "placement": "single-writer",
+                    "replication": {"mode": "continuous", "data_path": str(data)},
+                }
+            }
+        }
+        infra = {"infras": {"node-a": {"magicdns": "node-a"}, "node-b": {"magicdns": "node-b"}}}
+        args = argparse.Namespace(identity="node-a", holder="node-a", keep_stale=False)
+        daemon_uid, host_gid = os.getuid() + 1, os.getgid()
+        dir_owner = types.SimpleNamespace(st_uid=daemon_uid, st_gid=host_gid, st_mode=0o40700)
+        calls: list[list[str]] = []
+        written: dict[str, str] = {}
+        staged_paths: list[Path] = []
+        orig_read_text, orig_write_text, orig_path_stat = Path.read_text, Path.write_text, Path.stat
+
+        def deny_direct_config(self: Path, *a, **kw):
+            if self == config_xml:
+                raise PermissionError(f"permission denied: {self}")
+            return orig_read_text(self, *a, **kw)
+
+        def deny_direct_config_write(self: Path, *a, **kw):
+            if self == config_xml:
+                raise AssertionError("config.xml must never be written directly as host")
+            return orig_write_text(self, *a, **kw)
+
+        def dir_only_stat(self: Path, *a, **kw):
+            return dir_owner if self in (config_dir, home) else orig_path_stat(self, *a, **kw)
+
+        def fake_run(cmd: list[str], **kw):
+            calls.append(cmd)
+            if cmd[:2] != ["docker", "run"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            script = cmd[cmd.index("sh") + 2]
+            if 'cat "/config/$1"' in script:
+                return subprocess.CompletedProcess(cmd, 0, existing, "")
+            assert "cat /src/config.xml > \"$dest\"" in script
+            assert cmd[cmd.index("--label") + 1] == "fluid.helper=true"
+            assert cmd[cmd.index("--user") + 1] == "0:0"
+            mounts = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"]
+            assert any(m.endswith(":/config") for m in mounts)
+            staged_mount = next(m for m in mounts if m.endswith(":/src/config.xml:ro"))
+            staged = Path(staged_mount.split(":", 1)[0])
+            staged_paths.append(staged)
+            assert staged.is_file()
+            written[cmd[cmd.index("sh") + 4]] = builtins.open(staged, encoding="utf-8").read()
+            assert str(daemon_uid) in cmd and str(host_gid) in cmd
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(continuous, "load_cfg", return_value=cfg), mock.patch.object(
+            continuous, "load_stacks", return_value=stacks
+        ), mock.patch.object(continuous, "load_infra", return_value=infra), mock.patch.object(
+            continuous, "resolve_data_path", return_value=data
+        ), mock.patch.object(continuous, "check_syncthing_identity"), mock.patch.object(
+            continuous, "ensure_folder_markers"
+        ), mock.patch.object(
+            continuous, "local_device_id_from_home", return_value="DEVLOCAL123"
+        ), mock.patch.object(
+            continuous, "discover_peer_device_ids", return_value={}
+        ), mock.patch.object(
+            continuous, "probe_db_status", return_value=None
+        ), mock.patch.object(
+            continuous, "probe_connections", return_value=None
+        ), mock.patch.object(
+            Path, "read_text", autospec=True, side_effect=deny_direct_config
+        ), mock.patch.object(
+            Path, "write_text", autospec=True, side_effect=deny_direct_config_write
+        ), mock.patch.object(
+            Path, "stat", autospec=True, side_effect=dir_only_stat
+        ), mock.patch.object(continuous.subprocess, "run", side_effect=fake_run):
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(io.StringIO()):
+                rc = continuous.cmd_apply(args)
+        assert rc == 0, buf.getvalue()
+        assert json.loads(buf.getvalue())["ok"] is True
+        helpers = [c for c in calls if c[:2] == ["docker", "run"]]
+        assert len(helpers) >= 2  # helper read + helper stage-and-copy write
+        assert "config.xml" in written
+        assert apikey in written["config.xml"]
+        assert "DEVLOCAL123" in written["config.xml"]
+        assert any(c[:3] == ["docker", "restart", "fluid-syncthing"] for c in calls)
+        assert all(not p.exists() for p in staged_paths)
+        assert config_xml.read_text(encoding="utf-8") == existing  # untouched on host
+
+
+def test_config_write_fails_closed_when_root_helper_fails() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        config_dir = Path(td) / "config"
+        config_dir.mkdir()
+        config_xml = config_dir / "config.xml"
+        staged_seen: list[Path] = []
+
+        def failing_run(cmd: list[str], **_kw):
+            staged_seen.append(Path(cmd[cmd.index("-v") + 1].split(":", 1)[0]))
+            return subprocess.CompletedProcess(cmd, 1, "", "helper failed")
+
+        with mock.patch.object(continuous.subprocess, "run", side_effect=failing_run):
+            try:
+                continuous.write_config_text(config_xml, "<configuration/>")
+            except RuntimeError as exc:
+                assert "via root helper" in str(exc) and "helper failed" in str(exc)
+            else:
+                raise AssertionError("expected fail-closed RuntimeError")
+        assert len(staged_seen) == 1 and not staged_seen[0].exists()
+
+
+def test_ensure_apikey_writes_new_key_via_helper() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        config_dir = Path(td) / "config"
+        config_dir.mkdir()
+        config_xml = config_dir / "config.xml"
+        existing = "<configuration><gui enabled='true'><apikey></apikey></gui></configuration>"
+        config_xml.write_text(existing, encoding="utf-8")
+        written: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw):
+            if cmd[:2] != ["docker", "run"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            script = cmd[cmd.index("sh") + 2]
+            if 'cat "/config/$1"' in script:
+                return subprocess.CompletedProcess(cmd, 0, existing, "")
+            staged = Path(cmd[cmd.index("-v") + 1].split(":", 1)[0])
+            written.append(builtins.open(staged, encoding="utf-8").read())
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        orig_read = Path.read_text
+
+        def deny_direct(self: Path, *a, **kw):
+            if self == config_xml:
+                raise PermissionError(f"permission denied: {self}")
+            return orig_read(self, *a, **kw)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=deny_direct), mock.patch.object(
+            continuous.subprocess, "run", side_effect=fake_run
+        ):
+            key = continuous.ensure_apikey(config_xml)
+        assert key and len(key) >= 16
+        assert len(written) == 1
+        assert key in written[0]
+        assert key not in existing
+
+
 def main() -> int:
     tests = [
         test_marker_creation_is_idempotent_and_preserves_data,
@@ -502,6 +674,9 @@ def main() -> int:
         test_syncthing_identity_error_reports_uid_mismatch,
         test_syncthing_daemon_uid_reads_process_not_exec_root,
         test_cmd_apply_fails_closed_on_daemon_uid_mismatch,
+        test_cmd_apply_writes_config_via_root_helper_when_config_dir_0700,
+        test_config_write_fails_closed_when_root_helper_fails,
+        test_ensure_apikey_writes_new_key_via_helper,
         test_cmd_status_fails_closed_on_error_folder,
     ]
     for t in tests:

@@ -18,6 +18,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -265,14 +266,124 @@ def parse_config_xml(path: Path) -> ET.Element | None:
         return None
 
 
+def _parse_config_text(text: str) -> ET.Element | None:
+    if not text:
+        return None
+    try:
+        return ET.fromstring(text)
+    except ET.ParseError:
+        return None
+
+
+def _apikey_from_xml_text(text: str) -> str:
+    root = _parse_config_text(text)
+    return ((root.findtext("gui/apikey") or "").strip() if root is not None else "")
+
+
+def _helper_config_exec(
+    config_dir: Path, script: str, *args: str, staged: Path | None = None
+) -> tuple[bool, str]:
+    """Run a minimal root helper container against the Fluid-owned Syncthing config dir.
+
+    Respects Syncthing's 0700 `config/` — never chmod/chowns the directory or user
+    data, only reads or copies `config.xml` inside it.
+    """
+    image = (os.environ.get(MARKER_HELPER_IMAGE_ENV) or "").strip() or DEFAULT_MARKER_HELPER_IMAGE
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--label",
+        "fluid.helper=true",
+        "--user",
+        "0:0",
+        *(["-v", f"{staged}:/src/config.xml:ro"] if staged is not None else []),
+        "-v",
+        f"{config_dir}:/config",
+        image,
+        "sh",
+        "-c",
+        script,
+        "sh",
+        *args,
+    ]
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"docker run helper: {exc}"
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "").strip() or f"rc={r.returncode}"
+    return True, r.stdout
+
+
+def read_config_text(path: Path) -> str:
+    """Read a Fluid-owned Syncthing config file; fall back to a root helper on EACCES."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except PermissionError as exc:
+        ok, out = _helper_config_exec(path.parent, 'cat "/config/$1"', path.name)
+        if not ok:
+            raise RuntimeError(
+                f"cannot read Syncthing config {path} as host uid {os.getuid()} "
+                f"or via root helper: {out}. Run `fluid setup` / check docker helper."
+            ) from exc
+        return out
+
+
+def write_config_text(path: Path, text: str) -> None:
+    """Stage-and-copy config.xml via the minimal root helper container (always).
+
+    Syncthing re-secures its `config/` directory to 0700 on startup. Host-side
+    direct writes would fight that mode and fail with EACCES; staging the XML
+    outside `config/` and copying it in as root preserves the existing file's
+    ownership/mode (new files get daemon uid + host gid, 0660) and its apikey.
+    """
+    config_dir = path.parent
+    try:
+        daemon_uid = config_dir.stat().st_uid
+    except OSError as exc:
+        raise RuntimeError(f"cannot stat Syncthing config dir {config_dir}: {exc}") from exc
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix="fluid-config-", suffix=".xml", delete=False
+    ) as staged:
+        staged.write(text)
+        staged_path = Path(staged.name)
+    try:
+        ok, reason = _helper_config_exec(
+            config_dir,
+            'dest="/config/$1"; '
+            'if [ -f "$dest" ]; then cat /src/config.xml > "$dest"; '
+            'else cat /src/config.xml > "$dest" && chown "$2:$3" "$dest" && chmod 660 "$dest"; fi',
+            path.name,
+            str(daemon_uid),
+            str(os.getgid()),
+            staged=staged_path,
+        )
+    finally:
+        staged_path.unlink(missing_ok=True)
+    if not ok:
+        raise RuntimeError(
+            f"cannot write Syncthing config {path} via root helper: {reason}. "
+            "Run `fluid setup` / check docker helper."
+        )
+
+
 def config_apikey(config_dir: Path) -> str | None:
     """Read the local GUI API key from config.xml; None if absent or empty."""
     for path in dict.fromkeys(
         (active_config_path(config_dir), config_dir / "config" / "config.xml", config_dir / "config.xml")
     ):
-        root = parse_config_xml(path)
-        if root is not None:
-            return (root.findtext("gui/apikey") or "").strip() or None
+        key = _apikey_from_xml_text(read_config_text(path))
+        if key:
+            return key
     return None
 
 
@@ -281,7 +392,7 @@ def ensure_apikey(config_path: Path) -> str:
 
     An empty `gui.apikey` makes Syncthing reject every `/rest/*` call with 403.
     """
-    root = parse_config_xml(config_path)
+    root = _parse_config_text(read_config_text(config_path))
     if root is None:
         return ""
     gui = root.find("gui")
@@ -296,7 +407,7 @@ def ensure_apikey(config_path: Path) -> str:
         elem = ET.SubElement(gui, "apikey")
     elem.text = key
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(pretty_xml(root), encoding="utf-8")
+    write_config_text(config_path, pretty_xml(root))
     return key
 
 
@@ -1076,7 +1187,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
     # Ensure folder markers BEFORE Syncthing (re)starts so no folder hits
     # `folder marker missing (this indicates potential data loss)`.
     ensure_folder_markers(cont, cfg, config_dir)
-    existing_apikey = config_apikey(config_dir)
+    config_path = active_config_path(config_dir)
+    old_xml = read_config_text(config_path)
+    existing_apikey = _apikey_from_xml_text(old_xml)
     root, meta = build_config_xml(
         identity=args.identity,
         cfg=cfg,
@@ -1091,14 +1204,12 @@ def cmd_apply(args: argparse.Namespace) -> int:
     ET.fromstring(xml_text)  # syntax check
 
     # Write into Syncthing's active config dir (/var/syncthing/config/config.xml for Docker container)
-    config_path = active_config_path(config_dir)
-    old_xml = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
     config_changed = old_xml != xml_text
     if config_changed:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(xml_text, encoding="utf-8")
+        write_config_text(config_path, xml_text)
         if config_path != config_dir / "config.xml":
-            (config_dir / "config.xml").write_text(xml_text, encoding="utf-8")
+            write_config_text(config_dir / "config.xml", xml_text)
         # Reload fluid-syncthing container so it picks up updated devices/folders/apikey
         subprocess.run(
             ["docker", "restart", "fluid-syncthing"],

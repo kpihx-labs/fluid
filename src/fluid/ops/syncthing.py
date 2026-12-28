@@ -113,20 +113,31 @@ def _helper_exec(path: Path, script: str) -> tuple[bool, str]:
 
 
 def ensure_syncthing_home_access(home: Path, uid: int, gid: int) -> None:
-    """Align the Fluid-owned Syncthing home so daemon and host user can both write config.
+    """Align the Fluid-owned Syncthing home so daemon and host user can both manage state.
 
-    Never touches user data: only continuous.config_dir (config.xml, keys, DB).
+    Never touches user data: only continuous.config_dir (keys, DB, shared home).
+    Syncthing itself re-secures `config/` to 0700 on startup — that directory is
+    excluded from mode enforcement (no tug-of-war); config.xml writes go through
+    the generic root helper container in `fluid.replication.continuous`.
     """
+    config_dir = home / "config"
+
     def needs_repair() -> bool:
         if not home.is_dir():
             return True
         for root, dirs, files in os.walk(home):
+            root_path = Path(root)
+            if root_path == config_dir:
+                dirs[:] = []
+                files[:] = []
+                continue
+            dirs[:] = [d for d in dirs if root_path / d != config_dir]
             for name in dirs:
-                st = os.lstat(Path(root) / name)
+                st = os.lstat(root_path / name)
                 if (st.st_uid, st.st_gid) != (uid, gid) or (st.st_mode & 0o770) != 0o770:
                     return True
             for name in files:
-                st = os.lstat(Path(root) / name)
+                st = os.lstat(root_path / name)
                 if (st.st_uid, st.st_gid) != (uid, gid) or (st.st_mode & 0o660) != 0o660:
                     return True
         return False
@@ -136,8 +147,8 @@ def ensure_syncthing_home_access(home: Path, uid: int, gid: int) -> None:
     ok, reason = _helper_exec(
         home,
         f"chown -R {uid}:{gid} /data "
-        "&& find /data -type d -exec chmod 2770 {} + "
-        "&& find /data -type f -exec chmod 660 {} +",
+        "&& find /data -path /data/config -prune -o -type d -exec chmod 2770 {} + "
+        "&& find /data -path /data/config -prune -o -type f -exec chmod 660 {} +",
     )
     if not ok or needs_repair():
         raise RuntimeError(
@@ -323,11 +334,12 @@ def ensure(*, force_docker: bool = False) -> int:
         syncthing_daemon_uid,
     )
 
+    puid, _data_gid, paths = desired_daemon_identity(cfg)
+    ensure_data_paths_writable(paths, puid)
+
     ensure_apikey(active_config_path(home))
     apikey = config_apikey(home) or ""
     ensure_folder_markers(continuous_stacks(load_all_stacks(), cfg), cfg, home)
-    puid, _data_gid, paths = desired_daemon_identity(cfg)
-    ensure_data_paths_writable(paths, puid)
 
     live_uid = syncthing_daemon_uid()
     if live_uid is not None and live_uid != puid:

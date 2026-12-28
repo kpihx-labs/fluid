@@ -685,7 +685,15 @@ def cmd_watch() -> int:
         placement = str(st.get("placement") or "single-writer")
         is_up = compose_is_up(name, running_projects)
         if placement == "single-writer" and is_up:
-            _, lease = _api_request("GET", f"/status/{name}", timeout=2.0)
+            code, lease = _api_request("GET", f"/status/{name}", timeout=2.0)
+            if code != 200 or not isinstance(lease, dict) or "error" in lease:
+                fluidlog.warning(
+                    "watch zombie skip stack=%s infra=%s code=%s (API lookup failed)",
+                    name,
+                    infra,
+                    code,
+                )
+                continue
             if should_stop_local_compose(
                 placement=placement,
                 identity=infra,
