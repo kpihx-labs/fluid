@@ -56,13 +56,18 @@ services:
     image: nextcloud:stable
     container_name: nextcloud-cron
     restart: unless-stopped
-    entrypoint: ["nice", "-n", "19", "/cron.sh"]
-    cpus: 0.3
+    entrypoint: ["nice", "-n", "19", "/usr/local/bin/cron-entrypoint.sh"]
+    cpus: 0.5
     mem_limit: 512m
     blkio_config:
       weight: 100
+    environment:
+      - NEXTCLOUD_MAIL_FAST_SYNC_SEC=${NEXTCLOUD_MAIL_FAST_SYNC_SEC:-60}
+      - NEXTCLOUD_MAIL_STALE_ALERT_SEC=${NEXTCLOUD_MAIL_STALE_ALERT_SEC:-1800}
     volumes:
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
+      - ./cron-entrypoint.sh:/usr/local/bin/cron-entrypoint.sh:ro
+      - ./mail-fast-sync.php:/usr/local/bin/mail-fast-sync.php:ro
       - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro
       - ./apps/calendar_notifier:/var/www/html/custom_apps/calendar_notifier:ro
       - ./apps/calendar_labels:/var/www/html/custom_apps/calendar_labels:ro
