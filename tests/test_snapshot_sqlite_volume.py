@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -103,7 +104,8 @@ def test_snapshot_push_dry_run_tolerates_extra_volumes() -> None:
             },
         }
         cfg = {"sync": {"successor_window_k": 1}, "snapshot": {"interval_sec": 300, "root": str(root / "snaps"), "keep": 2}}
-        with mock.patch.object(snapshot.subprocess, "run", side_effect=_fake_docker(mps, mounts, container)), \
+        with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False), \
+             mock.patch.object(snapshot.subprocess, "run", side_effect=_fake_docker(mps, mounts, container)), \
              mock.patch.object(snapshot, "stack_meta", return_value=st), \
              mock.patch.object(snapshot, "current_infra", return_value="node-a"), \
              mock.patch.object(snapshot, "load_fluid_config", return_value=cfg), \

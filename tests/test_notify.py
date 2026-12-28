@@ -61,17 +61,18 @@ class TestNotify(unittest.TestCase):
             calls.append((tok, cid, html))
             return True, ""
 
-        with mock.patch.object(notify, "_post_chunk", side_effect=fake_post):
-            with mock.patch.object(notify, "notify_ui", return_value=True):
-                res = notify.send_event(
-                    title="Stack <traefik> moved",
-                    body="a & b",
-                    severity="warn",
-                    infra="node-a",
-                    op="move",
-                    token="tok-1",
-                    chat_id="99999",
-                )
+        with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": ""}, clear=False):
+            with mock.patch.object(notify, "_post_chunk", side_effect=fake_post):
+                with mock.patch.object(notify, "notify_ui", return_value=True):
+                    res = notify.send_event(
+                        title="Stack <traefik> moved",
+                        body="a & b",
+                        severity="warn",
+                        infra="node-a",
+                        op="move",
+                        token="tok-1",
+                        chat_id="99999",
+                    )
         self.assertTrue(res["ok"])
         self.assertEqual(len(calls), 1)
         self.assertIn("[FLUID · WARN]", calls[0][2])

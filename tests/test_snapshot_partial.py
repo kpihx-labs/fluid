@@ -49,7 +49,8 @@ def test_snapshot_push_cleans_partial_on_archive_failure() -> None:
         root = Path(td)
         st = {"carriers": ["node-a", "node-b"], "placement": "single-writer"}
         cfg = {"sync": {"successor_window_k": 1}, "snapshot": {"interval_sec": 300, "root": str(root / "snaps"), "keep": 2}}
-        with mock.patch.object(snapshot, "stack_meta", return_value=st), \
+        with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False), \
+             mock.patch.object(snapshot, "stack_meta", return_value=st), \
              mock.patch.object(snapshot, "current_infra", return_value="node-a"), \
              mock.patch.object(snapshot, "load_fluid_config", return_value=cfg), \
              mock.patch.object(snapshot, "compose_is_up", return_value=True), \
@@ -102,7 +103,8 @@ def test_snapshot_push_cleans_partial_on_sqlite_failure() -> None:
             },
         }
         cfg = {"sync": {"successor_window_k": 1}, "snapshot": {"interval_sec": 300, "root": str(root / "snaps"), "keep": 2}}
-        with mock.patch.object(snapshot.subprocess, "run", side_effect=fake_run), \
+        with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False), \
+             mock.patch.object(snapshot.subprocess, "run", side_effect=fake_run), \
              mock.patch.object(snapshot, "stack_meta", return_value=st), \
              mock.patch.object(snapshot, "current_infra", return_value="node-a"), \
              mock.patch.object(snapshot, "load_fluid_config", return_value=cfg), \
@@ -157,7 +159,8 @@ def test_concurrent_snapshot_push_uses_distinct_partials_and_no_cross_delete() -
                 raise OSError("simulated concurrent failure")
             return True
 
-        with mock.patch.object(snapshot, "datetime", _FixedClock), \
+        with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False), \
+             mock.patch.object(snapshot, "datetime", _FixedClock), \
              mock.patch.object(snapshot, "stack_meta", return_value=st), \
              mock.patch.object(snapshot, "current_infra", return_value="node-a"), \
              mock.patch.object(snapshot, "load_fluid_config", return_value=cfg), \

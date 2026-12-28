@@ -42,7 +42,7 @@ Rules:
 
 1. A connector is useful **only** if Traefik answers on the **same** Docker `proxy` as that connector (origin `https://traefik:443`).
 2. Zombie sweep **never** stops replicated Traefik/cloudflared.
-3. `fluid watch` runs **`fluid_ensure_edge_replicas`**: compose up Traefik/cloudflared if down locally (no HITL). It also self-heals elapsed `fluid-*.timer` units (`reset-failed` + `restart`, generic and bounded; no `Persistent=true` on monotonic `OnUnitInactiveSec` timers) while `assets/systemd/fluid-*.service` carry `Restart=on-failure` / `RestartSec=5s`, and prunes stale snapshot `*.partial` dirs older than `2 * snapshot.interval_sec` (snapshot failures clean their own `.partial` in `try/finally`).
+3. `fluid watch` runs **`fluid_ensure_edge_replicas`**: compose up Traefik/cloudflared if down locally (no HITL). It also self-heals wedged `fluid-*.service` units (`ActiveState=failed` with `Result=start-limit-hit` or repeated restarts / timer-owned failure → `reset-failed`) and elapsed `fluid-*.timer` units (`reset-failed` + `restart`, generic and bounded; no `Persistent=true` on monotonic `OnUnitInactiveSec` timers) while `assets/systemd/fluid-*.service` carry `Restart=on-failure` / `RestartSec=5s`, and prunes stale snapshot `*.partial` dirs older than `2 * snapshot.interval_sec` (snapshot failures clean their own `.partial` in `try/finally`).
 4. `place` for `placement=replicated` = compose up only (no fencing).
 5. When one Traefik replica dies, Cloudflare fails over to another healthy connector with local Traefik.
 6. Compose Traefik keeps historical `command:` / `wildcard-certs` / HTTPS redirect / ACME resolvers — **additive** healthcheck only; never purge unknown lines (see AGENTS « Never delete config lines »).

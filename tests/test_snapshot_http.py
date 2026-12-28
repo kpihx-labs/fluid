@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -214,15 +215,67 @@ class TestNotifyStyle(unittest.TestCase):
                 res = notify.send_event(title="UI only", severity="warn", body="body", op="test")
                 self.assertFalse(res["ok"])
                 self.assertTrue(res["ui"])
-            self.assertEqual(notify.notify_feed()[0]["status"], "skipped")
+                self.assertEqual(notify.notify_feed()[0]["status"], "skipped")
 
 
 class TestSnapshotGuards(unittest.TestCase):
     def test_unknown_stack_skips_cleanly(self) -> None:
-        with mock.patch.object(
-            snapshot, "stack_meta", side_effect=KeyError("unknown stack: sentinel")
+        with (
+            mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False),
+            mock.patch.object(snapshot, "stack_meta", side_effect=KeyError("unknown stack: sentinel")),
         ):
             self.assertEqual(snapshot.snapshot_push("sentinel"), 0)
+
+    def test_no_notify_guard_blocks_real_http_on_snapshot_push_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st = {"carriers": ["node-a", "node-b"], "placement": "single-writer"}
+            cfg = {
+                "sync": {"successor_window_k": 1},
+                "snapshot": {"interval_sec": 300, "root": str(root / "snaps"), "keep": 2},
+            }
+            with (
+                mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}, clear=False),
+                mock.patch.object(snapshot, "stack_meta", return_value=st),
+                mock.patch.object(snapshot, "current_infra", return_value="node-a"),
+                mock.patch.object(snapshot, "load_fluid_config", return_value=cfg),
+                mock.patch.object(snapshot, "compose_is_up", return_value=True),
+                mock.patch.object(snapshot, "api_token", return_value="token"),
+                mock.patch.object(
+                    snapshot,
+                    "load_infras",
+                    return_value={"infras": {"node-b": {"os": "linux", "magicdns": "node-b"}}},
+                ),
+                mock.patch.object(snapshot, "_discover_volumes", return_value=[]),
+                mock.patch.object(
+                    snapshot, "_upload_file", return_value=(0, {"error": "connection refused"})
+                ),
+                mock.patch.object(snapshot, "load_root_env"),
+                mock.patch.object(
+                    notify.urllib.request,
+                    "urlopen",
+                    side_effect=AssertionError("real HTTP request forbidden"),
+                ) as urlopen,
+                mock.patch.object(snapshot, "_notify", wraps=snapshot._notify) as notify_spy,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = snapshot.snapshot_push("alpha")
+            self.assertEqual(rc, 1)
+            urlopen.assert_not_called()
+            notify_spy.assert_called_once()
+            title, body, severity, infra, op = notify_spy.call_args.args
+            self.assertEqual(
+                (title, severity, infra, op),
+                ("Snapshot push failed: alpha", "error", "node-a", "snapshot.push"),
+            )
+            self.assertIn("HTTP upload from node-a failed for: node-b", body)
+            html, level = notify.format_event(
+                title=title, body=body, severity=severity, infra=infra, op=op
+            )
+            self.assertEqual(level, "ERR")
+            self.assertIn("[FLUID · ERR]", html)
+            self.assertIn("Snapshot push failed: alpha", html)
 
     def test_error_classification(self) -> None:
         self.assertEqual(snapshot._classify_error("Temporary failure in name resolution"), "dns")

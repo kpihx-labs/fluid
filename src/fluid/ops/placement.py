@@ -582,21 +582,53 @@ def service_show_fields(service: str, systemctl: Any) -> dict[str, str]:
         "-p", "Result",
         "-p", "ActiveState",
         "-p", "SubState",
+        "-p", "NRestarts",
+        "-p", "TriggeredBy",
     ).stdout or ""
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
+FAILED_SERVICE_RESULTS = frozenset({"start-limit-hit", "exit-code", "signal", "timeout"})
+
+
 def is_start_limit_hit(fields: dict[str, str]) -> bool:
-    return fields.get("Result") == "start-limit-hit"
+    return fields.get("ActiveState") == "failed" and fields.get("Result") == "start-limit-hit"
 
 
-def reset_start_limit_hit_services(
+def is_failed_service_reset_eligible(fields: dict[str, str]) -> bool:
+    """True for a failed fluid service wedged by a start-limit or repeated restarts.
+
+    Covers `Result=start-limit-hit` as well as `Result=exit-code` (or another
+    failure) combined with `NRestarts>0` or a timer owner (`TriggeredBy`):
+    systemd leaves such a unit `failed` and its timer will not activate a new
+    run until `reset-failed` clears the failure state.
+    """
+    if fields.get("ActiveState") != "failed":
+        return False
+    substate = fields.get("SubState", "")
+    if substate and substate != "failed":
+        return False
+    result = fields.get("Result", "")
+    if result not in FAILED_SERVICE_RESULTS:
+        return False
+    if result == "start-limit-hit":
+        return True
+    if fields.get("TriggeredBy", "").strip():
+        return True
+    try:
+        restarts = int(fields.get("NRestarts") or "0")
+    except ValueError:
+        return False
+    return restarts > 0
+
+
+def reset_failed_services(
     *,
     unit_dir: Path | None = None,
     systemctl: Any = None,
     max_units: int = WATCH_SERVICE_RESET_MAX,
 ) -> list[str]:
-    """Clear `Result=start-limit-hit` on fluid-*.service units (bounded, generic, non-blocking).
+    """Clear failed state on wedged fluid-*.service units (bounded, generic, non-blocking).
 
     Clearing the failed state lets the next timer activation run again instead of
     staying wedged until a manual `systemctl --user reset-failed`.
@@ -605,30 +637,40 @@ def reset_start_limit_hit_services(
     reset: list[str] = []
     for service in discover_fluid_services(unit_dir, sysctl)[:max_units]:
         try:
-            if not is_start_limit_hit(service_show_fields(service, sysctl)):
+            if not is_failed_service_reset_eligible(service_show_fields(service, sysctl)):
                 continue
             r = sysctl("reset-failed", service)
             if r.returncode != 0:
                 fluidlog.warning(
-                    "watch reset start-limit-hit service=%s failed rc=%s", service, r.returncode
+                    "watch reset failed service=%s failed rc=%s", service, r.returncode
                 )
                 continue
-            fluidlog.notice("watch reset start-limit-hit service=%s", service)
+            fluidlog.notice("watch reset failed service=%s", service)
             reset.append(service)
         except Exception as exc:  # noqa: BLE001 — never block watch
-            fluidlog.warning("watch reset start-limit-hit error service=%s: %s", service, exc)
+            fluidlog.warning("watch reset failed error service=%s: %s", service, exc)
     return reset
 
 
+def reset_start_limit_hit_services(
+    *,
+    unit_dir: Path | None = None,
+    systemctl: Any = None,
+    max_units: int = WATCH_SERVICE_RESET_MAX,
+) -> list[str]:
+    """Backward-compatible name for `reset_failed_services`."""
+    return reset_failed_services(unit_dir=unit_dir, systemctl=systemctl, max_units=max_units)
+
+
 def cmd_watch() -> int:
-    # 0. Self-heal fluid-*.service units wedged in `start-limit-hit` and installed
-    # fluid-*.timer units silently stuck in `elapsed`.
+    # 0. Self-heal wedged fluid-*.service units and installed fluid-*.timer units
+    # silently stuck in `elapsed` (reset first so the timer rearm sees clean state).
     try:
-        reset = reset_start_limit_hit_services()
+        reset = reset_failed_services()
         if reset:
-            fluidlog.notice("watch reset start-limit-hit services=%s", ",".join(reset))
+            fluidlog.notice("watch reset failed services=%s", ",".join(reset))
     except Exception as exc:  # noqa: BLE001 — fail-closed, watch duties continue
-        fluidlog.warning("watch start-limit self-heal skipped: %s", exc)
+        fluidlog.warning("watch failed service self-heal skipped: %s", exc)
     try:
         rearmed = rearm_elapsed_timers()
         if rearmed:

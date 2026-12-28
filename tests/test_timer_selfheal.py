@@ -293,6 +293,102 @@ def test_reset_start_limit_hit_services_generic_and_bounded() -> None:
         assert sysctl.services["fluid-watch.service"]["Result"] == "success"
 
 
+def test_failed_service_reset_eligibility_predicate() -> None:
+    assert placement.is_failed_service_reset_eligible(
+        {"ActiveState": "failed", "SubState": "failed", "Result": "start-limit-hit", "NRestarts": "0"}
+    )
+    assert placement.is_failed_service_reset_eligible(
+        {
+            "ActiveState": "failed",
+            "SubState": "failed",
+            "Result": "exit-code",
+            "NRestarts": "4",
+            "TriggeredBy": "fluid-continuous.timer",
+        }
+    )
+    assert placement.is_failed_service_reset_eligible(
+        {
+            "ActiveState": "failed",
+            "SubState": "failed",
+            "Result": "exit-code",
+            "NRestarts": "0",
+            "TriggeredBy": "fluid-continuous.timer",
+        }
+    )
+    assert not placement.is_failed_service_reset_eligible(
+        {"ActiveState": "failed", "SubState": "failed", "Result": "exit-code", "NRestarts": "0"}
+    )
+    assert not placement.is_failed_service_reset_eligible(
+        {"ActiveState": "failed", "SubState": "failed", "Result": "timeout", "NRestarts": "0"}
+    )
+    assert not placement.is_failed_service_reset_eligible(
+        {"ActiveState": "failed", "SubState": "failed", "Result": "exit-code", "NRestarts": "nan"}
+    )
+    assert not placement.is_failed_service_reset_eligible(
+        {"ActiveState": "active", "SubState": "running", "Result": "success", "NRestarts": "4"}
+    )
+
+
+def test_reset_failed_services_clears_exit_code_restarts_preserves_unrelated() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        unit_dir = Path(td)
+        (unit_dir / "fluid-continuous.service").write_text("[Service]\n", encoding="utf-8")
+        sysctl = FakeSystemctl(
+            {},
+            services={
+                "fluid-continuous.service": {
+                    "ActiveState": "failed",
+                    "SubState": "failed",
+                    "Result": "exit-code",
+                    "NRestarts": "4",
+                    "TriggeredBy": "fluid-continuous.timer",
+                },
+                "fluid-watch.service": {
+                    "ActiveState": "failed",
+                    "SubState": "failed",
+                    "Result": "start-limit-hit",
+                    "NRestarts": "0",
+                },
+                "fluid-backup.service": {
+                    "ActiveState": "failed",
+                    "SubState": "failed",
+                    "Result": "exit-code",
+                    "NRestarts": "0",
+                },
+                "fluid-snapshot@.service": {
+                    "ActiveState": "failed",
+                    "SubState": "failed",
+                    "Result": "exit-code",
+                    "NRestarts": "4",
+                },
+                "unrelated-app.service": {
+                    "ActiveState": "failed",
+                    "SubState": "failed",
+                    "Result": "exit-code",
+                    "NRestarts": "4",
+                },
+            },
+        )
+        with mock.patch.object(placement.fluidlog, "notice"), mock.patch.object(placement.fluidlog, "warning"):
+            reset = placement.reset_failed_services(unit_dir=unit_dir, systemctl=sysctl)
+        assert reset == ["fluid-continuous.service", "fluid-watch.service"], reset
+        assert ("reset-failed", "fluid-continuous.service") in sysctl.calls
+        assert ("reset-failed", "fluid-watch.service") in sysctl.calls
+        assert ("reset-failed", "fluid-backup.service") not in sysctl.calls
+        assert ("reset-failed", "fluid-snapshot@.service") not in sysctl.calls
+        assert ("reset-failed", "unrelated-app.service") not in sysctl.calls
+        assert (
+            "show",
+            "fluid-continuous.service",
+            "-p", "Result",
+            "-p", "ActiveState",
+            "-p", "SubState",
+            "-p", "NRestarts",
+            "-p", "TriggeredBy",
+        ) in sysctl.calls
+        assert sysctl.services["fluid-continuous.service"]["Result"] == "success"
+
+
 def main() -> int:
     tests = [
         test_timer_body_has_no_persistent_for_monotonic,
@@ -306,6 +402,8 @@ def main() -> int:
         test_start_limit_burst_derived_from_configured_timer_interval,
         test_rearm_elapsed_timers_rearms_only_enabled_stuck_units,
         test_reset_start_limit_hit_services_generic_and_bounded,
+        test_failed_service_reset_eligibility_predicate,
+        test_reset_failed_services_clears_exit_code_restarts_preserves_unrelated,
     ]
     for t in tests:
         t()
