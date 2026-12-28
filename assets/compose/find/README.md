@@ -515,12 +515,22 @@ Grant precise/background location, Wi-Fi scanning and notifications in Android s
 `termux-battery-status`, `termux-wifi-connectioninfo`, `termux-wifi-scaninfo`; `ring` raises the
 alarm stream to maximum, vibrates and plays the tone.
 
+Schedule the collector with a **persisted 15-minute job** through the
+`find-termux-checkin` wrapper (which sets the collector environment and invokes
+`termux-checkin.sh`):
+
 ```sh
-termux-job-scheduler --script "$HOME/bin/termux-checkin.sh" \
+termux-job-scheduler --script "$HOME/bin/find-termux-checkin" \
   --period-ms 900000 --persisted true --battery-not-low false
 ```
 
-Use Android battery controls if the OS defers background jobs.
+`--persisted true` keeps the job across reboots and `--battery-not-low false`
+allows it to run under Battery Saver; keep `FIND_URL` / `FIND_TOKEN` in the
+mode-600 `client.env` read by the wrapper. Use Android battery controls
+(**Do not optimize / Unrestricted** for Termux) if the OS still defers background
+jobs. Pair this with OwnTracks **Move mode** (interval `600` s, minimal
+displacement `0` m, §8.1) so a stationary indoor or screen-off phone keeps
+emitting periodic fixes and stays **Fresh** even with Battery Saver enabled.
 
 ### 6.4 Command contract
 
@@ -576,6 +586,11 @@ OwnTracks client config) and set the client's tracker ID (`tid`) to match the co
 (`beacon`, `transition`, `status`, `waypoints`, `waypoint`, `lwt`, `card`, `cmd`) are accepted with
 `200 []` and logged as events.
 
+Use **Move mode** with interval **600 s** and minimal displacement **0 m** rather than
+displacement-only reporting: a stationary indoor or screen-off phone with Battery Saver
+enabled still emits a fix every 10 minutes, so it remains **Fresh** instead of drifting to
+Stale. Exempt OwnTracks from Android battery optimization if the OS defers its timer.
+
 ### 8.2 FMD Android on the unified `/fmd/` sidecar
 
 1. Ensure `find-fmd` is up (`Manage → Connectors` shows **Unified FMD Server · Online**). The
@@ -586,6 +601,11 @@ OwnTracks client config) and set the client's tracker ID (`tid`) to match the co
    `{"device_id":"tracker-1","latitude":10.25,"longitude":20.5,"accuracy":15,"battery":90}`.
    FMD credentials stay with the FMD client.
 3. Configure **ntfy UnifiedPush** as the foreground service transport for reliable wake-ups.
+   The `find-fmd` service in `compose.yaml` sets
+   `net.ipv6.conf.eth0.disable_ipv6=1` and `net.ipv6.conf.default.disable_ipv6=1` to avoid
+   dead-IPv6 timeouts to push relays (e.g. ntfy.sh / UnifiedPush). **Never use
+   `net.ipv6.conf.all.disable_ipv6=1`**: `fmd-server` binds its metrics listener on
+   `[::1]:9100`, which requires loopback IPv6.
 4. Grant battery exemptions in Android: **Do not optimize / Unrestricted** battery, plus
    Notification, Overlay and Do Not Disturb permissions as required by FMD Android's foreground
    push flow.
@@ -596,8 +616,10 @@ OwnTracks client config) and set the client's tracker ID (`tid`) to match the co
 ### 8.3 Termux collector alternative
 
 See §6.3. Use a device-scoped token (not an FMD connector token), `FIND_URL=https://find.example.com`,
-and schedule `termux-checkin.sh` at 15-minute intervals. This gives native GPS/network/Wi-Fi/BLE
-telemetry and native ring/lost-mode commands alongside FMD.
+and schedule the `find-termux-checkin` wrapper → `termux-checkin.sh` at 15-minute intervals with
+`--persisted true --battery-not-low false`. This gives native GPS/network/Wi-Fi/BLE
+telemetry and native ring/lost-mode commands alongside FMD, and keeps a stationary
+screen-off phone Fresh under Battery Saver when paired with OwnTracks Move mode (§8.1).
 
 ---
 
@@ -624,6 +646,10 @@ reachable only through Find's admin-gated proxy over the `proxy` network.
    - Select the tracker to forward and enable the schedule. Use the upstream forwarder preview to
      verify the rendered JSON (especially tracker names with punctuation). Send only completed
      coordinate reports.
+   - **In `/data/devices.yaml` (bridge volume `fmdn_data`), set an explicit tracker `device_id`
+     UUID per device** (e.g. `<device-uuid>`), not a literal / unexpanded `{{device_id}}` token.
+     Otherwise `POST /ingest/fmdn` returns `403 Token scope does not permit this report` because
+     the connector-scoped token cannot match the unrendered identifier.
 
 ```json
 {
@@ -772,6 +798,10 @@ WebSocket-auth and volume-mount iterations — see [CHANGELOG.md](CHANGELOG.md).
 | `database is locked` under concurrent ingest | SQLite WAL with `busy_timeout=15000`, `timeout=15` and `BEGIN IMMEDIATE` serializes writers; sustained lock errors indicate a stalled external writer or a volume I/O problem. Check disk latency and long-running transactions. |
 | noVNC black screen or CSP console errors | The bridge CSP allows inline scripts, `'unsafe-eval'`, `wss:` and OSM/Esri tiles. Confirm the WebSocket routes (`/vnc/websockify`, `/websockify`, `/api/admin/bridges/fmdn/websockify`, `/ws/*`, `/api/admin/bridges/fmdn/ws/*`) are reachable over `wss://` with the `__Host-find_session` cookie present (no token query parameter). Check `chrome_crashpad_handler +x` and `x11vnc -forever` upstream. |
 | Google Find Hub forwarder 401 / 403 | Create a connector with protocol `fmdn`, a **connector-scoped** token, and matching `external_id`; device-scoped tokens and `/api/v1/checkin` are rejected for `/ingest/fmdn`. Use `http://find:8080/ingest/fmdn` inside the `proxy` network or `https://find.example.com/ingest/fmdn` externally. |
+| `403 Token scope does not permit this report` on `POST /ingest/fmdn` | `/data/devices.yaml` of `find-fmdn-bridge` still contains an unexpanded `{{device_id}}` (or a wrong identifier). Declare an explicit tracker `device_id` UUID per device (e.g. `<device-uuid>`) matching the Find connector/token scope, then re-enable forwarding (§9). |
+| Phone goes Stale while stationary / screen-off (Battery Saver) | Enable OwnTracks **Move mode** with interval `600` s and minimal displacement `0` m (§8.1) so stationary indoor/screen-off phones keep sending fixes, and pair it with the persisted Termux 15-minute check-in (§6.3). Exempt OwnTracks / Termux from battery optimization. |
+| Termux scheduled checkin stops under Battery Saver | Register the persisted job with the `find-termux-checkin` wrapper: `termux-job-scheduler --script "$HOME/bin/find-termux-checkin" --period-ms 900000 --persisted true --battery-not-low false` (§6.3), and set **Do not optimize / Unrestricted** battery for Termux. |
+| `find-fmd` push relays time out (ntfy.sh / UnifiedPush) | Dead IPv6 egress causes timeouts before IPv4 fallback. `compose.yaml` sets `net.ipv6.conf.eth0.disable_ipv6=1` and `net.ipv6.conf.default.disable_ipv6=1` on `find-fmd`; never use `net.ipv6.conf.all.disable_ipv6=1` because `fmd-server` binds metrics on `[::1]:9100` (§8.2). |
 | `fmdn_data` credentials lost after redeploy | Google identity cache and E2EE material live in `fmdn_data:/data` (`GFMT_DATA_DIR`). Never recreate the volume without a verified backup of its contents. |
 | SSE agent shows no `Live SSE` badge | `find-agent.py` requires an HTTPS `FIND_URL` and a device-scoped token (connector tokens get `403`). Verify `/api/device/stream` with `curl -N -H "Authorization: Bearer $FIND_TOKEN"`; check that the reverse proxy does not buffer `text/event-stream` (`X-Accel-Buffering: no` is set by Find). |
 | Collector exits silently on schedule | `flock -n` on `$FIND_STATE_DIR/collector.lock` means an overlapping run exits `0` by design. Check for long `ring` actions or a stuck previous run. |

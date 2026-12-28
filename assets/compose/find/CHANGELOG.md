@@ -516,3 +516,90 @@ collector scripts with mocked transports; the upstream FMD/FMDN UIs, Traefik
 ingress, TLS issuance, VNC sign-in flow, and real DNS resolution behind a
 restrictive firewall are verified operationally on a deployed carrier rather than
 by the unit suite.
+
+---
+
+## 2026-12-28 — 20. Persistent Android Termux check-in and OwnTracks Move mode
+
+**What changed.** Documented the persistent 15-minute `termux-job-scheduler` job
+using the `find-termux-checkin` wrapper around `termux-checkin.sh` with
+`--period-ms 900000 --persisted true --battery-not-low false`, combined with
+OwnTracks **Move mode** configured with interval `600` s and minimal displacement
+`0` m.
+
+**Failure and root cause.** A stationary indoor or screen-off phone with Battery
+Saver enabled emitted no OwnTracks location events (Move mode suppresses updates
+without displacement) and non-persisted / battery-gated Termux jobs were deferred,
+so the device drifted to Stale despite being powered and connected.
+
+**Fix.** A persisted, battery-not-low-exempt scheduler job guarantees a periodic
+collector heartbeat, while OwnTracks Move mode with `0` m displacement still emits
+a fix every 600 s while stationary. Together these keep phones Fresh under Battery
+Saver; Android battery optimizations still require an exemption for the Termux
+collector / OwnTracks apps.
+
+**Verification.** Operational on a carrier after enabling the scheduled job and
+Move mode settings; `tests/test_find.py` covers shell syntax
+(`test_shell_syntax[termux-checkin.sh]`) and a stubbed Termux collector run.
+
+---
+
+## 2026-12-28 — 21. Explicit tracker `device_id` UUIDs for `find-fmdn-bridge`
+
+**What changed.** Documented that `/data/devices.yaml` of `find-fmdn-bridge` must
+declare an explicit tracker `device_id` UUID per device (e.g. `<device-uuid>`)
+instead of leaving the unexpanded `{{device_id}}` template token.
+
+**Failure and root cause.** When the forwarder rendered `{{device_id}}` literally
+into the JSON POST body, `POST /ingest/fmdn` rejected the report with
+`403 'Token scope does not permit this report'`: the connector-scoped token did
+not match the literal string, so the report could never be ingested.
+
+**Fix.** Put a concrete tracker UUID in `/data/devices.yaml` for each forwarded
+device, matching the Find connector/token scope. Generic placeholders are used in
+documentation; real identifiers stay in the bridge's `fmdn_data` volume.
+
+**Verification.** Forwarder preview plus a successful `POST /ingest/fmdn` with the
+connector-scoped token, confirmed against the device's activity/history.
+
+---
+
+## 2026-12-28 — 22. `find-fmd` IPv6 egress fix
+
+**What changed.** Set `net.ipv6.conf.eth0.disable_ipv6=1` and
+`net.ipv6.conf.default.disable_ipv6=1` on the `find-fmd` service in
+`compose.yaml` (persisted in the live deployment).
+
+**Failure and root cause.** With a dead IPv6 default route, FMD push notifications
+to external relays (e.g. ntfy.sh / UnifiedPush) attempted IPv6 first and timed out
+instead of failing over promptly to IPv4, delaying or dropping wake-ups.
+
+**Fix.** Disable IPv6 on the container's primary interface and future default
+interfaces. **`net.ipv6.conf.all.disable_ipv6` is deliberately never set:**
+`fmd-server` binds its metrics listener on `[::1]:9100`, which would break if
+loopback IPv6 were disabled globally.
+
+**Verification.** `docker compose -p fluid-find -f assets/compose/find/compose.yaml config --no-env-resolution --quiet` → OK; push relay delivery verified operationally on the carrier.
+
+---
+
+## 2026-12-28 — 23. Fluid watch zombie-guard fail-safe (`5485e5a`)
+
+**What changed.** `src/fluid/ops/placement.py` now skips the zombie `compose_down`
+when `GET /status/<stack>` fails (non-200, timeout, or response dict containing
+`error`), logging `watch zombie skip stack=... code=... (API lookup failed)`.
+
+**Failure and root cause.** A transient ~2 s API timeout during a `fluid watch`
+cycle made the status lookup fail; the zombie guard treated the missing lease
+response as evidence of no holder and stopped the local compose of
+`auto_adopt: false` stacks such as `find` — a destructive stop caused by a lookup
+failure rather than by a real lease state.
+
+**Fix.** Fail closed on uncertainty: only a successful `200` status response with
+a valid lease dict may authorize `compose_down`. Lookup failures are logged and
+skipped, leaving the running stack untouched until the next watch cycle.
+
+**Verification.** Regression test
+`test_watch_skips_zombie_stop_on_api_lookup_failure` in `tests/test_zombie_guard.py`
+asserts `compose_down` is never called on a timed-out `/status/<stack>` lookup;
+`make test` → **16/16 pass**.
