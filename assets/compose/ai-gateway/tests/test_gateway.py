@@ -1520,4 +1520,42 @@ def test_touch_token_deduplication_preserves_exact_count(gw):
     assert tok["id"] not in db._pending_touches
 
 
+def test_v1_auto_model_cross_backend_failover_on_502(tmp_path, monkeypatch, upstream, error_upstream):
+    cfg = tmp_path / "failover-v1.yaml"
+    cfg.write_text(
+        "limits:\n"
+        "  ip_rpm: 1000\n"
+        "  ip_burst: 1000\n"
+        "backends:\n"
+        "  openvino:\n"
+        "    enabled: true\n"
+        f"    upstream_url: {error_upstream}\n"
+        "    openai_compatible: true\n"
+        "    models:\n"
+        "      - broken-model\n"
+        "  colibri:\n"
+        "    enabled: true\n"
+        f"    upstream_url: {upstream}\n"
+        "    openai_compatible: true\n"
+        "    models:\n"
+        "      - healthy-model\n",
+        encoding="utf-8",
+    )
+    app = _isolated_app(tmp_path, monkeypatch, upstream, config_path=cfg, db_name="v1-failover.db")
+    with TestClient(app, base_url="https://testserver") as client:
+        headers = login(client)
+        user = create_user(client, headers, "failover-user")
+        tok = create_token(client, headers, user["id"], scopes=["*"])
+        resp = client.post(
+            "/v1/chat/completions",
+            json={"model": "broken-model", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+            headers={**auth_header(tok["token"]), "X-Gateway-Auto-Model": "1"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.headers.get("x-gateway-fallback-from") == "openvino"
+        assert resp.headers.get("x-gateway-fallback-model") == "healthy-model"
+        assert resp.json()["model"] == "healthy-model"
+
+
+
 

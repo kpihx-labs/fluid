@@ -266,6 +266,15 @@ class GatewayState:
             self.http_clients[key] = client
         return client
 
+    async def reset_upstream_client(self, name: str, url: str) -> None:
+        """Close and drop a pooled HTTP client so the next retry uses a fresh socket."""
+        client = self.http_clients.pop((name, url), None)
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
     async def get_backend_semaphore(self, name: str) -> ResizableSemaphore:
         async with self.backend_limiter_lock:
             sem = self.backend_sems.get(name)

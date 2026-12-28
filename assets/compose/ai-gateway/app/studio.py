@@ -470,57 +470,68 @@ async def forward_to_upstream(
     error = ""
 
     for idx, url in enumerate(urls):
-        client = await gw.get_upstream_client(backend, url)
-        kwargs: dict[str, Any] = {
-            "method": method,
-            "url": target_path,
-            "headers": fwd_headers,
-            **request_timeout_kwargs(client, timeout_sec),
-        }
-        if files:
-            kwargs["files"] = files
-            if data:
+        for attempt in range(2):
+            client = await gw.get_upstream_client(backend, url)
+            kwargs: dict[str, Any] = {
+                "method": method,
+                "url": target_path,
+                "headers": fwd_headers,
+                **request_timeout_kwargs(client, timeout_sec),
+            }
+            if files:
+                kwargs["files"] = files
+                if data:
+                    kwargs["data"] = data
+            elif body_bytes:
+                kwargs["content"] = body_bytes
+            elif data:
                 kwargs["data"] = data
-        elif body_bytes:
-            kwargs["content"] = body_bytes
-        elif data:
-            kwargs["data"] = data
-        req = client.build_request(**kwargs)
-        t_up = time.monotonic()
-        try:
-            candidate = await _send_with_disconnect_watch(client, req, request)
-        except asyncio.CancelledError:
-            # Client disconnected (or server cancelled): the upstream request is
-            # already aborted so k-ais/openvino/colibri sees EOF and kills its subprocess.
-            raise
-        except httpx.TimeoutException as exc:
-            if await request.is_disconnected():
-                raise asyncio.CancelledError from exc
-            gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
-            status_code, error = 504, "Upstream timeout"
-            continue
-        except httpx.HTTPError as exc:
-            if await request.is_disconnected():
-                raise asyncio.CancelledError from exc
-            gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
-            status_code, error = 502, f"Upstream unreachable ({type(exc).__name__})"
-            continue
+            req = client.build_request(**kwargs)
+            t_up = time.monotonic()
+            try:
+                candidate = await _send_with_disconnect_watch(client, req, request)
+            except asyncio.CancelledError:
+                # Client disconnected (or server cancelled): the upstream request is
+                # already aborted so k-ais/openvino/colibri sees EOF and kills its subprocess.
+                raise
+            except httpx.TimeoutException as exc:
+                if await request.is_disconnected():
+                    raise asyncio.CancelledError from exc
+                gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
+                status_code, error = 504, "Upstream timeout"
+                break
+            except httpx.HTTPError as exc:
+                if await request.is_disconnected():
+                    raise asyncio.CancelledError from exc
+                gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
+                status_code, error = 502, f"Upstream unreachable ({type(exc).__name__})"
+                await gw.reset_upstream_client(backend, url)
+                if attempt == 0:
+                    await asyncio.sleep(0.35)
+                    continue
+                break
 
-        latency_ms = (time.monotonic() - t_up) * 1000
-        if candidate.status_code in FAILOVER_STATUS_CODES:
-            await candidate.aclose()
-            if await request.is_disconnected():
-                raise asyncio.CancelledError
-            gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
-            status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
-            continue
-        gw.record_upstream_outcome(
-            backend, url, "up" if 200 <= candidate.status_code < 300 else "down",
-            latency_ms, "" if 200 <= candidate.status_code < 300 else f"HTTP {candidate.status_code}",
-        )
-        upstream_resp = candidate
-        chosen_idx, chosen_url = idx, url
-        break
+            latency_ms = (time.monotonic() - t_up) * 1000
+            if candidate.status_code in FAILOVER_STATUS_CODES:
+                await candidate.aclose()
+                if await request.is_disconnected():
+                    raise asyncio.CancelledError
+                gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
+                status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
+                await gw.reset_upstream_client(backend, url)
+                if attempt == 0:
+                    await asyncio.sleep(0.35)
+                    continue
+                break
+            gw.record_upstream_outcome(
+                backend, url, "up" if 200 <= candidate.status_code < 300 else "down",
+                latency_ms, "" if 200 <= candidate.status_code < 300 else f"HTTP {candidate.status_code}",
+            )
+            upstream_resp = candidate
+            chosen_idx, chosen_url = idx, url
+            break
+        if upstream_resp is not None:
+            break
 
     studio_meta = {
         "X-Studio-Backend": backend,
@@ -753,7 +764,7 @@ async def execute_studio_request(
     if await request.is_disconnected():
         raise asyncio.CancelledError
 
-    return await forward_to_upstream(
+    primary_resp = await forward_to_upstream(
         request, gw, backend, method, target_path,
         body_bytes=body_bytes, content_type=upstream_ct,
         files=files, data=data, extra_headers=extra_headers,
@@ -762,6 +773,50 @@ async def execute_studio_request(
             overrides, meta_scope_for_path(raw_path), backend,
         ),
     )
+
+    # Cross-backend resilient failover when Auto (/v1) primary backend returns 502/503/504.
+    auto_model = any(
+        k.lower() == "x-gateway-auto-model" and str(v).strip() in ("1", "true", "yes")
+        for k, v in extra_headers.items()
+    )
+    if (
+        primary_resp.status_code in FAILOVER_STATUS_CODES
+        and raw_path.startswith("/v1/")
+        and isinstance(json_body, dict)
+        and auto_model
+    ):
+        for alt in gw.backends:
+            if alt == backend or not gw.backend_enabled(alt):
+                continue
+            alt_cfg = gw.backend_config(alt)
+            if not alt_cfg or not alt_cfg.get("openai_compatible") or not gw.backend_urls(alt):
+                continue
+            alt_models = list(alt_cfg.get("models") or [])
+            if not alt_models:
+                cached_alt = gw.catalog_cache.get(alt)
+                if cached_alt and cached_alt[1].get("items"):
+                    alt_models = list(cached_alt[1]["items"])
+                else:
+                    alt_models, _ = await fetch_catalog(alt_cfg)
+            if not alt_models:
+                continue
+            alt_model = alt_models[0]
+            alt_body = {**json_body, "model": alt_model}
+            alt_bytes = json.dumps(alt_body, separators=(",", ":")).encode("utf-8")
+            alt_resp = await forward_to_upstream(
+                request, gw, alt, method, target_path,
+                body_bytes=alt_bytes, content_type="application/json",
+                files=None, data=None, extra_headers=extra_headers,
+                hop_by_hop=hop_by_hop, err=err, t0=t0,
+                timeout_sec=request_timeout_override(
+                    overrides, meta_scope_for_path(raw_path), alt,
+                ),
+            )
+            if alt_resp.status_code < 500:
+                alt_resp.headers["X-Gateway-Fallback-From"] = backend
+                alt_resp.headers["X-Gateway-Fallback-Model"] = alt_model
+                return alt_resp
+    return primary_resp
 
 
 def _parse_json_object(value: Any) -> dict[str, Any] | None:

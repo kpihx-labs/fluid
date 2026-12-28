@@ -1306,11 +1306,43 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             err = f"Unknown model '{model}'"
             _audit_v1(request, tok, user, model, 404, err, t0)
             return _err(err, 404)
-        return await _proxy_request(chosen, request.url.path.lstrip("/"), request)
+        resp = await _proxy_request(chosen, request.url.path.lstrip("/"), request)
+        auto_model = (request.headers.get("x-gateway-auto-model") or "").strip().lower() in ("1", "true", "yes")
+        if resp.status_code in FAILOVER_STATUS_CODES and auto_model:
+            try:
+                parsed_body = json.loads(body) if body else None
+            except ValueError:
+                parsed_body = None
+            if isinstance(parsed_body, dict):
+                for alt in candidates:
+                    if alt == chosen:
+                        continue
+                    alt_cfg = gw.backend_config(alt)
+                    if not alt_cfg:
+                        continue
+                    alt_models = [m for m in await _v1_backend_models(alt, alt_cfg) if _model_allowed(tok, m)]
+                    if not alt_models:
+                        continue
+                    alt_model = alt_models[0]
+                    alt_bytes = json.dumps({**parsed_body, "model": alt_model}, separators=(",", ":")).encode("utf-8")
+                    alt_resp = await _proxy_request(
+                        alt, request.url.path.lstrip("/"), request, override_body=alt_bytes,
+                    )
+                    if alt_resp.status_code < 500:
+                        alt_resp.headers["X-Gateway-Fallback-From"] = chosen
+                        alt_resp.headers["X-Gateway-Fallback-Model"] = alt_model
+                        return alt_resp
+        return resp
 
     # ------------------------------------------------------------ proxy route
 
-    async def _proxy_request(backend: str, path: str, request: Request) -> Response:
+    async def _proxy_request(
+        backend: str,
+        path: str,
+        request: Request,
+        *,
+        override_body: bytes | None = None,
+    ) -> Response:
         t0 = time.monotonic()
         ip = _client_ip(request)
         settings = gw.settings
@@ -1387,7 +1419,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             if cl and cl.isdigit() and int(cl) > max_body:
                 status_code, error = 413, "Payload too large"
                 return _err(error, status_code)
-            body = await request.body()
+            body = override_body if override_body is not None else await request.body()
             if len(body) > max_body:
                 status_code, error = 413, "Payload too large"
                 return _err(error, status_code)
@@ -1480,43 +1512,57 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             failovers = 0
             timeout_override = request_timeout_override(config_overrides, cap_scope, backend)
             for idx, url in enumerate(urls):
-                client = await gw.get_upstream_client(backend, url)
-                req = client.build_request(
-                    method=request.method,
-                    url=target_path,
-                    headers=fwd_headers,
-                    content=body if body else None,
-                    **request_timeout_kwargs(client, timeout_override),
-                )
-                t_up = time.monotonic()
-                try:
-                    candidate = await client.send(req, stream=True)
-                except httpx.TimeoutException as exc:
-                    gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
-                    status_code, error = 504, "Upstream timeout"
-                except httpx.HTTPError as exc:
-                    gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
-                    status_code, error = 502, f"Upstream unreachable ({type(exc).__name__})"
-                else:
-                    latency_ms = (time.monotonic() - t_up) * 1000
-                    if candidate.status_code in FAILOVER_STATUS_CODES:
-                        await candidate.aclose()
-                        gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
-                        status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
-                    elif 200 <= candidate.status_code < 300:
-                        gw.record_upstream_outcome(backend, url, "up", latency_ms, "")
-                        upstream_resp = candidate
-                        chosen_index = idx
-                        failovers = idx
+                for attempt in range(2):
+                    client = await gw.get_upstream_client(backend, url)
+                    req = client.build_request(
+                        method=request.method,
+                        url=target_path,
+                        headers=fwd_headers,
+                        content=body if body else None,
+                        **request_timeout_kwargs(client, timeout_override),
+                    )
+                    t_up = time.monotonic()
+                    try:
+                        candidate = await client.send(req, stream=True)
+                    except httpx.TimeoutException as exc:
+                        gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
+                        status_code, error = 504, "Upstream timeout"
+                        break
+                    except httpx.HTTPError as exc:
+                        gw.record_upstream_outcome(backend, url, "down", (time.monotonic() - t_up) * 1000, type(exc).__name__)
+                        status_code, error = 502, f"Upstream unreachable ({type(exc).__name__})"
+                        await gw.reset_upstream_client(backend, url)
+                        if attempt == 0:
+                            await asyncio.sleep(0.35)
+                            continue
                         break
                     else:
-                        # Strict health: non-2xx (including 403/404) is never "up".
-                        gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
-                        status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
-                        upstream_resp = candidate
-                        chosen_index = idx
-                        failovers = idx
-                        break
+                        latency_ms = (time.monotonic() - t_up) * 1000
+                        if candidate.status_code in FAILOVER_STATUS_CODES:
+                            await candidate.aclose()
+                            gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
+                            status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
+                            await gw.reset_upstream_client(backend, url)
+                            if attempt == 0:
+                                await asyncio.sleep(0.35)
+                                continue
+                            break
+                        elif 200 <= candidate.status_code < 300:
+                            gw.record_upstream_outcome(backend, url, "up", latency_ms, "")
+                            upstream_resp = candidate
+                            chosen_index = idx
+                            failovers = idx
+                            break
+                        else:
+                            # Strict health: non-2xx (including 403/404) is never "up".
+                            gw.record_upstream_outcome(backend, url, "down", latency_ms, f"HTTP {candidate.status_code}")
+                            status_code, error = candidate.status_code, f"Upstream returned {candidate.status_code}"
+                            upstream_resp = candidate
+                            chosen_index = idx
+                            failovers = idx
+                            break
+                if upstream_resp is not None:
+                    break
                 log.warning(json.dumps({
                     "event": "upstream_failover", "backend": backend,
                     "upstream_index": idx, "status": status_code, "error": error,

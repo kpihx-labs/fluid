@@ -1135,7 +1135,8 @@ function buildChat(app) {
     };
     const model = modelSel.value || (app.modelsFor(b)[0]?.id || '');
     if (model) body.model = model;
-    return { method: 'POST', path, body, stream: streamIn.checked };
+    const headers = (b === 'v1' && !modelSel.value) ? { 'X-Gateway-Auto-Model': '1' } : undefined;
+    return { method: 'POST', path, body, headers, stream: streamIn.checked };
   };
 
   let thinkBox = null;
@@ -1221,6 +1222,11 @@ function buildChat(app) {
     if (tokPerSec) badges.push(badge(`${tokPerSec} tok/s`, 'ok'));
     if (outTokens) badges.push(badge(`${outTokens} tokens`));
     if (metrics && metrics.device) badges.push(badge(`DEVICE ${metrics.device}`, 'accent'));
+    const fbFrom = res.headers && (typeof res.headers.get === 'function'
+      ? res.headers.get('x-gateway-fallback-from') : res.headers['x-gateway-fallback-from']);
+    const fbModel = res.headers && (typeof res.headers.get === 'function'
+      ? res.headers.get('x-gateway-fallback-model') : res.headers['x-gateway-fallback-model']);
+    if (fbFrom) badges.push(badge(`FALLBACK ${fbFrom} → ${fbModel || 'healthy backend'}`, 'warn'));
     const bar = el('div', { class: 'st-result-bar' }, badges, copyButton(() => content, 'Copy answer'));
     const log = el('div', { class: 'st-chat-log' });
     if (rtext.trim()) {
