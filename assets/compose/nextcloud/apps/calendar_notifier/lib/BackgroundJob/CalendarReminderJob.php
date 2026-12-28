@@ -21,7 +21,7 @@ use Sabre\VObject\Reader;
  * for every event occurrence across both local and subscribed calendars.
  */
 class CalendarReminderJob extends TimedJob {
-	private const INTERVAL_SECONDS = 300;
+	private const INTERVAL_SECONDS = 60;
 	private const CATCHUP_WINDOW_SECONDS = 600;
 	private const LOOKAHEAD_SECONDS = 4200;
 	private const DEDUP_RETENTION_SECONDS = 172800;
