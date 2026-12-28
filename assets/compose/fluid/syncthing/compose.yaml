@@ -10,6 +10,8 @@ services:
     environment:
       PUID: "${PUID:?set by ensure-syncthing}"
       PGID: "${PGID:?set by ensure-syncthing}"
+      # Group-writable state files in the shared home so the host can manage config.xml.
+      UMASK: "${UMASK:-0002}"
       STGUIADDRESS: "${STGUIADDRESS:?set from continuous.gui_addr}"
     volumes:
       # Image home = /var/syncthing → config.xml + key.pem / cert.pem live here

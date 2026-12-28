@@ -26,6 +26,7 @@ test:
 	python3 tests/test_place_prereq.py
 	python3 tests/test_backup_retention.py
 	python3 tests/test_continuous_health.py
+	python3 tests/test_syncthing_identity.py
 	python3 tests/test_timer_selfheal.py
 	python3 tests/test_snapshot_sqlite_volume.py
 	python3 tests/test_snapshot_partial.py

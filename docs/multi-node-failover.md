@@ -144,10 +144,10 @@ fluid setup       # sole installer: fluid-watch / continuous / snapshot@ / backu
 `src/fluid/replication/continuous.py` + `src/fluid/ops/syncthing.py`:
 
 1. Scan stacks with `mode=continuous`.
-2. Idempotently ensure `.stfolder` markers in every `data_path` (direct host write → declared container → generic helper container running as the directory's uid/gid via `FLUID_MARKER_HELPER_IMAGE`) and generate/persist a non-empty Syncthing GUI `apikey`.
+2. Idempotently ensure `.stfolder` markers in every `data_path` (direct host write → declared container → generic helper container running as the directory's uid/gid via `FLUID_MARKER_HELPER_IMAGE`) and generate/persist a non-empty Syncthing GUI `apikey`. A marker alone is not enough: `fluid setup` / `ensure-syncthing.py` derives the Docker daemon's `PUID` from the declared `data_path` owner (all local paths must share one UID; conflicting owners fail closed), keeps `PGID` = host group with `UMASK=0002`, repairs only the Fluid-owned Syncthing home (and `data_path` root mode if needed) through a minimal helper container, and realigns an already-running daemon whose UID differs. `fluid continuous apply` fails closed on identity mismatch instead of reporting success on a stalled folder.
 3. Render/update one Syncthing `config.xml` (shared home).
 4. Share each folder with the current holder’s **K window** (add/remove peers automatically).
-5. Probe `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%); write status JSON → `continuous/<stack>.json` / API `GET /continuous/{stack}` (latency / real DB completion per successor).
+5. Probe `/rest/db/status?folder=fluid-<stack>` (`state`, `error`, `pullErrors`, `watchError`, `invalid`, `global_bytes`, `local_bytes`, `need_bytes`, `healthy`, `status=OK|DEGRADED|ERROR|UNKNOWN`, real `completion_pct`, exit 1 on unhealthy — no false 100%); pull/watch errors are reported explicitly as `ERROR` even when `state=idle` and `error=""`; write status JSON → `continuous/<stack>.json` / API `GET /continuous/{stack}` (latency / real DB completion per successor).
 
 **Choice locked:** one Syncthing instance per peer (not per stack); folder types flip on
 failover when the new holder re-runs `continuous apply`.

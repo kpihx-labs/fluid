@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -353,6 +354,137 @@ def test_existing_marker_needs_no_docker_call() -> None:
             ) is True
 
 
+def test_folder_health_surfaces_pull_errors_and_watch_error() -> None:
+    """Live-defect shape: state=idle, error='' but 47997 pullErrors and a watchError."""
+    db = {
+        "state": "idle",
+        "error": "",
+        "errors": 47997,
+        "pullErrors": 47997,
+        "watchError": "error while traversing /data: permission denied",
+        "globalFiles": 46146,
+        "localFiles": 28768,
+        "globalBytes": 1857105738,
+        "localBytes": 800286228,
+        "needBytes": 1856687050,
+        "needFiles": 46146,
+    }
+    h = continuous.folder_health(db, {"connections": {"dev1": {"connected": True}}})
+    assert h["healthy"] is False
+    assert h["status"] == "ERROR"
+    assert "pullErrors=47997" in h["error"]
+    assert "watchError" in h["error"]
+    assert h["pull_errors"] == 47997
+    assert h["watch_error"] == "error while traversing /data: permission denied"
+
+
+def test_desired_syncthing_identity_derives_owner_and_fails_on_conflict() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        a, b = Path(td) / "a", Path(td) / "b"
+        a.mkdir()
+        b.mkdir()
+        cont = {
+            "alpha": {"stack": {}, "replication": {"data_path": str(a)}},
+            "beta": {"stack": {}, "replication": {"data_path": str(b)}},
+        }
+        fake_stat = types.SimpleNamespace(st_uid=33, st_gid=33, st_mode=0o40775)
+        with mock.patch.object(
+            continuous, "resolve_data_path", side_effect=[a, b]
+        ), mock.patch.object(continuous.os, "stat", return_value=fake_stat):
+            assert continuous.desired_syncthing_identity(cont) == (33, 33)
+            other = types.SimpleNamespace(st_uid=1000, st_gid=1000, st_mode=0o40775)
+            with mock.patch.object(
+                continuous, "resolve_data_path", side_effect=[a, b]
+            ), mock.patch.object(continuous.os, "stat", side_effect=[fake_stat, other]):
+                try:
+                    continuous.desired_syncthing_identity(cont)
+                except RuntimeError as exc:
+                    assert "owners differ" in str(exc)
+                    assert "33:33" in str(exc) and "1000:1000" in str(exc)
+                else:
+                    raise AssertionError("expected fail-closed RuntimeError")
+
+
+def test_syncthing_identity_error_reports_uid_mismatch() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        cont = {"alpha": {"stack": {}, "replication": {"data_path": str(data)}}}
+        owner = types.SimpleNamespace(st_uid=33, st_gid=33, st_mode=0o40775)
+        with mock.patch.object(
+            continuous, "resolve_data_path", return_value=data
+        ), mock.patch.object(continuous.os, "stat", return_value=owner), mock.patch.object(
+            continuous, "syncthing_daemon_uid", return_value=1000
+        ):
+            msg = continuous.syncthing_identity_error(cont)
+            assert "uid 1000" in msg and "requires uid 33:33" in msg
+            try:
+                continuous.check_syncthing_identity(cont)
+            except RuntimeError as exc:
+                assert str(exc) == msg
+            else:
+                raise AssertionError("expected fail-closed RuntimeError")
+        with mock.patch.object(
+            continuous, "resolve_data_path", return_value=data
+        ), mock.patch.object(continuous.os, "stat", return_value=owner), mock.patch.object(
+            continuous, "syncthing_daemon_uid", return_value=33
+        ):
+            assert continuous.syncthing_identity_error(cont) == ""
+
+
+def test_syncthing_daemon_uid_reads_process_not_exec_root() -> None:
+    cmd = ["docker", "exec", "fluid-syncthing", "sh", "-c", "proc-scan"]
+    with mock.patch.object(
+        continuous.subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(cmd, 0, "33\n", ""),
+    ) as run:
+        assert continuous.syncthing_daemon_uid() == 33
+    assert run.call_args.args[0][-1].endswith("done; true")
+
+
+def test_cmd_apply_fails_closed_on_daemon_uid_mismatch() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        data = Path(td) / "data"
+        data.mkdir()
+        cfg = {
+            "continuous": {
+                "resync_interval_sec": 30,
+                "config_dir": str(Path(td) / "syncthing"),
+                "status_dir": str(Path(td) / "continuous"),
+                "data_root": str(Path(td) / "data"),
+                "listen_addr": "tcp://0.0.0.0:22000",
+                "gui_addr": "127.0.0.1:8384",
+            }
+        }
+        stacks = {
+            "stacks": {
+                "alpha": {
+                    "carriers": ["node-a", "node-b"],
+                    "placement": "single-writer",
+                    "replication": {"mode": "continuous", "data_path": str(data)},
+                }
+            }
+        }
+        owner = types.SimpleNamespace(st_uid=33, st_gid=33, st_mode=0o40775)
+        args = argparse.Namespace(identity="node-a", holder=None, keep_stale=False)
+        with mock.patch.object(continuous, "load_cfg", return_value=cfg), mock.patch.object(
+            continuous, "load_stacks", return_value=stacks
+        ), mock.patch.object(
+            continuous, "resolve_data_path", return_value=data
+        ), mock.patch.object(continuous.os, "stat", return_value=owner), mock.patch.object(
+            continuous, "syncthing_daemon_uid", return_value=1000
+        ), mock.patch.object(
+            continuous.subprocess, "run", side_effect=AssertionError("must fail before any docker call")
+        ):
+            try:
+                continuous.cmd_apply(args)
+            except RuntimeError as exc:
+                assert "requires uid 33:33" in str(exc)
+            else:
+                raise AssertionError("expected fail-closed RuntimeError")
+
+
 def main() -> int:
     tests = [
         test_marker_creation_is_idempotent_and_preserves_data,
@@ -365,6 +497,11 @@ def main() -> int:
         test_apikey_generation_persists_and_is_idempotent,
         test_build_config_xml_preserves_existing_apikey,
         test_folder_health_maps_error_to_unhealthy_and_zero_completion,
+        test_folder_health_surfaces_pull_errors_and_watch_error,
+        test_desired_syncthing_identity_derives_owner_and_fails_on_conflict,
+        test_syncthing_identity_error_reports_uid_mismatch,
+        test_syncthing_daemon_uid_reads_process_not_exec_root,
+        test_cmd_apply_fails_closed_on_daemon_uid_mismatch,
         test_cmd_status_fails_closed_on_error_folder,
     ]
     for t in tests:

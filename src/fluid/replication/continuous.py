@@ -810,6 +810,103 @@ def probe_connections(
     return _get_rest(gui_addr, apikey, "/rest/system/connections", timeout)
 
 
+def desired_syncthing_identity(
+    cont: dict[str, dict[str, Any]] | None = None,
+) -> tuple[int, int] | None:
+    """Return the (uid, gid) required by the Syncthing daemon from declared data paths.
+
+    A single shared daemon can only write user data when every local continuous
+    `data_path` has the same owner UID (chmod requires euid == file owner).
+    Fail closed with an actionable error on conflicting owners or missing paths.
+    """
+    if cont is None:
+        cont = continuous_stacks(load_stacks(), load_cfg())
+    owners: dict[tuple[int, int], list[str]] = {}
+    for name, info in cont.items():
+        try:
+            path = resolve_data_path(name, info["stack"], info["replication"])
+        except ValueError as exc:
+            raise RuntimeError(f"{name}: {exc}") from exc
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue  # stack not materialised on this peer
+        except OSError as exc:
+            raise RuntimeError(f"{name}: stat {path}: {exc}") from exc
+        owners.setdefault((st.st_uid, st.st_gid), []).append(f"{name} ({path})")
+    if not owners:
+        return None
+    if len(owners) > 1:
+        detail = "; ".join(
+            f"{uid}:{gid} <- {', '.join(paths)}" for (uid, gid), paths in owners.items()
+        )
+        raise RuntimeError(
+            "continuous data_path owners differ — one Syncthing daemon cannot write all: "
+            + detail
+        )
+    return next(iter(owners))
+
+
+def syncthing_daemon_uid(container: str = "fluid-syncthing") -> int | None:
+    """Read the live Syncthing process UID inside the container (not docker exec's root)."""
+    script = (
+        'for p in /proc/[0-9]*; do '
+        '[ "$(cat "$p/comm" 2>/dev/null)" = syncthing ] && '
+        'awk \'$1=="Uid:"{print $2; exit}\' "$p/status"; done; true'
+    )
+    try:
+        r = subprocess.run(
+            ["docker", "exec", container, "sh", "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            return int(line)
+    return None
+
+
+def syncthing_identity_error(
+    cont: dict[str, dict[str, Any]] | None = None,
+    *,
+    container: str = "fluid-syncthing",
+) -> str:
+    """Return a truthful diagnostic when the live Syncthing UID cannot write data paths."""
+    try:
+        required = desired_syncthing_identity(cont)
+    except RuntimeError as exc:
+        return str(exc)
+    if required is None:
+        return ""
+    live_uid = syncthing_daemon_uid(container)
+    if live_uid is not None and live_uid != required[0]:
+        return (
+            f"Syncthing daemon runs as uid {live_uid} but declared continuous data_path "
+            f"requires uid {required[0]}:{required[1]} (files cannot be written or chmod'ed). "
+            "Run `fluid setup` to realign the daemon identity, or align data_path ownership."
+        )
+    return ""
+
+
+def check_syncthing_identity(
+    cont: dict[str, dict[str, Any]] | None = None,
+    *,
+    container: str = "fluid-syncthing",
+) -> tuple[int, int] | None:
+    """Fail closed when the live Syncthing UID cannot write declared data paths."""
+    problem = syncthing_identity_error(cont, container=container)
+    if problem:
+        raise RuntimeError(problem)
+    return desired_syncthing_identity(cont)
+
+
 def _as_int(value: Any) -> int:
     try:
         return max(0, int(value or 0))
@@ -826,6 +923,9 @@ def folder_health(
         return {
             "state": "unknown",
             "error": "",
+            "pull_errors": 0,
+            "watch_error": "",
+            "invalid": "",
             "global_files": 0,
             "local_files": 0,
             "global_bytes": 0,
@@ -837,7 +937,18 @@ def folder_health(
             "status": "UNKNOWN",
         }
     state = str(db.get("state") or "unknown")
-    error = str(db.get("error") or "").strip()
+    pull_errors = _as_int(db.get("pullErrors"))
+    errors = _as_int(db.get("errors")) or pull_errors
+    watch_error = str(db.get("watchError") or "").strip()
+    invalid = str(db.get("invalid") or "").strip()
+    details = [str(db.get("error") or "").strip()]
+    if errors:
+        details.append(f"pullErrors={errors}")
+    if watch_error:
+        details.append(f"watchError={watch_error}")
+    if invalid:
+        details.append(f"invalid={invalid}")
+    error = "; ".join(part for part in details if part)
     global_files = _as_int(db.get("globalFiles"))
     local_files = _as_int(db.get("localFiles"))
     global_bytes = _as_int(db.get("globalBytes"))
@@ -853,12 +964,13 @@ def folder_health(
             if isinstance(entry, dict)
         )
     need_unresolved = need_bytes > 0 and peer_connected
+    runtime_error = bool(error) or state == "error"
     healthy = (
         state not in ("error", "unknown", "")
-        and not error
+        and not runtime_error
         and not need_unresolved
     )
-    if error or state == "error":
+    if runtime_error:
         status = "ERROR"
     elif not healthy:
         status = "UNKNOWN" if state in ("unknown", "") else "DEGRADED"
@@ -878,6 +990,9 @@ def folder_health(
     return {
         "state": state,
         "error": error,
+        "pull_errors": errors,
+        "watch_error": watch_error,
+        "invalid": invalid,
         "global_files": global_files,
         "local_files": local_files,
         "global_bytes": global_bytes,
@@ -936,6 +1051,14 @@ def cmd_apply(args: argparse.Namespace) -> int:
         carriers = list(info["stack"].get("carriers") or [])
         holder_of[name] = args.holder or discover_holder(name, cfg, carriers, args.identity)
         all_peers.update(carriers)
+
+    # Fail closed before writing markers/config when the daemon cannot write data_path:
+    # a created .stfolder alone cannot unblock pulls owned by another UID.
+    local_cont = {
+        name: info for name, info in cont.items()
+        if args.identity in (info["stack"].get("carriers") or [])
+    }
+    check_syncthing_identity(local_cont)
 
     # Persist our real Syncthing device ID so peer carriers can discover it via /api/v1/replication
     real_local = local_device_id_from_home(config_dir)
@@ -1105,6 +1228,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         fid = base.get("folder_id") or folder_id(name)
         db = probe_db_status(gui, apikey, fid)
         health = folder_health(db, probe_connections(gui, apikey) if db is not None else None)
+        local_cont = {
+            n: i for n, i in continuous_stacks(stacks, cfg).items()
+            if args.identity in (i["stack"].get("carriers") or [])
+        }
+        identity_problem = syncthing_identity_error(local_cont)
+        if identity_problem:
+            health["error"] = "; ".join(p for p in (health["error"], identity_problem) if p)
+            health["status"] = "ERROR"
+            health["healthy"] = False
         peers = base.get("peers") or base.get("successors") or []
         latencies = {
             p: (0.0 if health["healthy"] and health["need_bytes"] == 0 else None)

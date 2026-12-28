@@ -26,6 +26,8 @@ from fluid.core import logging as fluidlog
 from fluid.core.paths import ROOT, load_all_stacks
 
 COMPOSE_DIR = ROOT / "assets" / "compose" / "fluid" / "syncthing"
+HELPER_IMAGE_ENV = "FLUID_MARKER_HELPER_IMAGE"
+DEFAULT_HELPER_IMAGE = "alpine:latest"
 
 
 def _log(level: str, msg: str, *args: object) -> None:
@@ -81,6 +83,110 @@ def continuous_needed(stacks: dict) -> bool:
         if str(rep.get("mode") or "") == "continuous":
             return True
     return False
+
+
+def _helper_exec(path: Path, script: str) -> tuple[bool, str]:
+    """Run a minimal root helper container against one directory (Fluid state or root only)."""
+    image = (os.environ.get(HELPER_IMAGE_ENV) or "").strip() or DEFAULT_HELPER_IMAGE
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--label",
+        "fluid.helper=true",
+        "--user",
+        "0:0",
+        "-v",
+        f"{path}:/data",
+        image,
+        "sh",
+        "-c",
+        script,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"docker run helper: {exc}"
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or "").strip() or f"rc={r.returncode}"
+    return True, ""
+
+
+def ensure_syncthing_home_access(home: Path, uid: int, gid: int) -> None:
+    """Align the Fluid-owned Syncthing home so daemon and host user can both write config.
+
+    Never touches user data: only continuous.config_dir (config.xml, keys, DB).
+    """
+    def needs_repair() -> bool:
+        if not home.is_dir():
+            return True
+        for root, dirs, files in os.walk(home):
+            for name in dirs:
+                st = os.lstat(Path(root) / name)
+                if (st.st_uid, st.st_gid) != (uid, gid) or (st.st_mode & 0o770) != 0o770:
+                    return True
+            for name in files:
+                st = os.lstat(Path(root) / name)
+                if (st.st_uid, st.st_gid) != (uid, gid) or (st.st_mode & 0o660) != 0o660:
+                    return True
+        return False
+
+    if not needs_repair():
+        return
+    ok, reason = _helper_exec(
+        home,
+        f"chown -R {uid}:{gid} /data "
+        "&& find /data -type d -exec chmod 2770 {} + "
+        "&& find /data -type f -exec chmod 660 {} +",
+    )
+    if not ok or needs_repair():
+        raise RuntimeError(
+            f"cannot align Syncthing home {home} to {uid}:{gid}: "
+            f"{reason or 'verification failed'}"
+        )
+
+
+def ensure_data_paths_writable(paths: list[Path], uid: int) -> None:
+    """Ensure declared data_path roots are owner-rwx for the daemon UID (root only, never recursive)."""
+    for path in paths:
+        try:
+            st = path.stat()
+        except OSError as exc:
+            raise RuntimeError(f"cannot stat declared data_path {path} for syncthing uid {uid}: {exc}") from exc
+        if (st.st_mode & 0o700) != 0o700:
+            ok, reason = _helper_exec(path, "chmod u+rwx /data")
+            if not ok:
+                raise RuntimeError(f"cannot make data_path {path} owner-writable: {reason}")
+            st = path.stat()
+        if st.st_uid != uid or (st.st_mode & 0o700) != 0o700:
+            raise RuntimeError(
+                f"data_path {path} (owner {st.st_uid}:{st.st_gid}, "
+                f"mode {oct(st.st_mode & 0o777)}) is not writable by Syncthing uid {uid}; "
+                "align data_path ownership or declare a consistent owner"
+            )
+
+
+def desired_daemon_identity(cfg: dict) -> tuple[int, int, list[Path]]:
+    """Derive daemon PUID from declared continuous data_path owners (no hardcoded UID)."""
+    from fluid.replication.continuous import (
+        continuous_stacks,
+        desired_syncthing_identity,
+        resolve_data_path,
+    )
+
+    cont = continuous_stacks(load_all_stacks(), cfg)
+    required = desired_syncthing_identity(cont)
+    paths = []
+    for name, info in cont.items():
+        try:
+            path = resolve_data_path(name, info["stack"], info["replication"])
+        except ValueError:
+            continue
+        if path.exists():
+            paths.append(path)
+    if required is None:
+        return os.getuid(), os.getgid(), paths
+    return required[0], required[1], paths
 
 
 def syncthing_reachable(addr: str, timeout: float = 2.0, apikey: str = "") -> bool:
@@ -141,7 +247,7 @@ def start_host_syncthing(home: Path, gui: str) -> bool:
     return False
 
 
-def start_docker_syncthing(home: Path, *, root: Path, gui: str) -> bool:
+def start_docker_syncthing(home: Path, *, root: Path, gui: str, cfg: dict | None = None) -> bool:
     if shutil.which("docker") is None:
         _log("error", "docker not available — cannot start fluid-syncthing")
         return False
@@ -156,9 +262,15 @@ def start_docker_syncthing(home: Path, *, root: Path, gui: str) -> bool:
     env["FLUID_DATA_ROOT"] = str(root)
     env["STGUIADDRESS"] = gui if "://" not in gui else gui.split("://", 1)[-1]
     env["HOME"] = str(Path.home())
-    env.setdefault("PUID", str(os.getuid()))
-    env.setdefault("PGID", str(os.getgid()))
-    _log("step", "docker compose up fluid-syncthing home=%s data_root=%s", home, root)
+    puid, _data_gid, paths = desired_daemon_identity(cfg or load_jsonc(ROOT / "assets" / "fluid.jsonc"))
+    # Data owner UID for writes; host GID + UMASK=0002 keep the shared home writable by the host.
+    pgid = os.getgid()
+    ensure_data_paths_writable(paths, puid)
+    ensure_syncthing_home_access(home, puid, pgid)
+    env["PUID"] = str(puid)
+    env["PGID"] = str(pgid)
+    env["UMASK"] = "0002"
+    _log("step", "docker compose up fluid-syncthing home=%s data_root=%s puid=%s pgid=%s", home, root, puid, pgid)
     r = subprocess.run(
         ["docker", "compose", "-p", "fluid-syncthing", "-f", str(compose), "up", "-d"],
         check=False,
@@ -208,11 +320,27 @@ def ensure(*, force_docker: bool = False) -> int:
         continuous_stacks,
         ensure_apikey,
         ensure_folder_markers,
+        syncthing_daemon_uid,
     )
 
     ensure_apikey(active_config_path(home))
     apikey = config_apikey(home) or ""
     ensure_folder_markers(continuous_stacks(load_all_stacks(), cfg), cfg, home)
+    puid, _data_gid, paths = desired_daemon_identity(cfg)
+    ensure_data_paths_writable(paths, puid)
+
+    live_uid = syncthing_daemon_uid()
+    if live_uid is not None and live_uid != puid:
+        _log(
+            "step",
+            "syncthing daemon uid=%s differs from data_path owner uid=%s — realigning",
+            live_uid,
+            puid,
+        )
+        started = start_docker_syncthing(home, root=droot, gui=gui, cfg=cfg)
+        up = wait_gui(gui, apikey=apikey) if started else False
+        print(json.dumps({"ok": up, "realigned": True, "puid": puid, "gui": gui, "home": str(home)}, indent=2))
+        return 0 if up else 1
 
     if syncthing_reachable(gui, apikey=apikey):
         print(json.dumps({"ok": True, "already_up": True, "gui": gui, "home": str(home)}))
@@ -225,8 +353,18 @@ def ensure(*, force_docker: bool = False) -> int:
         if started:
             mode = "host"
     if not started:
-        started = start_docker_syncthing(home, root=droot, gui=gui)
+        started = start_docker_syncthing(home, root=droot, gui=gui, cfg=cfg)
         mode = "docker"
+
+    if started and mode == "host" and puid != os.getuid():
+        _log(
+            "error",
+            "host syncthing uid=%s cannot write data_path owner uid=%s; "
+            "use --force-docker or align data_path ownership",
+            os.getuid(),
+            puid,
+        )
+        return 1
 
     if not started:
         print(
