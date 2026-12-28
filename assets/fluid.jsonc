@@ -51,11 +51,22 @@
     // Central backup settings — stacks with backup=true are selected from stacks.jsonc.
     // Manual: fluid backup [stack|all]
     // Schedule: fluid backup schedule → fluid setup (sole installer)
-    // Retention cap: 2 copies per backup — local + colocated mount trash + remote live/trashed (direct delete via --drive-use-trash=false); never empty general user trash.
+    // Retention cap: `keep` (2) most recent copies per backup prefix IN EACH declared
+    // destination independently (no global-union budget); every matching trashed copy in
+    // those destinations is permanently deleted (Path.unlink / --drive-use-trash=false).
+    // General user trash is never emptied. Frequencies unchanged.
     "enabled": true,
     "interval_sec": 86400,
     "keep": 2,
     "dir": "$HOME/.local/share/fluid/backups",
+    // All Fluid backup destinations (local mounts or rclone remotes). Only config declares
+    // deployment-specific destinations; code stays agnostic. Without this array, defaults
+    // are backup.dir + backup.rclone.remote.
+    "destinations": [
+      "gdrive-x:Backups/PVE/Fluid",
+      "gdrive:Backups/PVE/Fluid",
+      "/media/kpihx/KpihX-Datas/Backups/PVE/Fluid"
+    ],
     "sqlite3_bin": "sqlite3",
     "gpg_bin": "gpg",
     // Passphrase: FLUID_VAULT_PASSPHRASE in assets/.env (never a separate .vault_secret file).

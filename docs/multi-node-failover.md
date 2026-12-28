@@ -95,8 +95,8 @@ Example carriers `[pve-debian, ubuntu, android]` with **K=2**:
 
 ## Replication (per stack)
 
-Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **2** (`backup.keep = 2` too everywhere). A **2-copy retention cap per backup** applies across local backup dir + colocated mount trash (`.Trash-*` / `.rclone-trash` / configured `backup_dir`) + remote rclone live/trashed union, using direct permanent deletion (`Path.unlink`, `rclone deletefile ... --drive-use-trash=false`, `rclone delete --drive-trashed-only --drive-use-trash=false --include "<backup_prefix>/**"`); general user trash is never emptied. All frequencies unchanged (`watch` 15 s, `snapshot` 300 s, `continuous` 30 s / timer 3600 s, `backup` 86400 s).
-`fluid backup all` enforces this union-wide 2-copy cap across **all** backup destinations + colocated mount trash, including on non-holder hosts with zero new local backups.
+Absent `replication` ⇒ **`snapshot`**, interval **300s**, keep **2** (`backup.keep = 2` too everywhere). A **2-copy retention cap per backup, per destination** applies independently to each declared local dir or rclone destination, including its colocated mount trash (`.Trash-*` / `.rclone-trash` / configured `backup_dir`) and remote live/trashed copies, using direct permanent deletion (`Path.unlink` + `.trashinfo`, `rclone deletefile ... --drive-use-trash=false [--drive-trashed-only]`, `rclone delete --drive-trashed-only --drive-use-trash=false --include "<backup_prefix>/**"`); general user trash is never emptied. All frequencies unchanged (`watch` 15 s, `snapshot` 300 s, `continuous` 30 s / timer 3600 s, `backup` 86400 s).
+`fluid backup all` enforces a **per-destination 2-copy cap** (no global-union budget) on every destination declared in `backup.destinations`, plus permanent purge of matching copies in each destination's colocated trash and remote trash; the 2 newest valid archives are unified across destinations on both pre-pass and post-archive, including on non-holder hosts with zero new local backups.
 
 ```jsonc
 "replication": {

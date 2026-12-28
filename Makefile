@@ -25,6 +25,7 @@ test:
 	python3 tests/test_validate_assets.py
 	python3 tests/test_place_prereq.py
 	python3 tests/test_backup_retention.py
+	python3 tests/test_backup_destinations.py
 	python3 tests/test_continuous_health.py
 	python3 tests/test_continuous_ignore.py
 	python3 tests/test_syncthing_identity.py

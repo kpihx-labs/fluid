@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Per-destination backup retention + unification convergence tests.
+
+Three declared destinations (two rclone remotes + one local mount), seven backup
+services, asymmetric stale/trashed copies. One `fluid backup all` converges every
+destination to the 2 most recent valid archives per service with zero matching
+copies left in those destinations' trash. No global-union budget, no general user
+trash purge, no hardcoded deployment names.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from fluid.backup import backup as bmod  # noqa: E402
+from fluid.validate.assets import assert_backup_destinations  # noqa: E402
+
+SERVICES = (
+    ("alpha", "Alpha"),
+    ("bravo", "Bravo"),
+    ("charlie", "Charlie"),
+    ("delta", "Delta"),
+    ("echo", "Echo"),
+    ("foxtrot", "Foxtrot"),
+    ("golf", "Golf"),
+)
+REMOTE_A = "remote-a:Backups/Core"
+REMOTE_B = "remote-b:Backups/Core"
+KEEP = 2
+SIZE = 200
+
+
+def _fname(service: str, stamp: str) -> str:
+    return f"{service}_{stamp}.tar.gz.gpg"
+
+
+def _stamp_mtime(name: str) -> float:
+    return bmod._name_mtime(name) or 0.0
+
+
+def _write(path: Path, size: int = SIZE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    mt = _stamp_mtime(path.name)
+    if mt:
+        os.utime(path, (mt, mt))
+
+
+def _stacks() -> dict:
+    return {
+        "order": [name for name, _ in SERVICES],
+        "stacks": {
+            name: {
+                "placement": "single-writer",
+                "backup": True,
+                "backup_spec": {"method": "test-noop", "rclone_subdir": subdir},
+            }
+            for name, subdir in SERVICES
+        },
+    }
+
+
+class FakeRclone:
+    """In-memory rclone double with live + trashed files across two remotes."""
+
+    def __init__(self) -> None:
+        self.live: dict[str, tuple[int, float]] = {}
+        self.trashed: dict[str, tuple[int, float]] = {}
+        self.calls: list[list[str]] = []
+        self.deleted: list[str] = []
+
+    def add(self, path: str, *, trashed: bool = False, size: int = SIZE) -> None:
+        entry = (size, _stamp_mtime(Path(path).name))
+        (self.trashed if trashed else self.live)[path] = entry
+
+    def entries(self, prefix: str, *, trashed: bool = False) -> list[str]:
+        bucket = self.trashed if trashed else self.live
+        return sorted(p for p in bucket if Path(p).name.startswith(f"{prefix}_"))
+
+    def _match(self, args: list[str], trashed: bool) -> dict[str, tuple[int, float]]:
+        target = str(args[1]).rstrip("/")
+        bucket = self.trashed if trashed else self.live
+        include = str(args[args.index("--include") + 1]) if "--include" in args else None
+        out: dict[str, tuple[int, float]] = {}
+        for path, meta in bucket.items():
+            rname, _, rel = path.partition(":")
+            if not path.startswith(target):
+                continue
+            if include is not None:
+                rel_no_slash = rel.lstrip("/")
+                if not fnmatch.fnmatchcase(rel_no_slash, include.lstrip("/")):
+                    continue
+            key = rel.lstrip("/") if trashed else Path(path).name
+            out[key] = meta
+        return out
+
+    @staticmethod
+    def _iso(mtime: float) -> str:
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def __call__(self, args: list[str], conf: str, *, capture: bool = True):
+        self.calls.append(list(args))
+        cmd = args[0]
+        if cmd == "lsf":
+            trashed = "--drive-trashed-only" in args
+            entries = self._match(args, trashed)
+            lines = sorted(entries)
+            return subprocess.CompletedProcess(args, 0, "\n".join(lines) + ("\n" if lines else ""), "")
+        if cmd == "lsjson":
+            trashed = "--drive-trashed-only" in args
+            entries = self._match(args, trashed)
+            data = [
+                {"Path": key, "Size": size, "ModTime": self._iso(mt)}
+                for key, (size, mt) in entries.items()
+            ]
+            return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+        if cmd in ("copyto", "copy"):
+            src, dst = str(args[1]), str(args[2])
+            if ":" in src:
+                size, mt = self.live.get(src, self.trashed.get(src, (SIZE, _stamp_mtime(Path(src).name))))
+                content = b"x" * size
+            else:
+                local = Path(src)
+                if not local.is_file():
+                    return subprocess.CompletedProcess(args, 1, "", f"missing source {src}")
+                content = local.read_bytes()
+                size, mt = len(content), _stamp_mtime(local.name)
+            if ":" in dst:
+                if cmd == "copy":
+                    dst = f"{dst.rstrip('/')}/{Path(src).name}"
+                self.live[dst] = (size, mt)
+            else:
+                Path(dst).write_bytes(content)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if cmd == "deletefile":
+            target = str(args[1]).rstrip("/")
+            self.deleted.append(target)
+            bucket = self.trashed if "--drive-trashed-only" in args else self.live
+            bucket.pop(target, None)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if cmd == "delete":
+            include = str(args[args.index("--include") + 1])
+            self.trashed = {
+                p: meta
+                for p, meta in self.trashed.items()
+                if not fnmatch.fnmatchcase(p.partition(":")[2].lstrip("/"), include.lstrip("/"))
+            }
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 1, "", f"unexpected rclone {cmd}")
+
+
+def _make_destinations(root: Path, fake: FakeRclone) -> tuple[dict, Path, Path]:
+    """Build the exact asymmetric scenario described by the bug report."""
+    conf = root / "rclone.conf"
+    conf.write_text("[remote-a]\ntype = drive\n[remote-b]\ntype = drive\n", encoding="utf-8")
+    local_work = root / "home" / ".local" / "share" / "fluid" / "backups"
+    external = root / "external" / "backups"
+    external.mkdir(parents=True, exist_ok=True)
+
+    # Destination A: all 7 services × 1 newest common copy.
+    for name, subdir in SERVICES:
+        fake.add(f"{REMOTE_A}/{subdir}/{_fname(name, '20261228_052626')}")
+    fake.add(f"{REMOTE_A}/Alpha/{_fname('alpha', '20251230_000000')}", trashed=True)
+    fake.add("remote-a:Misc/notes.pdf", trashed=True, size=300)
+
+    # Destination B (local external mount): 5 services; bravo has 9 stale copies.
+    _write(external / "Alpha" / _fname("alpha", "20261228_052626"))
+    _write(external / "Alpha" / _fname("alpha", "20261227_000000"))
+    for day in range(1, 10):
+        _write(external / "Bravo" / _fname("bravo", f"202601{day:02d}_000000"))
+    for name, subdir in SERVICES[2:5]:
+        _write(external / subdir / _fname(name, "20261228_052626"))
+        _write(external / subdir / _fname(name, "20261227_000000"))
+    colocated = external / ".Trash-1000"
+    _write(colocated / "files" / _fname("bravo", "20251231_000000"))
+    _write(colocated / "info" / f"{_fname('bravo', '20251231_000000')}.trashinfo", 40)
+    _write(colocated / "files" / _fname("alpha", "20251229_000000"))
+    _write(colocated / "info" / f"{_fname('alpha', '20251229_000000')}.trashinfo", 40)
+    _write(colocated / "files" / "notes.pdf", 300)
+    _write(colocated / "info" / "notes.pdf.trashinfo", 40)
+    _write(external / "sub" / ".rclone-trash" / _fname("charlie", "20251229_000000"))
+
+    # Destination C: only 2 services with 6 older copies each.
+    for name, subdir in SERVICES[:2]:
+        for day in range(11, 17):
+            fake.add(f"{REMOTE_B}/{subdir}/{_fname(name, f'202612{day:02d}_000000')}")
+    fake.add(f"{REMOTE_B}/Alpha/{_fname('alpha', '20261228_052626')}", trashed=True)
+    fake.add(f"{REMOTE_B}/Bravo/{_fname('bravo', '20251230_000000')}", trashed=True)
+
+    # Local working dir: newest archives for alpha/bravo + second copies for foxtrot/golf.
+    _write(local_work / _fname("alpha", "20261228_060000"))
+    _write(local_work / _fname("bravo", "20261228_060000"))
+    _write(local_work / _fname("foxtrot", "20261227_000000"))
+    _write(local_work / _fname("golf", "20261227_000000"))
+
+    bcfg = {
+        "enabled": True,
+        "interval_sec": 86400,
+        "keep": KEEP,
+        "dir": str(local_work),
+        "rclone": {"enabled": True, "config": str(conf), "remote": REMOTE_A},
+        "destinations": [REMOTE_A, REMOTE_B, str(external)],
+    }
+    return {"backup": bcfg}, local_work, external
+
+
+def _expected_newest() -> dict[str, list[str]]:
+    return {
+        "alpha": [_fname("alpha", "20261228_052626"), _fname("alpha", "20261228_060000")],
+        "bravo": [_fname("bravo", "20261228_052626"), _fname("bravo", "20261228_060000")],
+        "charlie": [_fname("charlie", "20261227_000000"), _fname("charlie", "20261228_052626")],
+        "delta": [_fname("delta", "20261227_000000"), _fname("delta", "20261228_052626")],
+        "echo": [_fname("echo", "20261227_000000"), _fname("echo", "20261228_052626")],
+        "foxtrot": [_fname("foxtrot", "20261227_000000"), _fname("foxtrot", "20261228_052626")],
+        "golf": [_fname("golf", "20261227_000000"), _fname("golf", "20261228_052626")],
+    }
+
+
+def test_three_destinations_seven_services_converge_via_backup_all() -> None:
+    with tempfile.TemporaryDirectory(prefix="fluid-dests-test-") as td:
+        root = Path(td)
+        fake = FakeRclone()
+        cfg, local_work, external = _make_destinations(root, fake)
+        general_trash = root / "home" / ".local" / "share" / "Trash"
+        _write(general_trash / "files" / _fname("alpha", "20251230_000000"))
+        _write(general_trash / "info" / f"{_fname('alpha', '20251230_000000')}.trashinfo", 40)
+        _write(general_trash / "files" / "unrelated.txt", 100)
+
+        saved = (bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone)
+        bmod.load_all_stacks = _stacks
+        bmod.load_jsonc = lambda path: cfg
+        bmod._rclone = fake
+        try:
+            with mock.patch("fluid.core.compose.compose_is_up", return_value=False), mock.patch.dict(
+                os.environ, {"FLUID_NO_NOTIFY": "1"}
+            ):
+                rc = bmod.run_backup("all")
+        finally:
+            bmod.load_all_stacks, bmod.load_jsonc, bmod._rclone = saved
+
+        assert rc == 0
+        expected = _expected_newest()
+        expected_names = {n for names in expected.values() for n in names}
+        for remote in (REMOTE_A, REMOTE_B):
+            live = {p: meta for p, meta in fake.live.items() if p.startswith(remote)}
+            assert len(live) == len(SERVICES) * KEEP, (remote, len(live))
+            for name, _subdir in SERVICES:
+                got = sorted(Path(p).name for p in live if Path(p).name.startswith(f"{name}_"))
+                assert got == sorted(expected[name]), (remote, name, got)
+        # Zero backup copies in remote trash (unrelated trash untouched).
+        assert "remote-a:Misc/notes.pdf" in fake.trashed
+        assert len(fake.trashed) == 1, fake.trashed
+
+        # Local external destination: exactly the 2 newest per service.
+        ext_live = [
+            p.name
+            for p in external.rglob("*")
+            if p.is_file()
+            and not any(
+                part in {".Trash", ".rclone-trash"} or part.startswith(".Trash-")
+                for part in p.relative_to(external).parts
+            )
+            and p.name.endswith(".gpg")
+        ]
+        assert sorted(ext_live) == sorted(expected_names), (len(ext_live), ext_live)
+        # Colocated trash: only unrelated files survive, sidecars of backups purged.
+        colocated = external / ".Trash-1000"
+        assert sorted(p.name for p in (colocated / "files").iterdir()) == ["notes.pdf"]
+        assert sorted(p.name for p in (colocated / "info").iterdir()) == ["notes.pdf.trashinfo"]
+        assert list((external / "sub" / ".rclone-trash").iterdir()) == []
+        # General user trash untouched.
+        assert (general_trash / "files" / _fname("alpha", "20251230_000000")).is_file()
+        assert (general_trash / "info" / f"{_fname('alpha', '20251230_000000')}.trashinfo").is_file()
+        assert (general_trash / "files" / "unrelated.txt").is_file()
+        # No global-union budget: 3 destinations × 14 = 42 live copies total.
+        assert len(fake.live) + len(ext_live) == 3 * len(SERVICES) * KEEP
+        # No global trash purge, all remote deletes are direct & permanent.
+        assert all(call[0] != "cleanup" for call in fake.calls)
+        delete_calls = [c for c in fake.calls if c[0] == "deletefile"]
+        assert delete_calls
+        assert all("--drive-use-trash=false" in c for c in delete_calls)
+        assert all(
+            "--drive-trashed-only" in c for c in delete_calls if any(c[1] == p for p in [
+                f"{REMOTE_A}/Alpha/{_fname('alpha', '20251230_000000')}",
+                f"{REMOTE_B}/Alpha/{_fname('alpha', '20261228_052626')}",
+                f"{REMOTE_B}/Bravo/{_fname('bravo', '20251230_000000')}",
+            ])
+        )
+
+
+def test_post_archive_convergence_publishes_freshest_copy_everywhere() -> None:
+    with tempfile.TemporaryDirectory(prefix="fluid-dests-test-") as td:
+        root = Path(td)
+        fake = FakeRclone()
+        cfg, local_work, external = _make_destinations(root, fake)
+        saved = bmod._rclone
+        bmod._rclone = fake
+        try:
+            with mock.patch("fluid.core.compose.compose_is_up", return_value=False):
+                bmod.converge_backup_destinations(
+                    cfg["backup"], local_work, KEEP, stacks=_stacks(), strict=True
+                )
+            fresh = _fname("alpha", "20261229_000000")
+            _write(local_work / fresh)
+            bmod.converge_backup_destinations(
+                cfg["backup"],
+                local_work,
+                KEEP,
+                protected_name=fresh,
+                stacks=_stacks(),
+                strict=True,
+            )
+        finally:
+            bmod._rclone = saved
+
+        assert (local_work / fresh).is_file()
+        for remote in (REMOTE_A, REMOTE_B):
+            alpha = sorted(
+                Path(p).name
+                for p in fake.live
+                if p.startswith(remote) and Path(p).name.startswith("alpha_")
+            )
+            assert alpha == sorted([fresh, _fname("alpha", "20261228_060000")]), (remote, alpha)
+        ext_alpha = sorted(
+            p.name for p in (external / "Alpha").glob("alpha_*")
+        )
+        assert ext_alpha == sorted([fresh, _fname("alpha", "20261228_060000")]), ext_alpha
+        assert len(fake.trashed) == 1
+
+
+def test_configured_remote_backup_dir_trash_purged() -> None:
+    """Configured rclone.backup_dir trash is scoped to backup prefixes only."""
+    with tempfile.TemporaryDirectory(prefix="fluid-dests-test-") as td:
+        root = Path(td)
+        fake = FakeRclone()
+        cfg, local_work, _external = _make_destinations(root, fake)
+        cfg["backup"]["rclone"]["backup_dir"] = "remote-a:Trash/Backups"
+        stale = f"remote-a:Trash/Backups/Alpha/{_fname('alpha', '20251230_000000')}"
+        unrelated = "remote-a:Trash/Backups/Alpha/notes.pdf"
+        fake.add(stale, trashed=True)
+        fake.add(unrelated, trashed=True, size=300)
+        saved = bmod._rclone
+        bmod._rclone = fake
+        try:
+            bmod.converge_backup_destinations(
+                cfg["backup"], local_work, KEEP, stacks=_stacks(), strict=True
+            )
+        finally:
+            bmod._rclone = saved
+        assert stale not in fake.trashed
+        assert unrelated in fake.trashed
+        assert any(
+            c[0] == "deletefile"
+            and c[1] == stale
+            and "--drive-use-trash=false" in c
+            and "--drive-trashed-only" in c
+            for c in fake.calls
+        )
+        assert len(fake.live) == 2 * len(SERVICES) * KEEP
+
+
+def test_destination_config_defaults_and_validation() -> None:
+    bcfg = {
+        "dir": "/tmp/work-backups",
+        "rclone": {"enabled": True, "config": "/tmp/rclone.conf", "remote": REMOTE_A},
+    }
+    with mock.patch("pathlib.Path.is_file", return_value=True):
+        assert bmod.backup_destinations(bcfg) == [
+            bmod.BackupDestination("local", "/tmp/work-backups", ""),
+            bmod.BackupDestination("remote", REMOTE_A, "/tmp/rclone.conf"),
+        ]
+    bcfg["destinations"] = [REMOTE_A, "/tmp/external-backups", REMOTE_B]
+    with mock.patch("pathlib.Path.is_file", return_value=True):
+        got = bmod.backup_destinations(bcfg)
+    assert [d.kind for d in got] == ["remote", "local", "remote"]
+    assert [d.root for d in got] == [REMOTE_A, "/tmp/external-backups", REMOTE_B]
+
+    default_bcfg = {
+        "dir": "/tmp/work-backups",
+        "rclone": {"enabled": True, "config": "/tmp/rclone.conf", "remote": REMOTE_A},
+    }
+    good = {"backup": {**default_bcfg, "destinations": [REMOTE_A]}}
+    assert assert_backup_destinations(good) == [REMOTE_A]
+    assert assert_backup_destinations({"backup": default_bcfg}) == []
+    for bad in ([], "remote-a:Backups", [""], [REMOTE_A, REMOTE_A], [123]):
+        try:
+            assert_backup_destinations({"backup": {**default_bcfg, "destinations": bad}})
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"assert_backup_destinations accepted {bad!r}")
+
+    shipped = bmod.load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    assert len(assert_backup_destinations(shipped)) == 3
+    assert shipped["backup"]["keep"] == 2
+    assert shipped["backup"]["interval_sec"] == 86400
+
+
+def main() -> int:
+    tests = [
+        test_three_destinations_seven_services_converge_via_backup_all,
+        test_post_archive_convergence_publishes_freshest_copy_everywhere,
+        test_configured_remote_backup_dir_trash_purged,
+        test_destination_config_defaults_and_validation,
+    ]
+    for t in tests:
+        t()
+        print(f"PASS {t.__name__}")
+    print(json.dumps({"ok": True, "n": len(tests)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -287,14 +287,16 @@ def test_integrity_gate_blocks_remote_and_local_rotation() -> None:
             bmod.METHODS,
             bmod.maybe_rclone,
             bmod.rotate_keep,
-            bmod.enforce_global_keep,
+            bmod.enforce_destination_keep,
+            bmod.converge_backup_destinations,
         )
         bmod.load_all_stacks = lambda: stacks
         bmod.load_jsonc = lambda path: cfg
         bmod.METHODS = {**saved[2], "test-tiny": fake_method}
         bmod.maybe_rclone = lambda *a, **k: calls.append("rclone")
         bmod.rotate_keep = lambda *a, **k: calls.append("rotation")
-        bmod.enforce_global_keep = lambda *a, **k: calls.append("rotation")
+        bmod.enforce_destination_keep = lambda *a, **k: calls.append("rotation")
+        bmod.converge_backup_destinations = lambda *a, **k: calls.append("rotation")
         try:
             with mock.patch.dict(os.environ, {"FLUID_NO_NOTIFY": "1"}):
                 rc = bmod.run_backup("svc")
@@ -305,7 +307,8 @@ def test_integrity_gate_blocks_remote_and_local_rotation() -> None:
                 bmod.METHODS,
                 bmod.maybe_rclone,
                 bmod.rotate_keep,
-                bmod.enforce_global_keep,
+                bmod.enforce_destination_keep,
+                bmod.converge_backup_destinations,
             ) = saved
         assert rc == 1
         assert calls == [], calls
@@ -458,7 +461,7 @@ class _UnionRclone:
         return subprocess.CompletedProcess(args, 1, "", f"unexpected rclone {cmd}")
 
 
-def test_non_holder_union_caps_local_tiny_and_remote_without_new_backups() -> None:
+def test_non_holder_caps_each_destination_without_new_backups() -> None:
     base = time.time() - 86400
     with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
         root = Path(td)
@@ -511,10 +514,9 @@ def test_non_holder_union_caps_local_tiny_and_remote_without_new_backups() -> No
         assert all(not (dest / name).exists() for name in tiny_db)
         for prefix in ("db", "app", "proxy"):
             local = [p.name for p in dest.glob(f"{prefix}_*")]
-            union = local + [Path(e).name for e in fake.remaining(prefix)]
-            assert len(union) <= 2, (prefix, union)
-        assert not (dest / "app_20261220_182521.tar.gz").exists()
-        assert not (dest / "proxy_20261220_182521.tar.gz.gpg").exists()
+            remote = [Path(e).name for e in fake.remaining(prefix)]
+            assert len(local) <= 2, (prefix, local)
+            assert len(remote) <= 2, (prefix, remote)
         assert sorted(Path(e).name for e in fake.remaining("app")) == [
             "app_20261225_000000.tar.gz",
             "app_20261226_000000.tar.gz",
@@ -534,7 +536,8 @@ def test_non_holder_union_caps_local_tiny_and_remote_without_new_backups() -> No
         assert all("--drive-use-trash=false" in c for c in deletefile_calls)
 
 
-def test_global_union_three_to_two_by_timestamp() -> None:
+def test_per_destination_three_to_two_by_timestamp() -> None:
+    """No global-union budget: each destination independently keeps 2 newest."""
     base = time.time() - 86400
     with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
         root = Path(td)
@@ -543,7 +546,7 @@ def test_global_union_three_to_two_by_timestamp() -> None:
         stacks = _union_stacks()
         saved = bmod._rclone
         try:
-            # Local copy oldest → local is pruned, two newer remote copies remain.
+            # Local copy oldest → local pruned; two newer remote copies remain remote.
             dest = root / "local-oldest"
             _write(dest / "svc_20260101_000000.tar.gz", 200, base)
             fake = _UnionRclone(
@@ -553,21 +556,22 @@ def test_global_union_three_to_two_by_timestamp() -> None:
                 ]}
             )
             bmod._rclone = fake
-            kept = bmod.enforce_global_keep(
+            kept = bmod.enforce_destination_keep(
                 _union_bcfg(dest, conf), dest, 2, stacks=stacks, prefixes=["svc"]
             )
-            assert len(kept) == 2
-            assert not (dest / "svc_20260101_000000.tar.gz").exists()
+            assert len(kept) == 3
+            assert sorted(p.name for p in dest.glob("svc_*")) == ["svc_20260101_000000.tar.gz"]
             assert sorted(Path(e).name for e in fake.remaining("svc")) == [
                 "svc_20260102_000000.tar.gz",
                 "svc_20260103_000000.tar.gz",
             ]
             assert fake.deleted == []
 
-            # Local copy newest → the oldest remote copy is pruned.
+            # Local copy newest → oldest remote copy pruned; each destination keeps its own 2.
             dest = root / "local-newest"
             fresh = dest / "svc_20260105_000000.tar.gz"
             _write(fresh, 200, base)
+            _write(dest / "svc_20260104_000000.tar.gz", 200, base)
             fake = _UnionRclone(
                 {"svc": [
                     _remote("svc", "svc_20260101_000000.tar.gz"),
@@ -575,24 +579,26 @@ def test_global_union_three_to_two_by_timestamp() -> None:
                 ]}
             )
             bmod._rclone = fake
-            kept = bmod.enforce_global_keep(
+            kept = bmod.enforce_destination_keep(
                 _union_bcfg(dest, conf), dest, 2, stacks=stacks, prefixes=["svc"]
             )
-            assert len(kept) == 2
+            assert len(kept) == 4
             assert fresh.is_file()
-            assert fake.deleted == [_remote("svc", "svc_20260101_000000.tar.gz")]
+            # No global-union budget: remote keeps its own 2 copies, untouched.
+            assert fake.deleted == []
             assert sorted(Path(e).name for e in fake.remaining("svc")) == [
+                "svc_20260101_000000.tar.gz",
                 "svc_20260103_000000.tar.gz",
             ]
-            assert sorted(p.name for p in dest.glob("svc_*")) == ["svc_20260105_000000.tar.gz"]
-            deletefile_calls = [c for c in fake.calls if c[0] == "deletefile"]
-            assert len(deletefile_calls) == 1
-            assert "--drive-use-trash=false" in deletefile_calls[0]
+            assert sorted(p.name for p in dest.glob("svc_*")) == [
+                "svc_20260104_000000.tar.gz",
+                "svc_20260105_000000.tar.gz",
+            ]
         finally:
             bmod._rclone = saved
 
 
-def test_global_union_preserves_unrelated_and_general_trash() -> None:
+def test_per_destination_preserves_unrelated_and_general_trash() -> None:
     base = time.time() - 86400
     with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
         root = Path(td)
@@ -617,7 +623,7 @@ def test_global_union_preserves_unrelated_and_general_trash() -> None:
         saved = bmod._rclone
         bmod._rclone = fake
         try:
-            kept = bmod.enforce_global_keep(
+            kept = bmod.enforce_destination_keep(
                 _union_bcfg(dest, conf), dest, 2, stacks=_union_stacks(), prefixes=["svc"]
             )
         finally:
@@ -638,7 +644,7 @@ def test_global_union_preserves_unrelated_and_general_trash() -> None:
         assert all(call[0] != "cleanup" for call in fake.calls)
 
 
-def test_global_union_protected_name_never_deleted() -> None:
+def test_protected_name_never_deleted() -> None:
     base = time.time() - 86400
     with tempfile.TemporaryDirectory(prefix="fluid-ret-test-") as td:
         root = Path(td)
@@ -654,7 +660,7 @@ def test_global_union_protected_name_never_deleted() -> None:
             _write(dest / fresh, 200, base + 28)
             _write(dest / "svc_20261226_000000.tar.gz", 200, base + 26)
             _write(dest / "svc_20261227_000000.tar.gz", 200, base + 27)
-            bmod.enforce_global_keep(
+            bmod.enforce_destination_keep(
                 _union_bcfg(dest, conf), dest, 2,
                 protected_name=fresh, stacks=stacks, prefixes=["svc"],
             )
@@ -668,7 +674,7 @@ def test_global_union_protected_name_never_deleted() -> None:
             _write(dest / "svc_20261225_000000.tar.gz", 200, base + 25)
             _write(dest / "svc_20261226_000000.tar.gz", 200, base + 26)
             _write(dest / "svc_20261227_000000.tar.gz", 200, base + 27)
-            bmod.enforce_global_keep(
+            bmod.enforce_destination_keep(
                 _union_bcfg(dest, conf), dest, 2,
                 protected_name=tiny_fresh, stacks=stacks, prefixes=["svc"],
             )
@@ -704,7 +710,7 @@ def test_remote_enumeration_failure_still_enforces_local() -> None:
         saved = bmod._rclone
         bmod._rclone = fake
         try:
-            kept = bmod.enforce_global_keep(
+            kept = bmod.enforce_destination_keep(
                 _union_bcfg(dest, conf), dest, 2, stacks=_union_stacks(), prefixes=["svc"]
             )
         finally:
@@ -729,10 +735,10 @@ def main() -> int:
         test_remote_live_and_trashed_union_capped_at_two,
         test_remote_drops_tiny_preexisting_archive,
         test_integrity_gate_blocks_remote_and_local_rotation,
-        test_non_holder_union_caps_local_tiny_and_remote_without_new_backups,
-        test_global_union_three_to_two_by_timestamp,
-        test_global_union_preserves_unrelated_and_general_trash,
-        test_global_union_protected_name_never_deleted,
+        test_non_holder_caps_each_destination_without_new_backups,
+        test_per_destination_three_to_two_by_timestamp,
+        test_per_destination_preserves_unrelated_and_general_trash,
+        test_protected_name_never_deleted,
         test_remote_enumeration_failure_still_enforces_local,
         test_config_keep_is_two_everywhere,
     ]
