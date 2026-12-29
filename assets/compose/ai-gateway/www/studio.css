@@ -225,6 +225,7 @@ body {
 }
 .st-drawer-toggle { display: inline-flex; }
 .st-token-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.st-token-wrap .st-hint { white-space: nowrap; flex-shrink: 0; }
 .st-token-wrap input {
   width: 210px; max-width: 100%; padding: 6px 9px; font-size: 12px; font-family: var(--st-font-mono);
 }
