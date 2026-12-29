@@ -300,10 +300,7 @@ function renderLogin(message = '') {
     el('div', { class: 'login-wrap' },
       el('div', { class: 'login-panel' },
         el('div', { class: 'login-head' },
-          el('picture', { class: 'login-mark' },
-            el('source', { media: '(prefers-color-scheme: light)', srcset: '/static/logo-light.png' }),
-            el('img', { src: '/static/logo.png', alt: 'AI Gateway' })
-          ),
+          el('span', { class: 'login-mark' }, logoNode()),
           el('div', {},
             el('div', { class: 'login-title', text: 'AI Gateway' }),
             el('div', { class: 'login-sub', text: 'v2 · control plane · zero default tokens' })
