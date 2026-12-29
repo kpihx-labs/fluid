@@ -1,4 +1,29 @@
 const $ = (id) => document.getElementById(id);
+const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
+const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.6 6.6 0 0 0 10.7 10.7Z"/></svg>';
+const THEME_KEY = 'find-theme';
+function currentTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch (_) {}
+  return saved === 'light' ? 'light' : 'dark';
+}
+function applyTheme() {
+  const theme = currentTheme();
+  document.documentElement.setAttribute('data-theme', theme);
+  const next = theme === 'dark' ? 'light' : 'dark';
+  const label = next === 'light' ? 'Switch to light theme' : 'Switch to dark theme';
+  document.querySelectorAll('.theme-toggle').forEach((btn) => {
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+    btn.innerHTML = next === 'light' ? ICON_SUN : ICON_MOON;
+  });
+}
+function toggleTheme() {
+  try { localStorage.setItem(THEME_KEY, currentTheme() === 'dark' ? 'light' : 'dark'); } catch (_) {}
+  applyTheme();
+}
+document.querySelectorAll('.theme-toggle').forEach((btn) => btn.addEventListener('click', toggleTheme));
+applyTheme();
 const categories = {
   phone: ['Phone', '▯'], laptop: ['Laptop', '▱'], tablet: ['Tablet', '▭'],
   desktop: ['Desktop', '▣'], workstation: ['Workstation', '▣'],
@@ -12,12 +37,12 @@ const sources = {
 };
 const protocolNames = {owntracks: 'OwnTracks', osmand: 'Traccar OsmAnd', fmdn: 'Google Find Hub', fmd: 'FindMyDevice'};
 const labels = {ring: 'Ring', locate_now: 'Locate now', lost_mode: 'Lost mode', lock_notice: 'Lock notice', cancel: 'Cancel'};
-const colors = {fresh: '#54e0aa', stale: '#f0bf6a', old: '#8b9db6'};
+const colors = {fresh: 'var(--fresh)', stale: 'var(--stale)', old: 'var(--old)'};
 const trailColors = [
-  '#73e5c7', '#f0bf6a', '#7cb7ff', '#ff8fa3', '#c39bff', '#9be870',
-  '#ff9f68', '#5ce1e6', '#f7d774', '#ff7ec9', '#8fa8ff', '#b4f07a',
+  'var(--k-accent)', '#d4a15e', '#e0b87c', '#b8844c', '#8fa87a', '#6b9e86',
+  '#c0785e', '#a69b6c', '#7c8c96', '#d99b53', '#9b7653', '#5f8a78',
 ];
-// [visible label, seconds] — seconds stay in data-only config, never in button text.
+// [visible label, seconds] - seconds stay in data-only config, never in button text.
 const rangePresets = [
   ['1h', 3600], ['6h', 21600], ['24h', 86400], ['7d', 604800],
   ['30d', 2592000], ['90d', 7776000], ['All', null],
@@ -367,7 +392,7 @@ function facts(container, pairs) {
   container.replaceChildren(...pairs.flatMap(([label, value]) => {
     const field = element('dd');
     if (value instanceof Node) field.append(value);
-    else field.textContent = value ?? '—';
+    else field.textContent = value ?? '-';
     return [element('dt', label), field];
   }));
 }
@@ -376,7 +401,7 @@ function renderTelemetry() {
   const device = fleet.find(({id}) => id === selected);
   if (!device || !$('telemetry')) return;
   $('device-name').textContent = device.name;
-  const battery = element('span', device.battery_pct == null ? '—' :
+  const battery = element('span', device.battery_pct == null ? '-' :
     `${Math.round(device.battery_pct)}%${device.telemetry?.charging ? ' · charging' : ''}`);
   if (device.battery_pct != null) {
     const meter = element('meter');
@@ -823,8 +848,8 @@ function pointPopup(point) {
   for (const [label, value] of [
     ['Time', exactDate(point.ts)],
     ['Source', sourceName(point.source)],
-    ['Accuracy', point.accuracy_m == null ? '—' : `±${point.accuracy_m} m`],
-    ['Battery', point.battery == null ? '—' : `${point.battery}%`],
+    ['Accuracy', point.accuracy_m == null ? '-' : `±${point.accuracy_m} m`],
+    ['Battery', point.battery == null ? '-' : `${point.battery}%`],
     ['Coordinates', `${point.lat.toFixed(6)}, ${point.lon.toFixed(6)}`],
   ]) details.append(element('dt', label), element('dd', value));
   box.append(details);
@@ -886,7 +911,7 @@ function renderHistoryMap(fit = false) {
       const endpoint = index === 0 || index === coords.length - 1;
       const marker = L.circleMarker([lat, lon], {
         radius: endpoint ? 6 : 3.5, color: group.color,
-        fillColor: endpoint ? '#edf4ff' : group.color,
+        fillColor: endpoint ? 'var(--k-text-primary)' : group.color,
         fillOpacity: endpoint ? 1 : .75, weight: 2,
       }).addTo(explorer.trails);
       marker.bindPopup(pointPopup(point));
@@ -930,7 +955,7 @@ function renderPlaybackHead() {
     }).addTo(explorer.playbackLayer);
   }
   L.circleMarker(coords, {
-    radius: 8, color: '#edf4ff', fillColor: point.color, fillOpacity: 1, weight: 2,
+    radius: 8, color: 'var(--k-text-primary)', fillColor: point.color, fillOpacity: 1, weight: 2,
   }).addTo(explorer.playbackLayer);
 }
 
@@ -1208,7 +1233,7 @@ async function showManagement(tab, reveal = null) {
         };
         await api('anchors', 'POST', body);
         await showManagement('anchors');
-        notify('Known location saved — matching devices will resolve here on next check-in');
+        notify('Known location saved - matching devices will resolve here on next check-in');
       }));
       for (const a of records) {
         const stats = `${a.lat.toFixed(5)}, ${a.lon.toFixed(5)} · ±${Math.round(a.accuracy_m)} m · ` +

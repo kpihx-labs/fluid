@@ -1,4 +1,4 @@
-/* AI Gateway Studio v5 — 100% live-discovered dynamic UI, zero hardcoding.
+/* AI Gateway Studio - 100% live-discovered dynamic UI, zero hardcoding.
  * Every option is fetched from GET /studio/schema (Admin session or Bearer token).
  * Live meta_config drives slider bounds/defaults and upload size limits.
  * Simple by default + collapsible Advanced Parameters on every capability.
@@ -194,7 +194,7 @@ function chipGroup(items, initial, onSelect, hintFn = null) {
 }
 
 // Auto-first default: with no explicit user selection, prefer a live 'auto'
-// option whenever the backend exposes one — never force CPU or an arbitrary pick.
+// option whenever the backend exposes one - never force CPU or an arbitrary pick.
 function setSelectOptions(sel, options, preferred = '') {
   const cur = preferred || sel.value || '';
   clear(sel);
@@ -210,7 +210,7 @@ function setSelectOptions(sel, options, preferred = '') {
 let sliderSeq = 0;
 function formatSliderValue(value, step, unit = '') {
   const n = Number(value);
-  if (!Number.isFinite(n)) return `—${unit}`;
+  if (!Number.isFinite(n)) return `-${unit}`;
   const s = String(step ?? '');
   const decimals = s.includes('.') ? Math.min(3, s.split('.')[1].length) : 0;
   const text = decimals ? n.toFixed(decimals) : String(Math.round(n));
@@ -451,6 +451,55 @@ function metaConfigSection(app) {
   );
 }
 
+
+const STUDIO_LOGO_SVG = '<svg viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
+  '<g stroke="var(--logo-ink, currentColor)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<rect x="17" y="17" width="30" height="30" rx="5"/>' +
+  '<path d="M24 9v8M32 9v8M40 9v8M24 47v8M32 47v8M40 47v8"/>' +
+  '<path d="M9 24h8M9 32h8M9 40h8M47 24h8M47 32h8M47 40h8"/>' +
+  '</g>' +
+  '<polygon points="32,22 42,32 32,42 22,32" stroke="var(--logo-accent, #d4a15e)" stroke-width="2.2" stroke-linejoin="round"/>' +
+  '<circle cx="32" cy="32" r="3.2" fill="var(--logo-accent, #d4a15e)"/>' +
+  '</svg>';
+const STUDIO_ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
+const STUDIO_ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.6 6.6 0 0 0 10.7 10.7Z"/></svg>';
+const STUDIO_THEME_KEY = 'ai_gw_theme';
+
+function studioSvgNode(markup) {
+  if (typeof document.createRange === 'function') {
+    return document.createRange().createContextualFragment(markup);
+  }
+  return el('span', { 'aria-hidden': 'true' });
+}
+function studioTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(STUDIO_THEME_KEY); } catch (_) {}
+  return saved === 'light' ? 'light' : 'dark';
+}
+function applyStudioTheme() {
+  if (typeof document !== 'undefined' && document.documentElement &&
+      typeof document.documentElement.setAttribute === 'function') {
+    document.documentElement.setAttribute('data-theme', studioTheme());
+  }
+}
+function studioThemeToggle() {
+  const next = studioTheme() === 'dark' ? 'light' : 'dark';
+  const label = next === 'light' ? 'Switch to light theme' : 'Switch to dark theme';
+  const icon = studioSvgNode(next === 'light' ? STUDIO_ICON_SUN : STUDIO_ICON_MOON);
+  return el('button', {
+    class: 'k-icon-btn', type: 'button', 'aria-label': label, title: label,
+    onclick: () => {
+      try { localStorage.setItem(STUDIO_THEME_KEY, next); } catch (_) {}
+      applyStudioTheme();
+      const top = document.querySelector('.st-topbar');
+      if (top) {
+        const old = top.querySelector('.k-icon-btn');
+        if (old) old.replaceWith(studioThemeToggle());
+      }
+    },
+  }, icon);
+}
+applyStudioTheme();
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -829,7 +878,7 @@ function recorderWidget(app, capId, onFile) {
   const canvas = el('canvas', { class: 'st-wave', width: 640, height: 96 });
   const countdownEl = el('div', { class: 'st-countdown', text: '' });
   const recBtn = el('button', { type: 'button', class: 'st-rec-btn', text: '●', title: 'Start / stop capture' });
-  const statusEl = el('div', { class: 'st-hint', text: 'Ready — choose a capture mode and press record.' });
+  const statusEl = el('div', { class: 'st-hint', text: 'Ready - choose a capture mode and press record.' });
   const durationSlider = sliderControl(app, scope, paramKey, {
     label: capId === 'voice' ? 'STT record duration' : 'Shazam record duration',
     unit: 's',
@@ -926,7 +975,7 @@ function recorderWidget(app, capId, onFile) {
         if (!mediaStream.getAudioTracks().length) {
           mediaStream.getTracks().forEach((t) => t.stop());
           mediaStream = null;
-          toast('No audio shared — enable "Share tab audio" in the picker', 'err');
+          toast('No audio shared - enable "Share tab audio" in the picker', 'err');
           return;
         }
       } else {
@@ -949,7 +998,7 @@ function recorderWidget(app, capId, onFile) {
         file = new File([blob], `capture.${ext}`, { type: blob.type || 'audio/webm' });
         onFile && onFile(file);
         renderChip();
-        statusEl.textContent = `Captured ${formatBytes(file.size)} — ready to identify/transcribe.`;
+        statusEl.textContent = `Captured ${formatBytes(file.size)} - ready to identify/transcribe.`;
         countdownEl.textContent = '';
         renderStage();
       };
@@ -3127,7 +3176,7 @@ function buildQmd(app) {
         const sc = result.structuredContent;
         if (Array.isArray(sc.results)) return sc.results;
         if (Array.isArray(sc.hits)) return sc.hits;
-        if (Array.isArray(sc.collections)) return sc.collections.map((c) => ({ title: c.name, file: c.pattern || '', snippet: `${c.documents || 0} documents · updated ${c.lastUpdated || '—'}` }));
+        if (Array.isArray(sc.collections)) return sc.collections.map((c) => ({ title: c.name, file: c.pattern || '', snippet: `${c.documents || 0} documents · updated ${c.lastUpdated || '-'}` }));
       }
       const texts = [];
       if (Array.isArray(result.content)) {
@@ -3419,7 +3468,7 @@ class StudioApp {
           this.renderRail();
           this.renderHuman();
         }
-        toast(this.state.simulation ? 'Bearer token rejected — check scopes / status' : 'Admin session expired', 'err');
+        toast(this.state.simulation ? 'Bearer token rejected - check scopes / status' : 'Admin session expired', 'err');
       }
     } catch (err) {
       if (refresh) toast(`Catalog refresh failed: ${err.message}`, 'err');
@@ -3574,14 +3623,18 @@ class StudioApp {
     const top = el('header', { class: 'st-topbar' },
       this.railToggle,
       el('div', { class: 'st-brand' },
-        el('img', { src: '/static/logo.png', alt: '' }),
+        el('span', { class: 'st-brand-mark' },
+          studioSvgNode(STUDIO_LOGO_SVG),
+          el('img', { src: '/static/logo.png', alt: '', hidden: true })
+        ),
         el('div', {},
-          el('div', { class: 'st-brand-title', text: 'Studio v5' }),
-          el('div', { class: 'st-brand-sub', text: 'LIVE DISCOVERY · LIVE META-CONFIG · SIMPLE BY DEFAULT' })
+          el('div', { class: 'st-brand-title', text: 'Studio' }),
+          el('div', { class: 'st-brand-sub', text: 'Live discovery' })
         )
       ),
       el('div', { class: 'st-topbar-spacer' }),
       el('div', { class: 'st-top-actions' },
+        studioThemeToggle(),
         this.topStopBtn,
         this.modePill,
         el('div', { class: 'st-token-wrap' },
@@ -3845,7 +3898,7 @@ class StudioApp {
     const d = {
       chat: 'Streaming chat with collapsible reasoning, system prompt and live tok/s telemetry.',
       systemone: 'One-shot typed decisions: author noul, score and choice questions and read calibrated probability gauges.',
-      'audio-id': 'Identify music from a live mic, shared tab audio or an uploaded clip — with a rich track card.',
+      'audio-id': 'Identify music from a live mic, shared tab audio or an uploaded clip - with a rich track card.',
       voice: 'Text-to-speech with inline playback and voice selection, plus speech-to-text from 3 capture modes.',
       vision: 'Generate images into a gallery, remove backgrounds with an interactive before/after slider, and OCR.',
       documents: 'Fast/OCR/rich PDF extraction, PDF font & metadata audit, and async video digest with live job polling.',
@@ -4205,7 +4258,7 @@ class StudioApp {
         el('pre', { text: code })
       ));
     }
-    this.inspectorBody.append(el('div', { class: 'st-hint', text: 'Snippets use $K_AI_API_KEY via env — no literal tokens are embedded.' }));
+    this.inspectorBody.append(el('div', { class: 'st-hint', text: 'Snippets use $K_AI_API_KEY via env - no literal tokens are embedded.' }));
   }
 
   renderRawTab() {

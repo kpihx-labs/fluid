@@ -1,4 +1,4 @@
-/* AI Gateway v2.2 Control Plane — zero-build ES module, DOM-only rendering (XSS-safe). */
+/* AI Gateway Control Plane - zero-build ES module, DOM-only rendering (XSS-safe). */
 
 const SIDEBAR_KEY = 'ai_gw_sidebar_collapsed';
 function loadBool(key, fallback = false) {
@@ -8,6 +8,55 @@ function loadBool(key, fallback = false) {
 function saveBool(key, value) {
   try { localStorage.setItem(key, value ? '1' : '0'); } catch (_) { /* storage blocked */ }
 }
+
+const LOGO_SVG = '<svg viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
+  '<g stroke="var(--logo-ink, currentColor)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+  '<rect x="17" y="17" width="30" height="30" rx="5"/>' +
+  '<path d="M24 9v8M32 9v8M40 9v8M24 47v8M32 47v8M40 47v8"/>' +
+  '<path d="M9 24h8M9 32h8M9 40h8M47 24h8M47 32h8M47 40h8"/>' +
+  '</g>' +
+  '<polygon points="32,22 42,32 32,42 22,32" stroke="var(--logo-accent, #d4a15e)" stroke-width="2.2" stroke-linejoin="round"/>' +
+  '<circle cx="32" cy="32" r="3.2" fill="var(--logo-accent, #d4a15e)"/>' +
+  '</svg>';
+const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
+const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.6 6.6 0 0 0 10.7 10.7Z"/></svg>';
+const THEME_KEY = 'ai_gw_theme';
+
+function svgNode(markup) {
+  if (typeof document.createRange === 'function') {
+    return document.createRange().createContextualFragment(markup);
+  }
+  return el('span', { 'aria-hidden': 'true' });
+}
+function logoNode() {
+  return svgNode(LOGO_SVG);
+}
+function currentTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch (_) {}
+  return saved === 'light' ? 'light' : 'dark';
+}
+function applyTheme() {
+  if (typeof document !== 'undefined' && document.documentElement &&
+      typeof document.documentElement.setAttribute === 'function') {
+    document.documentElement.setAttribute('data-theme', currentTheme());
+  }
+}
+function themeToggle(after) {
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  const label = next === 'light' ? 'Switch to light theme' : 'Switch to dark theme';
+  const icon = svgNode(next === 'light' ? ICON_SUN : ICON_MOON);
+  return el('button', {
+    class: 'k-icon-btn', type: 'button',
+    'aria-label': label, title: label,
+    onclick: () => {
+      try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+      applyTheme();
+      if (after) after(); else renderShell();
+    },
+  }, icon);
+}
+applyTheme();
 // Keep fixed drawers and backdrops below the visible top bar(s) so toggles stay usable.
 function syncDrawerTop() {
   let bottom = 0;
@@ -96,7 +145,7 @@ function num(value) {
 }
 
 function shortTime(iso) {
-  if (!iso) return '—';
+  if (!iso) return '-';
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? String(iso).slice(0, 19) : d.toLocaleTimeString('en-GB', { hour12: false });
 }
@@ -114,7 +163,7 @@ function shortPath(path) {
 
 function statusGlyph(code) {
   const c = Number(code || 0);
-  if (!c) return st('—', 'muted');
+  if (!c) return st('-', 'muted');
   if (c < 300) return st(String(c), 'ok');
   if (c < 400) return st(String(c), 'accent');
   if (c < 500) return st(String(c), 'warn');
@@ -162,7 +211,7 @@ async function api(path, { method = 'GET', body, timeoutMs = 20000 } = {}) {
     if (resp.status === 401 && state.authenticated && path !== '/api/admin/login') {
       disconnectStream();
       state.authenticated = false;
-      renderLogin('Session expired — sign in again.');
+      renderLogin('Session expired - sign in again.');
     }
     throw new Error(data.detail || `HTTP ${resp.status}`);
   }
@@ -251,7 +300,10 @@ function renderLogin(message = '') {
     el('div', { class: 'login-wrap' },
       el('div', { class: 'login-panel' },
         el('div', { class: 'login-head' },
-          el('img', { class: 'login-mark', src: '/static/logo.png', alt: 'AI Gateway' }),
+          el('picture', { class: 'login-mark' },
+            el('source', { media: '(prefers-color-scheme: light)', srcset: '/static/logo-light.png' }),
+            el('img', { src: '/static/logo.png', alt: 'AI Gateway' })
+          ),
           el('div', {},
             el('div', { class: 'login-title', text: 'AI Gateway' }),
             el('div', { class: 'login-sub', text: 'v2 · control plane · zero default tokens' })
@@ -259,8 +311,8 @@ function renderLogin(message = '') {
         ),
         form,
         el('div', { class: 'login-foot' },
-          el('span', { text: 'SCOPED TOKENS' }),
-          el('span', { text: 'AUDITED · HARDENED' })
+          el('span', { text: 'SCOPED TOKENS · AUDITED' }),
+          themeToggle(() => renderLogin(message))
         )
       )
     )
@@ -350,12 +402,15 @@ function renderShell() {
         el('div', { class: 'topbar-left' },
           sidebarToggle,
           el('div', { class: 'brand' },
-            el('img', { class: 'brand-mark', src: '/static/logo.png', alt: 'AI Gateway' }),
+            el('span', { class: 'brand-mark' }, logoNode(),
+              el('img', { src: '/static/logo.png', alt: '', hidden: true })
+            ),
             el('div', { class: 'brand-name', text: 'AI Gateway' }),
             el('div', { class: 'brand-tag', text: 'V2' })
           )
         ),
         el('div', { class: 'topbar-right' },
+          themeToggle(),
           liveGlyph,
           clock,
           el('button', {
@@ -521,10 +576,10 @@ function renderInflight() {
   if (!host) return;
   const rows = state.inflight.map((r) => el('tr', {},
     el('td', { class: 'mono faint', text: shortTime(r.started_ts) }),
-    el('td', { class: 'mono', text: r.user_name || '—' }),
-    el('td', { class: 'mono muted', text: r.token_prefix || '—' }),
-    el('td', { class: 'mono', text: r.backend || '—' }),
-    el('td', { class: 'mono muted truncate', text: r.model || '—' }),
+    el('td', { class: 'mono', text: r.user_name || '-' }),
+    el('td', { class: 'mono muted', text: r.token_prefix || '-' }),
+    el('td', { class: 'mono', text: r.backend || '-' }),
+    el('td', { class: 'mono muted truncate', text: r.model || '-' }),
     el('td', { class: 'mono truncate', text: `${r.method || ''} ${shortPath(r.path)}` })
   ));
   clear(host);
@@ -556,7 +611,7 @@ function renderHealth() {
           el('div', { class: 'upstream-row', title: u.url || '' },
             el('span', { class: `dot dot-${u.status || 'unknown'}` }),
             el('span', { class: 'mono truncate', text: u.url || 'upstream' }),
-            el('span', { class: 'mono faint', text: u.latency_ms != null ? `${u.latency_ms} ms` : (u.error || '—') })
+            el('span', { class: 'mono faint', text: u.latency_ms != null ? `${u.latency_ms} ms` : (u.error || '-') })
           )
         ))
       : el('div', { class: 'health-meta', text: 'no upstream configured' });
@@ -579,10 +634,10 @@ function renderFeed() {
   const rows = state.feed.slice(0, 50).map((r) => el('tr', {},
     el('td', { class: 'mono faint', text: shortTime(r.ts) }),
     el('td', {}, statusGlyph(r.status)),
-    el('td', { class: 'mono', text: r.method || '—' }),
-    el('td', { class: 'mono', text: r.backend || '—' }),
-    el('td', { class: 'mono muted truncate', text: r.model || '—' }),
-    el('td', { class: 'mono', text: r.user_name || '—' }),
+    el('td', { class: 'mono', text: r.method || '-' }),
+    el('td', { class: 'mono', text: r.backend || '-' }),
+    el('td', { class: 'mono muted truncate', text: r.model || '-' }),
+    el('td', { class: 'mono', text: r.user_name || '-' }),
     el('td', { class: 'mono', text: `${Number(r.latency_ms || 0).toFixed(1)} ms` }),
     el('td', { class: 'mono truncate', text: r.error || shortPath(r.path) })
   ));
@@ -646,7 +701,7 @@ function renderUsers() {
   const rows = state.users.map((u) => el('tr', {},
     el('td', { class: 'mono faint', text: String(u.id) }),
     el('td', { class: 'mono', text: u.name }),
-    el('td', { class: 'mono muted truncate', text: u.note || '—' }),
+    el('td', { class: 'mono muted truncate', text: u.note || '-' }),
     el('td', {}, u.status === 'active' ? st('ACTIVE', 'ok') : st('BLOCKED', 'err')),
     el('td', { class: 'mono muted', text: [u.rpm_limit ? `rpm:${u.rpm_limit}` : '', u.burst_limit ? `burst:${u.burst_limit}` : '', u.concurrency_limit ? `conc:${u.concurrency_limit}` : ''].filter(Boolean).join(' ') || 'default' }),
     el('td', { class: 'mono', text: `${u.active_token_count || 0} / ${u.token_count || 0}` }),
@@ -682,7 +737,7 @@ function renderUsers() {
   ));
   clear(host);
   host.append(panel(`Users (${state.users.length})`, el('div', { class: 'panel-body flush' },
-    makeTable(['ID', 'Name', 'Note', 'Status', 'Limits', 'Tokens', 'Created', 'Actions'], rows, 'NO USERS — CREATE ONE TO ISSUE TOKENS')
+    makeTable(['ID', 'Name', 'Note', 'Status', 'Limits', 'Tokens', 'Created', 'Actions'], rows, 'NO USERS - CREATE ONE TO ISSUE TOKENS')
   )));
 }
 
@@ -742,7 +797,7 @@ function renderTokens() {
   ));
   clear(host);
   host.append(panel(`Tokens (${state.tokens.length})`, el('div', { class: 'panel-body flush' },
-    makeTable(['ID', 'Label', 'User', 'Prefix', 'Scopes', 'Models', 'RPM/Burst', 'Reqs', 'Last used', 'Expires', 'Status', 'Actions'], rows, 'NO TOKENS — PLAINTEXT IS SHOWN ONLY ONCE AT CREATION')
+    makeTable(['ID', 'Label', 'User', 'Prefix', 'Scopes', 'Models', 'RPM/Burst', 'Reqs', 'Last used', 'Expires', 'Status', 'Actions'], rows, 'NO TOKENS - PLAINTEXT IS SHOWN ONLY ONCE AT CREATION')
   )));
 }
 
@@ -846,7 +901,7 @@ function tokenModal({ userId = null, editToken = null } = {}) {
     el('option', {
       value: String(u.id),
       selected: (isEdit ? editToken.user_id : userId) === u.id,
-      text: `${u.name} (#${u.id})${u.status !== 'active' ? ' — ' + u.status : ''}`,
+      text: `${u.name} (#${u.id})${u.status !== 'active' ? ' - ' + u.status : ''}`,
     })
   ));
   if (isEdit) userSel.disabled = true;
@@ -946,7 +1001,7 @@ function tokenModal({ userId = null, editToken = null } = {}) {
     }
     if (!shown) {
       modelHost.append(el('div', { class: 'chip-empty',
-        text: q ? 'No matching models or capabilities.' : 'No models discovered — click Refresh catalog.'
+        text: q ? 'No matching models or capabilities.' : 'No models discovered - click Refresh catalog.'
       }));
     }
   }
@@ -1059,7 +1114,7 @@ function revealToken(token, label) {
   const copy = el('button', { class: 'btn btn-primary btn-xs', type: 'button', text: 'Copy token',
     onclick: async () => {
       try { await navigator.clipboard.writeText(token); toast('Token copied to clipboard'); }
-      catch (_) { toast('Clipboard unavailable — select and copy manually', 'warn'); }
+      catch (_) { toast('Clipboard unavailable - select and copy manually', 'warn'); }
     },
   });
   const copyKit = el('button', { class: 'btn btn-xs', type: 'button', text: 'Copy Studio + API kit',
@@ -1069,7 +1124,7 @@ function revealToken(token, label) {
     },
   });
   modal('One-time token reveal', () => el('div', {},
-    el('div', { class: 'alert alert-warn', text: `Shown ONCE for "${label}". Store it in your vault now — it cannot be retrieved later.` }),
+    el('div', { class: 'alert alert-warn', text: `Shown ONCE for "${label}". Store it in your vault now - it cannot be retrieved later.` }),
     code,
     el('div', { class: 'field-hint', style: 'margin-top:8px' },
       el('span', { text: 'Standalone Studio URL for this user: ' }),
@@ -1246,7 +1301,7 @@ function renderMetaOverview() {
       sc.timeout_sec != null ? badge(`${sc.timeout_sec}s`, 'accent') : null,
       sc.max_concurrency != null ? badge(`${sc.max_concurrency} CONC`) : null,
       scope === 'documents'
-        ? badge(`PDF ${sc.pdf_max_upload_mb ?? '—'} MB · VIDEO ${sc.video_max_upload_mb ?? '—'} MB`)
+        ? badge(`PDF ${sc.pdf_max_upload_mb ?? '-'} MB · VIDEO ${sc.video_max_upload_mb ?? '-'} MB`)
         : null,
       isOver ? badge('OVERRIDDEN', 'warn') : badge('DEFAULT', 'ok'),
     ].filter(Boolean);
@@ -1412,12 +1467,12 @@ function logsRow(r) {
   return el('tr', {},
     el('td', { class: 'mono faint nowrap', text: shortDateTime(r.ts) }),
     statusGlyph(r.status),
-    el('td', { class: 'mono muted', text: r.client_ip || '—' }),
-    el('td', { class: 'mono', text: r.user_name || '—' }),
-    el('td', { class: 'mono muted', text: r.token_prefix || '—' }),
-    el('td', { class: 'mono', text: r.backend || '—' }),
-    el('td', { class: 'mono muted truncate', text: r.model || '—' }),
-    el('td', { class: 'mono', text: r.method || '—' }),
+    el('td', { class: 'mono muted', text: r.client_ip || '-' }),
+    el('td', { class: 'mono', text: r.user_name || '-' }),
+    el('td', { class: 'mono muted', text: r.token_prefix || '-' }),
+    el('td', { class: 'mono', text: r.backend || '-' }),
+    el('td', { class: 'mono muted truncate', text: r.model || '-' }),
+    el('td', { class: 'mono', text: r.method || '-' }),
     el('td', { class: 'mono truncate', text: shortPath(r.path) }),
     el('td', { class: 'mono nowrap', text: `${Number(r.latency_ms || 0).toFixed(1)} ms` }),
     el('td', { class: 'mono truncate', text: r.error || '' })

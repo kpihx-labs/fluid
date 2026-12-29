@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <style>
+    :root { --logo-ink: #ffffff; --logo-accent: #d4a15e; }
+    @media (prefers-color-scheme: light) {
+      :root { --logo-ink: #050c12; --logo-accent: #1d6f96; }
+    }
+  </style>
+  <rect x="4" y="4" width="56" height="56" rx="8" stroke="var(--logo-ink)" stroke-width="2.2"/>
+  <text x="32" y="45" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-size="38" font-weight="600" fill="var(--logo-ink)">π</text>
+  <circle cx="50" cy="14" r="3.4" fill="var(--logo-accent)"/>
+</svg>
