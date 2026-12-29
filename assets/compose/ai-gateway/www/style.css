@@ -28,13 +28,14 @@
 
   --logo-ink: #ffffff;
   --logo-accent: #d4a15e;
+  color-scheme: dark;
   --font-sans: var(--k-font-sans);
   --font-mono: var(--k-font-mono);
   --radius: var(--k-radius-sm);
   --topbar-h: 54px;
   --sidebar-w: 206px;
   --bg-canvas: var(--k-bg-gradient);
-  --bg-solid: #040405;
+  --bg-solid: var(--k-bg-raised);
   --bg-panel: var(--k-bg-surface);
   --bg-subtle: var(--k-bg-raised);
   --bg-hover: var(--k-bg-hover);
@@ -77,6 +78,8 @@
 
   --logo-ink: #050c12;
   --logo-accent: #1d6f96;
+  color-scheme: light;
+  --bg-solid: var(--k-bg-raised);
   --bg-panel: var(--k-bg-surface);
   --bg-subtle: var(--k-bg-raised);
   --bg-hover: var(--k-bg-hover);
@@ -112,19 +115,25 @@ html, body {
   overflow-x: hidden;
 }
 
-/* Fixed orthogonal π field */
+/* Single centered sculptural π motif (k-ui pi/shapes/pi.svg); atmospheric gradient stays clean */
 body::before {
   content: "";
   position: fixed;
-  inset: 0;
+  top: 50%;
+  left: 50%;
+  width: clamp(160px, 26vw, 320px);
+  aspect-ratio: 100 / 90;
+  transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 0;
   background-color: rgb(var(--k-pi-rgb));
-  opacity: var(--k-pi-alpha);
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='30' viewBox='0 0 30 30'%3E%3Ctext x='7.5' y='18.5' text-anchor='middle' font-family='monospace' font-size='13.5' fill='%23fff'%3E%CF%80%3C/text%3E%3Ctext x='22.5' y='18.5' text-anchor='middle' font-family='monospace' font-size='13.5' fill='%23fff'%3E%CF%80%3C/text%3E%3C/svg%3E");
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='30' viewBox='0 0 30 30'%3E%3Ctext x='7.5' y='18.5' text-anchor='middle' font-family='monospace' font-size='13.5' fill='%23fff'%3E%CF%80%3C/text%3E%3Ctext x='22.5' y='18.5' text-anchor='middle' font-family='monospace' font-size='13.5' fill='%23fff'%3E%CF%80%3C/text%3E%3C/svg%3E");
-  -webkit-mask-size: 30px 30px;
-  mask-size: 30px 30px;
+  opacity: calc(var(--k-pi-alpha) * 0.22);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 90'%3E%3Cpath d='M%208%2018%20C%2012%2010%2020%208%2030%208%20L%2092%208%20L%2092%2022%20L%2074%2022%20L%2072%2064%20C%2072%2072%2075%2076%2080%2076%20C%2084%2076%2087%2074%2089%2071%20L%2092%2081%20C%2087%2086%2081%2088%2073%2088%20C%2061%2088%2055%2080%2056%2064%20L%2058%2022%20L%2038%2022%20L%2034%2068%20C%2033%2078%2029%2085%2021%2088%20L%2012%2080%20C%2018%2076%2020%2070%2021%2061%20L%2024%2022%20L%2019%2022%20C%2014%2022%2011%2025%209%2029%20L%204%2024%20Z' fill='%23fff'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 90'%3E%3Cpath d='M%208%2018%20C%2012%2010%2020%208%2030%208%20L%2092%208%20L%2092%2022%20L%2074%2022%20L%2072%2064%20C%2072%2072%2075%2076%2080%2076%20C%2084%2076%2087%2074%2089%2071%20L%2092%2081%20C%2087%2086%2081%2088%2073%2088%20C%2061%2088%2055%2080%2056%2064%20L%2058%2022%20L%2038%2022%20L%2034%2068%20C%2033%2078%2029%2085%2021%2088%20L%2012%2080%20C%2018%2076%2020%2070%2021%2061%20L%2024%2022%20L%2019%2022%20C%2014%2022%2011%2025%209%2029%20L%204%2024%20Z' fill='%23fff'/%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: contain;
+  mask-size: contain;
 }
 
 /* 2-token adaptive brand mark & intuitive theme toggle */
@@ -452,8 +461,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .field-hint { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-faint); margin-top: 3px; }
 input[type="text"], input[type="password"], input[type="number"],
 input[type="datetime-local"], select, textarea {
-  width: 100%; min-height: 40px; padding: 6px 8px; border: 1px solid var(--border-strong);
-  border-radius: var(--radius); background: var(--bg-solid); color: var(--ink);
+  width: 100%; min-height: 40px; padding: 6px 8px; border: 1px solid var(--k-border-subtle);
+  border-radius: var(--radius); background: var(--k-bg-raised); color: var(--k-text-primary);
   font-family: var(--font-mono); font-size: 12px; max-width: 100%;
 }
 input:focus, select:focus, textarea:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
