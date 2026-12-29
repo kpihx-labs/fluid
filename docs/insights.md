@@ -27,5 +27,5 @@
 - **Zombie guarantee:** `fluid_sweep_zombies` every `watch` cycle — single-writer compose down if not active local holder (`src/fluid/ops/zombie_guard.py` + `tests/test_zombie_guard.py`). AGENTS.md INVIOLABLE.
 - **Tests:** all unit tests live under `tests/` (not `src/fluid/`); `make check` / `make test` run them.
 - **Remotes:** GitHub `kpihx-labs/fluid` + GitLab `kpihx-labs/skills/fluid`; archaeology on branch `old`.
-- **Stack names:** `kpihx-labs` / `kpihx-labs-assets` (compose dirs `portal/` / `assets/`).
+- **Stack names:** `kpihx-labs` (compose dir `portal/`).
 - **n8n host:** `n8n.kpihx-labs.com` ; webhooks `ops-hooks.kpihx-labs.com`.

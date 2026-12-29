@@ -172,7 +172,7 @@ sudo gitlab-runner verify
 ```
 
 ### Shared CI Template
-External app repos (`fluid-board`, `kpihx-labs`, `kpihx-labs-assets`, `stock-api`, `sapient-ai`, `cursor-go-proxy`) include:
+External app repos (`fluid-board`, `kpihx-labs`, `stock-api`, `sapient-ai`, `cursor-go-proxy`) include:
 
 ```yaml
 include:
@@ -230,7 +230,6 @@ fluid notify test "Carrier online"
 | Service | URL |
 |---|---|
 | Portal | https://kpihx-labs.com |
-| Assets | https://assets.kpihx-labs.com |
 | Fluid Board (Control Plane) | https://fluid.kpihx-labs.com |
 | Vaultwarden | https://vault.kpihx-labs.com |
 | AdGuard DNS | https://dns.kpihx-labs.com |

@@ -16,7 +16,7 @@ Canonical tunnel inventory (old): see live Zero Trust routes on `kpihx-labs` and
 
 ---
 
-## Remaining hostnames on old tunnel `kpihx-labs` (14 published apps)
+## Remaining hostnames on old tunnel `kpihx-labs` (13 published apps)
 
 Full set currently published on the legacy infrastructure tunnel (all service `https://traefik:443`). Migrate only when each backend exists and is verified on PVE.
 
@@ -26,16 +26,15 @@ Full set currently published on the legacy infrastructure tunnel (all service `h
 | 2 | `whoami.kpihx-labs.com` | Optional smoke host |
 | 3 | `kpihx-labs.com` (apex) | Route already on `fluid-pve-debian`; DNS still on old tunnel — cut over after portal/site verified on PVE (same pattern as www) |
 | 4 | `www.kpihx-labs.com` | See **First candidate** above |
-| 5 | `assets.kpihx-labs.com` | Wait for assets stack on PVE |
-| 6 | `tick.kpihx-labs.com` | Access-protected on old setup |
-| 7 | `whats.kpihx-labs.com` | Access-protected on old setup |
-| 8 | `mail.kpihx-labs.com` | Access-protected on old setup |
-| 9 | `live.kpihx-labs.com` | Access-protected on old setup |
-| 10 | `ai.kpihx-labs.com` | Access-protected on old setup |
-| 11 | `stock-api.kpihx-labs.com` | Wait for stock-api (+ postgres) on PVE |
-| 12 | `n8n.kpihx-labs.com` | Wait for n8n on PVE |
-| 13 | `sapient-ai.kpihx-labs.com` | Wait for sapient on PVE |
-| 14 | `sapient-api.kpihx-labs.com` | Wait for sapient on PVE |
+| 5 | `tick.kpihx-labs.com` | Access-protected on old setup |
+| 6 | `whats.kpihx-labs.com` | Access-protected on old setup |
+| 7 | `mail.kpihx-labs.com` | Access-protected on old setup |
+| 8 | `live.kpihx-labs.com` | Access-protected on old setup |
+| 9 | `ai.kpihx-labs.com` | Access-protected on old setup |
+| 10 | `stock-api.kpihx-labs.com` | Wait for stock-api (+ postgres) on PVE |
+| 11 | `n8n.kpihx-labs.com` | Wait for n8n on PVE |
+| 12 | `sapient-ai.kpihx-labs.com` | Wait for sapient on PVE |
+| 13 | `sapient-api.kpihx-labs.com` | Wait for sapient on PVE |
 
 **Exact DNS change when ready (example www):** edit the Proxied Tunnel/CNAME for that name from `db6721cb-6bfe-4750-b55a-124e6dc74388.cfargotunnel.com` → `c73ec72d-9239-4d8b-9e8c-988ff34d481f.cfargotunnel.com`. Proxied records flip at the Cloudflare edge nearly immediately — the old tunnel stops receiving that hostname as soon as DNS is updated.
 
@@ -85,5 +84,4 @@ Keep Markdown docs generic: hosting-network IPs appear only as `e.g. <placeholde
 - **External app stacks to migrate later** (via `include: kpihx-labs/fluid /assets/ci-templates/docker-compose.yml` → `~/.config/fluid/external-stacks.jsonc`):
   - `stock-api`
   - `kpihx-labs` (portal)
-  - `kpihx-labs-assets`
 - **`sentinel`**: removed from `stacks.jsonc`; will be permanently deleted in favor of **`fluid-board`** (git submodule `~/Labs/KpihX-Labs/fluid/fluid-board/`, `kpihx-labs/fluid-board`, `https://fluid.kpihx-labs.com`).
