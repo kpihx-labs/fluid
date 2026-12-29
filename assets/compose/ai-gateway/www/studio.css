@@ -112,25 +112,13 @@ body {
   overflow-x: hidden;
 }
 
-/* Single centered sculptural π motif (k-ui pi/shapes/pi.svg); atmospheric gradient stays clean */
-body::before {
-  content: "";
+.k-pi-canvas {
   position: fixed;
-  top: 50%;
-  left: 50%;
-  width: clamp(160px, 26vw, 320px);
-  aspect-ratio: 100 / 90;
-  transform: translate(-50%, -50%);
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
   pointer-events: none;
   z-index: 0;
-  background-color: rgb(var(--k-pi-rgb));
-  opacity: calc(var(--k-pi-alpha) * 0.22);
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 90'%3E%3Cpath d='M%208%2018%20C%2012%2010%2020%208%2030%208%20L%2092%208%20L%2092%2022%20L%2074%2022%20L%2072%2064%20C%2072%2072%2075%2076%2080%2076%20C%2084%2076%2087%2074%2089%2071%20L%2092%2081%20C%2087%2086%2081%2088%2073%2088%20C%2061%2088%2055%2080%2056%2064%20L%2058%2022%20L%2038%2022%20L%2034%2068%20C%2033%2078%2029%2085%2021%2088%20L%2012%2080%20C%2018%2076%2020%2070%2021%2061%20L%2024%2022%20L%2019%2022%20C%2014%2022%2011%2025%209%2029%20L%204%2024%20Z' fill='%23fff'/%3E%3C/svg%3E");
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 90'%3E%3Cpath d='M%208%2018%20C%2012%2010%2020%208%2030%208%20L%2092%208%20L%2092%2022%20L%2074%2022%20L%2072%2064%20C%2072%2072%2075%2076%2080%2076%20C%2084%2076%2087%2074%2089%2071%20L%2092%2081%20C%2087%2086%2081%2088%2073%2088%20C%2061%2088%2055%2080%2056%2064%20L%2058%2022%20L%2038%2022%20L%2034%2068%20C%2033%2078%2029%2085%2021%2088%20L%2012%2080%20C%2018%2076%2020%2070%2021%2061%20L%2024%2022%20L%2019%2022%20C%2014%2022%2011%2025%209%2029%20L%204%2024%20Z' fill='%23fff'/%3E%3C/svg%3E");
-  -webkit-mask-repeat: no-repeat;
-  mask-repeat: no-repeat;
-  -webkit-mask-size: contain;
-  mask-size: contain;
 }
 
 /* 2-token adaptive brand mark & intuitive theme toggle */

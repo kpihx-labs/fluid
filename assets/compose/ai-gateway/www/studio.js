@@ -3896,15 +3896,15 @@ class StudioApp {
 
   describe(id) {
     const d = {
-      chat: 'Streaming chat with collapsible reasoning, system prompt and live tok/s telemetry.',
-      systemone: 'One-shot typed decisions: author noul, score and choice questions and read calibrated probability gauges.',
-      'audio-id': 'Identify music from a live mic, shared tab audio or an uploaded clip - with a rich track card.',
-      voice: 'Text-to-speech with inline playback and voice selection, plus speech-to-text from 3 capture modes.',
-      vision: 'Generate images into a gallery, remove backgrounds with an interactive before/after slider, and OCR.',
-      documents: 'Fast/OCR/rich PDF extraction, PDF font & metadata audit, and async video digest with live job polling.',
-      detectors: 'Score text with pluggable AI detectors and inspect analyzer-level breakdowns.',
-      research: 'Web search with engine badges, SSRF-guarded fetch, map actions and Wayback archive checks.',
-      qmd: 'Semantic search over the local knowledge base via JSON-RPC MCP, shown as ranked hits.',
+      chat: 'Streaming chat with reasoning.',
+      systemone: 'Typed one-shot decisions.',
+      'audio-id': 'Music identification.',
+      voice: 'Speech synthesis and transcription.',
+      vision: 'Image generation, cutout and OCR.',
+      documents: 'PDF extraction and video digest.',
+      detectors: 'Text scoring.',
+      research: 'Web search and fetch.',
+      qmd: 'Knowledge base search.',
     };
     return d[id] || '';
   }
@@ -4383,4 +4383,7 @@ export function mountStudio(container, options = {}) {
 const standaloneRoot = document.getElementById('studio-root');
 if (standaloneRoot) {
   mountStudio(standaloneRoot, { mode: 'standalone' });
+}
+if (document.getElementById('pi-canvas')) {
+  import('/static/pi-field.js').then(({ initPiField }) => initPiField(document.getElementById('pi-canvas'))).catch(() => {});
 }

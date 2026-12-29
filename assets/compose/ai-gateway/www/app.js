@@ -300,15 +300,16 @@ function renderLogin(message = '') {
     el('div', { class: 'login-wrap' },
       el('div', { class: 'login-panel' },
         el('div', { class: 'login-head' },
-          el('span', { class: 'login-mark' }, logoNode()),
+          el('span', { class: 'login-mark' }, logoNode(),
+            el('img', { src: '/static/logo.png', alt: '', hidden: true })
+          ),
           el('div', {},
-            el('div', { class: 'login-title', text: 'AI Gateway' }),
-            el('div', { class: 'login-sub', text: 'v2 · control plane · zero default tokens' })
+            el('div', { class: 'login-title', text: 'AI Gateway' })
           )
         ),
         form,
         el('div', { class: 'login-foot' },
-          el('span', { text: 'SCOPED TOKENS · AUDITED' }),
+          el('span', { class: 'muted', text: 'π' }),
           themeToggle(() => renderLogin(message))
         )
       )
@@ -403,7 +404,6 @@ function renderShell() {
               el('img', { src: '/static/logo.png', alt: '', hidden: true })
             ),
             el('div', { class: 'brand-name', text: 'AI Gateway' }),
-            el('div', { class: 'brand-tag', text: 'V2' })
           )
         ),
         el('div', { class: 'topbar-right' },
@@ -427,7 +427,6 @@ function renderShell() {
       ),
       el('nav', { class: 'sidebar', id: 'admin-sidebar' },
         nav,
-        el('div', { class: 'sidebar-foot', text: 'SQLITE WAL · SINGLE WRITER' })
       ),
       el('main', { class: 'main', id: 'main-content' }),
       sidebarBackdrop
@@ -450,12 +449,9 @@ function main() {
   return document.getElementById('main-content');
 }
 
-function pageHead(title, subtitle, ...actions) {
+function pageHead(title, ...actions) {
   return el('div', { class: 'page-head' },
-    el('div', {},
-      el('h1', { class: 'page-title', text: title }),
-      el('div', { class: 'page-sub', text: subtitle })
-    ),
+    el('div', {}, el('h1', { class: 'page-title', text: title })),
     el('div', { class: 'btn-row' }, actions)
   );
 }
@@ -548,7 +544,7 @@ function renderOverview() {
   const m = main();
   clear(m);
   m.append(
-    pageHead('Overview', 'LIVE KPIs · IN-FLIGHT REQUESTS · BACKEND HEALTH',
+    pageHead('Overview',
       el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Refresh', onclick: () => refreshOverview().catch((e) => toast(e.message, 'err')) })
     ),
     el('div', { id: 'overview-kpis' }, kpiGrid())
@@ -661,7 +657,7 @@ function renderAccess() {
   const m = main();
   clear(m);
   m.append(
-    pageHead('Users & Tokens', 'SQLITE-BACKED ACCESS CONTROL · HASHED TOKENS ONLY',
+    pageHead('Users & Tokens',
       el('button', { class: 'btn btn-xs', type: 'button', text: '+ New User', onclick: () => userModal() }),
       el('button', { class: 'btn btn-primary btn-xs', type: 'button', text: '+ New Token', onclick: () => tokenModal() })
     ),
@@ -1256,7 +1252,7 @@ function renderBackends() {
   const m = main();
   clear(m);
   m.append(
-    pageHead('Backends & Settings', 'LIVE BACKEND TOGGLES · GLOBAL QUOTAS · STUDIO META-CONFIG',
+    pageHead('Backends & Settings',
       el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Reload', onclick: () => loadSettings().catch((e) => toast(e.message, 'err')) })
     ),
     el('div', { id: 'backend-toggles' }),
@@ -1451,7 +1447,7 @@ function renderLogs() {
     } })
   );
   m.append(
-    pageHead('Audit Logs', 'FILTERABLE REQUEST HISTORY · STREAMED LIVE',
+    pageHead('Audit Logs',
       el('button', { class: 'btn btn-xs', type: 'button', text: '↻ Refresh', onclick: () => loadLogs().catch((e) => toast(e.message, 'err')) })
     ),
     panel('Filters', el('div', { class: 'panel-body' }, form)),
@@ -1598,6 +1594,10 @@ async function boot() {
   } catch (_) {
     renderLogin('');
   }
+}
+
+if (document.getElementById('pi-canvas')) {
+  import('/static/pi-field.js').then(({ initPiField }) => initPiField(document.getElementById('pi-canvas'))).catch(() => {});
 }
 
 boot();

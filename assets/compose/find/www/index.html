@@ -14,6 +14,7 @@
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
+  <canvas id="pi-canvas" class="k-pi-canvas" aria-hidden="true"></canvas>
   <main id="login" class="login" hidden>
     <form id="login-form" class="panel login-panel">
       <div class="login-head">
@@ -30,13 +31,12 @@
         </span>
         <h1>Find</h1>
       </div>
-      <p class="muted">Sign in to your device fleet.</p>
       <label>Username<input name="username" value="admin" placeholder="admin" autocomplete="username" required maxlength="128"></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
       <button class="primary" type="submit">Sign in</button>
       <p id="login-error" class="error" role="alert"></p>
       <div class="login-foot">
-        <span class="muted">π · device recovery</span>
+        <span class="muted">π</span>
         <button type="button" class="k-icon-btn theme-toggle" aria-label="Switch to light theme" title="Switch to light theme">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
         </button>
@@ -100,7 +100,7 @@
 
     <aside id="history-panel" class="panel explorer" aria-label="History Explorer" hidden>
       <div class="heading explorer-heading">
-        <div><h2>History Explorer</h2><small class="muted">Unified location trails &amp; playback</small></div>
+        <div><h2>History Explorer</h2></div>
         <button id="history-close" aria-label="Close History Explorer">×</button>
       </div>
       <div class="explorer-layout">
