@@ -97,6 +97,24 @@ def test_snapshot_lock_serializes_across_processes() -> None:
         assert results.exists()
 
 
+def test_snapshot_lock_falls_back_when_run_dir_not_writable() -> None:
+    if os.geteuid() == 0:
+        return  # chmod cannot deny write to root
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as rt:
+        lock_path = Path(td) / "run" / "snapshot.lock"
+        lock_path.parent.mkdir()
+        lock_path.parent.chmod(0o500)
+        try:
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": rt}):
+                with snapshot._snapshot_lock(lock_path):
+                    assert not lock_path.exists()
+                    fallback = list(Path(rt).glob("fluid-lock-*/snapshot.lock"))
+                    assert len(fallback) == 1, fallback
+                    assert fallback[0].is_file()
+        finally:
+            lock_path.parent.chmod(0o700)
+
+
 def test_snapshot_push_creates_shared_run_lock() -> None:
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

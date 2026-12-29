@@ -22,6 +22,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -56,6 +57,27 @@ _LOCK_PID = 0
 _LOCK_GUARD = threading.Lock()
 
 
+def _writable_lock_path(lock_path: Path) -> Path:
+    """Resolve a lock file writable by the current uid, preserving cross-process exclusion.
+
+    The canonical run/ directory may be owned by another uid (e.g. a privileged
+    helper created it for api.sock). Fall back deterministically to a private
+    per-user runtime directory keyed by uid and lock identity so concurrent
+    snapshot processes still serialize on the same flock without manual chmod.
+    """
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.access(lock_path.parent, os.W_OK | os.X_OK):
+            return lock_path
+    except OSError:
+        pass
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    digest = hashlib.sha256(f"{os.getuid()}|{lock_path}".encode()).hexdigest()[:16]
+    fallback = Path(runtime) / f"fluid-lock-{os.getuid()}-{digest}"
+    fallback.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return fallback / lock_path.name
+
+
 @contextmanager
 def _snapshot_lock(lock_path: Path):
     """Exclusive blocking flock so two fluid-snapshot@* runs never overlap."""
@@ -67,8 +89,7 @@ def _snapshot_lock(lock_path: Path):
             _LOCK_COUNT = 0
             _LOCK_PID = pid
         if _LOCK_COUNT == 0:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fh = lock_path.open("a+")
+            fh = _writable_lock_path(lock_path).open("a+")
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         _LOCK_COUNT += 1
     try:
