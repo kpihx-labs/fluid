@@ -1,17 +1,17 @@
 /**
- * k-ui - M1 Flux Fluide: persistent π particle field engine (fluid ES module port).
+ * k-ui - M1 Flux Fluide / V2 Coins Degrades: persistent π particle field (fluid ES module port).
  * Centered sculptural pi.svg silhouette or short text; same π travel along organic
  * Bézier arcs (band spatial pairing, soft mitosis / fusion, no blink).
+ * Settled background π are 100% grid-aligned, immutable and uniformly opaque.
  * Locked geometry: 13.5px π glyphs on a 15px grid, prefers-reduced-motion aware.
  */
 const PI_SVG_PATH = "M 8 18 C 12 10 20 8 30 8 L 92 8 L 92 22 L 74 22 L 72 64 C 72 72 75 76 80 76 C 84 76 87 74 89 71 L 92 81 C 87 86 81 88 73 88 C 61 88 55 80 56 64 L 58 22 L 38 22 L 34 68 C 33 78 29 85 21 88 L 12 80 C 18 76 20 70 21 61 L 24 22 L 19 22 C 14 22 11 25 9 29 L 4 24 Z";
 const PI_VIEWBOX = { w: 100, h: 90 };
 
 const FRAME_SELECTOR = ".k-card, .card, .k-btn, .btn-primary, .btn-ghost, [data-pi-frame], .btn, .nav-item, .st-btn, .st-cap, .device-row";
-const MOUSE_RADIUS = 120;
-const MOUSE_PULL = 7.5;
 const FRAME_PAD = 9;
 const FRAME_MAX = 24;
+const FRAME_EDGE_FADE = 0.35;
 
 function parseSpec(raw) {
   const t = String(raw || "").trim();
@@ -38,31 +38,40 @@ function spatialSort(pts, cellPx) {
   });
 }
 
-function perimeterPoints(rect, count, pad = FRAME_PAD) {
+function frameSlots(rect, count, pad = FRAME_PAD) {
   const x0 = rect.left - pad;
   const y0 = rect.top - pad;
   const w = rect.width + pad * 2;
   const h = rect.height + pad * 2;
+  const slots = [
+    { x: Math.round(x0), y: Math.round(y0), fade: 1 },
+    { x: Math.round(x0 + w), y: Math.round(y0), fade: 1 },
+    { x: Math.round(x0 + w), y: Math.round(y0 + h), fade: 1 },
+    { x: Math.round(x0), y: Math.round(y0 + h), fade: 1 },
+  ];
+  const rest = Math.max(0, count - 4);
   const perim = 2 * (w + h);
-  const pts = [];
-  for (let i = 0; i < count; i++) {
-    const d = (i / count) * perim;
-    if (d < w) pts.push({ x: x0 + d, y: y0 });
-    else if (d < w + h) pts.push({ x: x0 + w, y: y0 + (d - w) });
-    else if (d < 2 * w + h) pts.push({ x: x0 + w - (d - w - h), y: y0 + h });
-    else pts.push({ x: x0, y: y0 + h - (d - 2 * w - h) });
+  for (let i = 0; i < rest; i++) {
+    const d = ((i + 0.5) / rest) * perim;
+    let x, y, u;
+    if (d < w) { x = x0 + d; y = y0; u = d / w; }
+    else if (d < w + h) { x = x0 + w; y = y0 + (d - w); u = (d - w) / h; }
+    else if (d < 2 * w + h) { x = x0 + w - (d - w - h); y = y0 + h; u = (d - w - h) / w; }
+    else { x = x0; y = y0 + h - (d - 2 * w - h); u = (d - 2 * w - h) / h; }
+    const edgeDist = 1 - Math.abs(2 * u - 1);
+    slots.push({ x: Math.round(x), y: Math.round(y), fade: 1 - FRAME_EDGE_FADE * edgeDist });
   }
-  return pts;
+  return slots;
 }
 
-function makeParticle(sx, sy, tx, ty, sa, ta, curl, delay, phase, weight, role) {
+function makeParticle(sx, sy, tx, ty, sa, ta, curl, delay, role) {
   return {
     sx, sy, tx, ty,
     x: sx, y: sy,
     sa, ta, alpha: sa,
-    curl, delay, phase, weight, role,
+    curl, delay, role,
     detached: false, returning: false,
-    fx: tx, fy: ty,
+    fx: tx, fy: ty, ffade: 1,
     fsx: sx, fsy: sy,
     ft: 0,
   };
@@ -94,7 +103,6 @@ export function initPiField(canvas, options = {}) {
   let particles = [];
   let morphStart = 0;
   let morphDur = 1350;
-  let mouseX = -9999, mouseY = -9999;
   let activeFrame = null;
   let destroyed = false;
   let currentSpec = defaultSpec;
@@ -109,7 +117,7 @@ export function initPiField(canvas, options = {}) {
   function refreshPalette() {
     const style = getComputedStyle(html);
     piRgb = style.getPropertyValue("--k-pi-rgb").trim() || "224, 224, 228";
-    piAlpha = parseFloat(style.getPropertyValue("--k-pi-alpha")) || 0.25;
+    piAlpha = Math.min(0.65, parseFloat(style.getPropertyValue("--k-pi-alpha")) || 0.25);
   }
   const themeObserver = typeof MutationObserver === "function"
     ? new MutationObserver(() => { refreshPalette(); if (reducedMotion) drawFrame(0); })
@@ -163,8 +171,9 @@ export function initPiField(canvas, options = {}) {
     for (let r = 0; r < ROWS; r++) {
       for (let c = 0; c < COLS; c++) {
         const idx = r * COLS + c;
+        // Binary mask hit: w = 1.0 for every π, zero anti-aliasing opacity variation.
         if (data[idx * 4 + 3] > 90 && hash2d(c + 13, r + 7) <= 0.93) {
-          pts.push({ x: c * cellPx + ox, y: r * cellPx + oy, w: 0.72 + hash2d(c, r) * 0.30 });
+          pts.push({ x: Math.round(c * cellPx + ox), y: Math.round(r * cellPx + oy) });
         }
       }
     }
@@ -178,26 +187,15 @@ export function initPiField(canvas, options = {}) {
     const alive = particles.filter((p) => p.role !== "retire");
 
     if (alive.length === 0 || reducedMotion) {
-      particles = targets.map((t, i) =>
-        makeParticle(
-          t.x, t.y, t.x, t.y,
-          reducedMotion ? t.w : 0,
-          t.w,
-          0,
-          reducedMotion ? 0 : (i / Math.max(1, targets.length)) * 220,
-          (i * 0.37) % (Math.PI * 2),
-          t.w,
-          "keep"
-        )
-      );
+      particles = targets.map((t) => makeParticle(t.x, t.y, t.x, t.y, 1, 1, 0, 0, "keep"));
       morphStart = now;
-      morphDur = 900;
+      morphDur = 1350;
       if (reducedMotion) drawFrame(0);
       return;
     }
 
     const sources = spatialSort(
-      alive.map((p) => ({ x: p.x, y: p.y, alpha: p.alpha, weight: p.weight })),
+      alive.map((p) => ({ x: p.x, y: p.y, alpha: p.alpha })),
       cellPx
     );
     const N = sources.length;
@@ -212,14 +210,7 @@ export function initPiField(canvas, options = {}) {
       const dist = Math.hypot(t.x - s.x, t.y - s.y);
       const curl = (i % 2 === 0 ? 1 : -1) * Math.min(72, dist * 0.22);
       const delay = Math.min(260, (dist / Math.max(W, 1)) * 240 + (i % 7) * 14);
-      next.push(makeParticle(
-        s.x, s.y, t.x, t.y,
-        s.alpha, t.w,
-        curl, delay,
-        (i * 0.41) % (Math.PI * 2),
-        t.w,
-        "keep"
-      ));
+      next.push(makeParticle(s.x, s.y, t.x, t.y, s.alpha, 1, curl, delay, "keep"));
     }
 
     if (N > M) {
@@ -233,8 +224,6 @@ export function initPiField(canvas, options = {}) {
           s.alpha, 0,
           (k % 2 === 0 ? 1 : -1) * 32,
           (k % 9) * 18,
-          k * 0.5,
-          s.weight,
           "retire"
         ));
       }
@@ -275,7 +264,7 @@ export function initPiField(canvas, options = {}) {
       .sort((a, b) => Math.hypot(a.tx - rcx, a.ty - rcy) - Math.hypot(b.tx - rcx, b.ty - rcy))
       .slice(0, count)
       .sort((a, b) => angleOf(a.x, a.y) - angleOf(b.x, b.y));
-    const slots = perimeterPoints(rect, chosen.length)
+    const slots = frameSlots(rect, chosen.length)
       .sort((a, b) => angleOf(a.y, a.x) - angleOf(b.y, b.x));
 
     chosen.forEach((p, idx) => {
@@ -285,6 +274,7 @@ export function initPiField(canvas, options = {}) {
       p.fsy = p.y;
       p.fx = slots[idx].x;
       p.fy = slots[idx].y;
+      p.ffade = slots[idx].fade;
       p.ft = 0;
     });
   }
@@ -310,14 +300,14 @@ export function initPiField(canvas, options = {}) {
 
     for (let i = 0; i < particles.length; i++) {
       const p = particles[i];
-      let bx, by, rawT = 1;
+      let bx, by;
 
       if (reducedMotion) {
         bx = p.tx;
         by = p.ty;
         p.alpha = p.ta;
       } else {
-        rawT = Math.max(0, Math.min(1, (now - morphStart - p.delay) / morphDur));
+        const rawT = Math.max(0, Math.min(1, (now - morphStart - p.delay) / morphDur));
         const t = easeInOutCubic(rawT);
         if (rawT < 1) {
           const mx = (p.sx + p.tx) / 2;
@@ -343,10 +333,10 @@ export function initPiField(canvas, options = {}) {
         const et = easeInOutCubic(p.ft);
         p.x = p.fsx + (p.fx - p.fsx) * et;
         p.y = p.fsy + (p.fy - p.fsy) * et;
-        // Strictly background color and opacity: no accent, no foreground highlight.
-        const a = Math.min(0.65, piAlpha * p.weight * (0.88 + 0.12 * et));
+        // Same background color, gentle corner-to-edge-center fade, never above baseAlpha.
+        const a = piAlpha * (1 + (p.ffade - 1) * et);
         ctx.fillStyle = `rgba(${piRgb}, ${a.toFixed(3)})`;
-        ctx.fillText("π", p.x, p.y);
+        ctx.fillText("π", Math.round(p.x), Math.round(p.y));
         continue;
       } else if (p.returning) {
         p.ft = Math.min(1, (p.ft || 0) + 0.05);
@@ -360,22 +350,10 @@ export function initPiField(canvas, options = {}) {
       }
 
       if (p.alpha <= 0.01) continue;
-      let drawX = p.x;
-      let drawY = p.y;
-      if (!p.detached && !p.returning && rawT >= 1 && mouseX > -1000) {
-        const mdx = mouseX - p.x;
-        const mdy = mouseY - p.y;
-        const md = Math.hypot(mdx, mdy);
-        if (md > 1 && md < MOUSE_RADIUS) {
-          const pull = (1 - md / MOUSE_RADIUS) * MOUSE_PULL;
-          drawX += (mdx / md) * pull;
-          drawY += (mdy / md) * pull;
-        }
-      }
-      const breath = reducedMotion || rawT < 1 ? 1 : 0.86 + 0.14 * Math.sin(now * 0.0016 + p.phase);
-      const a = Math.min(0.65, p.alpha * piAlpha * p.weight * breath * 0.72);
+      // 100% uniform opacity on every settled motif π (w = 1.0, zero shimmer).
+      const a = piAlpha * p.alpha;
       ctx.fillStyle = `rgba(${piRgb}, ${a.toFixed(3)})`;
-      ctx.fillText("π", drawX, drawY);
+      ctx.fillText("π", Math.round(p.x), Math.round(p.y));
     }
   }
 
@@ -437,15 +415,7 @@ export function initPiField(canvas, options = {}) {
     if (next && activeFrame.contains(next)) return;
     releaseFrame();
   };
-  const onMouseMove = (e) => {
-    mouseX = e.clientX;
-    mouseY = e.clientY;
-  };
-  const onWindowLeave = () => {
-    mouseX = -9999;
-    mouseY = -9999;
-    releaseFrame();
-  };
+  const onWindowLeave = () => releaseFrame();
   const onOver = (e) => {
     if (reducedMotion) return;
     const spec = resolveHoverSpec(e.target);
@@ -466,7 +436,6 @@ export function initPiField(canvas, options = {}) {
   document.addEventListener("focusout", onFocusOut, { passive: true });
   document.addEventListener("mouseover", onOver, { passive: true });
   document.addEventListener("focusin", onHoverFocus, { passive: true });
-  window.addEventListener("mousemove", onMouseMove, { passive: true });
   window.addEventListener("mouseleave", onWindowLeave);
 
   if (!reducedMotion && cycleList.length > 1) {
@@ -485,7 +454,6 @@ export function initPiField(canvas, options = {}) {
   return () => {
     destroyed = true;
     window.removeEventListener("resize", resize);
-    window.removeEventListener("mousemove", onMouseMove);
     window.removeEventListener("mouseleave", onWindowLeave);
     document.removeEventListener("mouseover", onPointerOver);
     document.removeEventListener("mouseout", onPointerOut);
