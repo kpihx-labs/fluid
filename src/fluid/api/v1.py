@@ -1271,7 +1271,7 @@ def handle_post(
             "backup": bool(body.get("backup", False)),
         }
         data.setdefault("stacks", {})[stack_name] = entry
-        write_external_stacks(ext_path, json.dumps(data, indent=2) + "\n")
+        write_external_stacks(ext_path, data)
         state.reload_from_disk(reason="api_register")
         if callable(on_external_register):
             try:
