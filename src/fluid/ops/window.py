@@ -27,12 +27,16 @@ def successor_window_k(cfg: dict[str, Any] | None = None) -> int:
 
 
 def successors_of(carriers: list[str], identity: str, k: int) -> list[str]:
-    """Next up-to-K peers after identity in carriers order."""
+    """Next up-to-K peers after identity in circular ring order (excluding identity)."""
+    n = len(carriers)
+    if n <= 1:
+        return []
     try:
         i = carriers.index(identity)
     except ValueError:
         return []
-    return carriers[i + 1 : i + 1 + max(1, k)]
+    count = min(max(1, k), n - 1)
+    return [carriers[(i + offset) % n] for offset in range(1, count + 1)]
 
 
 def index_of(carriers: list[str], name: str) -> int | None:
@@ -42,24 +46,32 @@ def index_of(carriers: list[str], name: str) -> int | None:
         return None
 
 
+def _ring_distance(carriers: list[str], holder: str, candidate: str) -> int | None:
+    hi = index_of(carriers, holder)
+    ci = index_of(carriers, candidate)
+    if hi is None or ci is None or hi == ci:
+        return None
+    return (ci - hi) % len(carriers)
+
+
 def in_successor_window(
     carriers: list[str], holder: str, candidate: str, k: int
 ) -> bool:
-    """True if candidate is among the K peers immediately after holder."""
-    hi = index_of(carriers, holder)
-    ci = index_of(carriers, candidate)
-    if hi is None or ci is None:
+    """True if candidate is among the K peers immediately after holder in ring order."""
+    dist = _ring_distance(carriers, holder, candidate)
+    if dist is None:
         return False
-    return hi < ci <= hi + max(1, k)
+    return 1 <= dist <= min(max(1, k), len(carriers) - 1)
 
 
 def closer_successors(carriers: list[str], holder: str, candidate: str) -> list[str]:
-    """Peers strictly between holder and candidate (closer in the window)."""
-    hi = index_of(carriers, holder)
-    ci = index_of(carriers, candidate)
-    if hi is None or ci is None or ci <= hi:
+    """Peers strictly between holder and candidate in ring order (closer in the window)."""
+    dist = _ring_distance(carriers, holder, candidate)
+    if dist is None or dist <= 1:
         return []
-    return carriers[hi + 1 : ci]
+    hi = carriers.index(holder)
+    n = len(carriers)
+    return [carriers[(hi + offset) % n] for offset in range(1, dist)]
 
 
 def decide_relay(

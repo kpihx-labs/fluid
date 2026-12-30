@@ -74,6 +74,12 @@ def main() -> int:
     assert sync.get("auto_adopt") in (True, False), "auto_adopt bool"
     assert "reload_poll_sec" in sync, "sync.reload_poll_sec required"
     assert int(sync.get("successor_window_k", 1)) >= 1, "successor_window_k >= 1"
+    if "failover_grace_sec" in sync:
+        assert int(sync["failover_grace_sec"]) >= 0, "failover_grace_sec >= 0"
+    if "failback_mode" in sync:
+        assert sync["failback_mode"] in ("auto", "manual"), "failback_mode must be auto|manual"
+    if "failback_stable_sec" in sync:
+        assert int(sync["failback_stable_sec"]) >= 0, "failback_stable_sec >= 0"
     snap_keep = (cfg.get("snapshot") or {}).get("keep")
     assert snap_keep is not None and int(snap_keep) >= 1, "snapshot.keep required and >= 1"
     assert_sqlite_timeout_sec(cfg)

@@ -29,6 +29,7 @@ from fluid.core.compose import (
     running_compose_projects,
     stack_meta,
     stack_order,
+    tailscale_ready,
 )
 from fluid.core.paths import (
     ROOT,
@@ -315,10 +316,33 @@ def cmd_place(
     if (holder and holder != infra) or force:
         os.environ["FLUID_FORCE_UNSAFE"] = "1"
 
+    # Auto-restore latest valid snapshot when adopting a snapshot-replicated stack from another peer
+    cfg = load_fluid_config()
+    rep_mode = str((st.get("replication") or {}).get("mode") or "snapshot")
+    restore_peer = from_peer or (holder if holder and holder != infra else "")
+    if rep_mode == "snapshot" and restore_peer and not compose_is_up(stack):
+        from fluid.replication.restore import restore_snapshot_for_stack
+
+        res = restore_snapshot_for_stack(stack, restore_peer, cfg=cfg)
+        if res.get("restored"):
+            print(
+                f"restored {stack} snapshot {res.get('snapshot_id')} from {restore_peer} "
+                f"({len(res.get('volumes') or [])} vol(s))"
+            )
+        elif res.get("reason") == "extract_failed":
+            print(
+                f"FAIL: snapshot restore failed for {stack} (vol={res.get('failed_volume')}) — aborting place",
+                file=sys.stderr,
+            )
+            return 1
+
     rc = _acquire_transactional(stack, infra)
     if rc != 0:
         print(f"FAIL: place acquire failed (rc={rc})", file=sys.stderr)
         return rc
+
+    if rep_mode == "continuous":
+        cmd_continuous("apply")
 
     ma = _run_p2p(["mesh-align", "--service", stack, "--identity", infra, "--expect", infra, "--scope", "local"])
     if ma.returncode != 0:
@@ -808,6 +832,9 @@ def cmd_watch() -> int:
             is_carrier=(infra in carriers),
             compose_up=compose_is_up(name, running_projects),
         ):
+            if name == "traefik" and tailscale_ready() != 0:
+                fluidlog.debug("watch skip traefik start until tailscale is ready infra=%s", infra)
+                continue
             fluidlog.notice("watch ensure local edge stack=%s infra=%s", name, infra)
             compose_up(name)
 
@@ -842,6 +869,7 @@ def cmd_watch() -> int:
             )
             continue
         should_take = False
+        take_from = ""
         for line in reversed((r.stdout or "").splitlines()):
             line = line.strip()
             if not line:
@@ -850,15 +878,181 @@ def cmd_watch() -> int:
                 dec = json.loads(line)
                 if isinstance(dec, dict) and "action" in dec:
                     should_take = dec.get("action") == "take"
+                    take_from = str(dec.get("from") or "")
                     break
             except ValueError:
                 if line == "take":
                     should_take = True
                     break
         if should_take:
-            fluidlog.notice("watch auto-adopt stack=%s infra=%s", name, infra)
-            cmd_place(name, force=True, yes=True)
+            fluidlog.notice("watch auto-adopt stack=%s infra=%s from=%s", name, infra, take_from or "unknown")
+            cmd_place(name, force=True, yes=True, from_peer=take_from)
+
+    # 4. Safe automatic failback to higher-priority carrier once stable
+    if str((cfg.get("sync") or {}).get("failback_mode") or "manual") == "auto":
+        try:
+            _reconcile_failback(infra=infra, cfg=cfg, stacks=stacks, manual=False)
+        except Exception as exc:  # noqa: BLE001 — never crash watch loop
+            fluidlog.warning("watch failback check failed: %s", exc)
     return 0
+
+
+def _failback_state_path(cfg: dict[str, Any]) -> Path:
+    run_dir = os.environ.get("FLUID_RUN_DIR")
+    if run_dir:
+        return Path(run_dir) / "failback_seen.json"
+    snap_raw = os.environ.get("FLUID_SNAPSHOT_ROOT") or (cfg.get("snapshot") or {}).get("root")
+    if snap_raw:
+        return expand_path(str(snap_raw)).parent / "run" / "failback_seen.json"
+    return Path.home() / ".local" / "share" / "fluid" / "run" / "failback_seen.json"
+
+
+def _load_failback_seen(path: Path) -> dict[str, float]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_failback_seen(path: Path, seen: dict[str, float]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(seen, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _reconcile_failback(
+    *,
+    infra: str,
+    cfg: dict[str, Any],
+    stacks: dict[str, Any],
+    target_stack: str = "",
+    manual: bool = False,
+    now: float | None = None,
+) -> int:
+    """Return locally held single-writer stacks to a healthier higher-priority carrier."""
+    from fluid.ops.p2p import try_get_peer
+    from fluid.ops.tailscale import is_peer_online, tailscale_status
+    from fluid.replication.snapshot import snapshot_push
+
+    infras = load_infras()
+    ts_data = tailscale_status()
+    stable_sec = 0.0 if manual else float((cfg.get("sync") or {}).get("failback_stable_sec", 180))
+    state_path = _failback_state_path(cfg)
+    seen = _load_failback_seen(state_path)
+    now_ts = time.time() if now is None else float(now)
+
+    _, leases_payload = _api_request("GET", "/leases", timeout=2.0)
+    held = (leases_payload or {}).get("held") if isinstance(leases_payload, dict) else {}
+    if not isinstance(held, dict) or not held:
+        return 0
+
+    ordered_names = [n for n in stack_order() if n in stacks]
+    for n in stacks:
+        if n not in ordered_names:
+            ordered_names.append(n)
+    # Failback in reverse dependency order (e.g. nextcloud before postgres) so dependent apps stop cleanly first
+    ordered_names = list(reversed(ordered_names))
+
+    rc_total = 0
+    seen_dirty = False
+    for name in ordered_names:
+        if target_stack and name != target_stack:
+            continue
+        if name not in held:
+            continue
+        st = stacks[name]
+        if str(st.get("placement") or "single-writer") != "single-writer":
+            continue
+        carriers = list(st.get("carriers") or [])
+        if infra not in carriers:
+            continue
+        my_idx = carriers.index(infra)
+        if my_idx == 0:
+            continue  # Already on highest-priority carrier
+
+        higher_peer = ""
+        for cand in carriers[:my_idx]:
+            if ts_data is not None and not is_peer_online(cand, infras, status_data=ts_data):
+                continue
+            rem, _ = try_get_peer(infras, cfg, cand, ["/health"], timeout=2.0)
+            if rem and rem.get("status") in ("ok", "healthy", None):
+                higher_peer = cand
+                break
+
+        key = f"{name}:{higher_peer}" if higher_peer else ""
+        if not higher_peer:
+            for k_old in [k for k in seen if k.startswith(f"{name}:")]:
+                seen.pop(k_old, None)
+                seen_dirty = True
+            continue
+
+        if key not in seen:
+            seen[key] = now_ts
+            seen_dirty = True
+            if not manual and stable_sec > 0:
+                fluidlog.notice(
+                    "failback primary returned stack=%s target=%s waiting=%ss",
+                    name,
+                    higher_peer,
+                    int(stable_sec),
+                )
+                continue
+
+        elapsed = now_ts - seen[key]
+        if not manual and elapsed < stable_sec:
+            continue
+
+        rep_mode = str((st.get("replication") or {}).get("mode") or "snapshot")
+        if rep_mode == "snapshot":
+            fluidlog.notice("failback final snapshot stack=%s target=%s", name, higher_peer)
+            snap_rc = snapshot_push(name, force=True)
+            if snap_rc != 0:
+                fluidlog.warning(
+                    "failback aborted stack=%s target=%s reason=final_snapshot_failed rc=%s",
+                    name,
+                    higher_peer,
+                    snap_rc,
+                )
+                rc_total = 1
+                continue
+        elif rep_mode == "continuous":
+            cmd_continuous("apply")
+
+        fluidlog.notice("failback releasing stack=%s from=%s to=%s", name, infra, higher_peer)
+        rel_rc = cmd_release(name)
+        seen.pop(key, None)
+        seen_dirty = True
+        if rel_rc != 0:
+            rc_total = 1
+        try:
+            from fluid.core import notify as fluid_notify
+
+            fluid_notify.send_event(
+                title=f"Failback: {name} → {higher_peer}",
+                body=f"Final sync complete; released {name} on {infra} so primary {higher_peer} resumes ownership.",
+                severity="ok",
+                infra=infra,
+                op="failback",
+            )
+        except Exception:
+            pass
+
+    if seen_dirty:
+        _save_failback_seen(state_path, seen)
+    return rc_total
+
+
+def cmd_failback(stack: str = "") -> int:
+    """Manually trigger immediate failback of held stack(s) to a healthier higher-priority carrier."""
+    infra = current_infra()
+    cfg = load_fluid_config()
+    stacks = load_all_stacks().get("stacks") or {}
+    return _reconcile_failback(infra=infra, cfg=cfg, stacks=stacks, target_stack=stack, manual=True)
 
 
 WATCH_DAEMON_FALLBACK_SEC = 15.0

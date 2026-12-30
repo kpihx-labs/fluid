@@ -710,17 +710,16 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
     sig = try_get(f"{local}/status/{args.service}", timeout) or {}
     holder = sig.get("holder")
     if not holder:
-        # No local signal — assume preferred upstream (first carrier before us)
+        # No local signal — check circular predecessor in carriers ring
         try:
             idx = carriers.index(args.identity)
         except ValueError:
             print(json.dumps({"action": "noop", "reason": "not_carrier"}))
             return 0
-        if idx == 0:
+        if len(carriers) <= 1:
             print(json.dumps({"action": "noop", "reason": "no_predecessor"}))
             return 0
-        # Prefer last known window: any prior carrier that should have been signaling us
-        holder = carriers[max(0, idx - k)]
+        holder = carriers[(idx - 1) % len(carriers)]
 
     if holder == args.identity:
         print(json.dumps({"action": "noop", "reason": "am_holder", "k": k}))
@@ -787,6 +786,24 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
 
     if decision.get("action") != "take":
         print(json.dumps(decision))
+        return 0
+
+    # Decentralized anti-split-brain witness (Tailscale presence + failover_grace_sec)
+    from fluid.ops.tailscale import check_failover_witness
+
+    grace_sec = float((cfg.get("sync") or {}).get("failover_grace_sec", 90))
+    witness = check_failover_witness(holder=holder, infras=infra, grace_sec=grace_sec)
+    if not witness.get("allow"):
+        print(
+            json.dumps(
+                {
+                    "action": "wait",
+                    "holder": holder,
+                    "reason": witness.get("reason", "witness_blocked"),
+                    "witness": witness,
+                }
+            )
+        )
         return 0
 
     # Confirm orphan across peers before take

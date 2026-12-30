@@ -23,8 +23,14 @@
     // Interval for fluid-watch.timer → fluid watch (also self-heals elapsed fluid timers)
     "watch_sec": 15,
     "reload_poll_sec": 2,
-    // Heartbeat + failover window: holder signals the next K carriers
-    "successor_window_k": 1
+    // Heartbeat + failover window: holder signals the next K carriers (circular ring)
+    "successor_window_k": 1,
+    // Minimum offline seconds on Tailscale before orphan takeover (avoids short-reboot flapping)
+    "failover_grace_sec": 90,
+    // Failback policy when a higher-priority carrier returns: "auto" | "manual"
+    "failback_mode": "auto",
+    // Continuous healthy seconds required on returning primary before automatic failback
+    "failback_stable_sec": 180
   },
   "snapshot": {
     // Defaults for stacks with replication.mode=snapshot (keep=2 caps local + successor copies)
