@@ -388,22 +388,8 @@ def cmd_hold(args: argparse.Namespace) -> int:
         print(json.dumps({"error": detail, "http_code": e.code}), file=sys.stderr)
         return e.code if e.code else 1
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
-        try:
-            out = http_json(
-                f"{base}/hold", method="POST", body=body, timeout=http_timeout(cfg)
-            )
-        except urllib.error.HTTPError as e2:
-            detail = e2.read().decode("utf-8", errors="replace")[:500]
-            print(json.dumps({"error": detail, "http_code": e2.code}), file=sys.stderr)
-            return e2.code if e2.code else 1
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            json.JSONDecodeError,
-            OSError,
-        ) as e2:
-            print(json.dumps({"error": str(e), "fallback": str(e2)}), file=sys.stderr)
-            return 1
+        print(json.dumps({"error": str(e)}), file=sys.stderr)
+        return 1
     print(json.dumps(out))
     return 0
 

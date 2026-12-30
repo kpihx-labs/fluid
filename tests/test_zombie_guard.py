@@ -309,13 +309,21 @@ def test_watch_keeps_manual_recovery_out_of_auto_adoption() -> None:
         mock.patch.object(placement, "_api_request", side_effect=api),
         mock.patch.object(placement, "compose_down", return_value=0) as down,
         mock.patch.object(placement, "cmd_place", return_value=0) as place,
-        mock.patch.object(placement, "_run_p2p", return_value=mock.Mock(returncode=0, stdout="take")),
+        mock.patch.object(
+            placement,
+            "_run_p2p",
+            return_value=mock.Mock(returncode=0, stdout='{"action": "take", "confirmed": true}\n', stderr=""),
+        ) as run_p2p,
         mock.patch.object(fluid_notify, "send_event"),
         mock.patch("fluid.ops.setup.snapshot_stacks", return_value=[]),
         mock.patch("fluid.ops.setup.prune_stale_snapshot_units", return_value=[]),
     ):
         assert placement.cmd_watch() == 0
     down.assert_called_once_with("manual")
+    run_p2p.assert_called_once_with(
+        ["watch-successor", "--service", "automatic", "--identity", carrier],
+        capture=True,
+    )
     place.assert_called_once_with("automatic", force=True, yes=True)
 
 

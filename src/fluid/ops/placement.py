@@ -814,11 +814,16 @@ def cmd_watch() -> int:
     if not health.get("auto_enabled"):
         return 0
 
-    # 3. Auto-adopt orphaned single-writer stacks in K-window
+    # 3. Auto-adopt orphaned single-writer stacks in K-window (respecting stack_order)
     auto_adopt = bool((cfg.get("sync") or {}).get("auto_adopt", True))
     if not auto_adopt:
         return 0
-    for name, st in stacks.items():
+    ordered_names = [n for n in stack_order() if n in stacks]
+    for n in stacks:
+        if n not in ordered_names:
+            ordered_names.append(n)
+    for name in ordered_names:
+        st = stacks[name]
         if name == "fluid" or str(st.get("placement") or "single-writer") != "single-writer":
             continue
         if not st.get("auto_adopt", True):
@@ -826,8 +831,31 @@ def cmd_watch() -> int:
         carriers = list(st.get("carriers") or [])
         if infra not in carriers:
             continue
-        r = _run_p2p(["decide-relay", "--service", name, "--identity", infra], capture=True)
-        if r.returncode == 0 and "take" in (r.stdout or ""):
+        r = _run_p2p(["watch-successor", "--service", name, "--identity", infra], capture=True)
+        if r.returncode != 0:
+            fluidlog.warning(
+                "watch successor probe failed stack=%s infra=%s rc=%s err=%s",
+                name,
+                infra,
+                r.returncode,
+                (r.stderr or "").strip()[:200],
+            )
+            continue
+        should_take = False
+        for line in reversed((r.stdout or "").splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                dec = json.loads(line)
+                if isinstance(dec, dict) and "action" in dec:
+                    should_take = dec.get("action") == "take"
+                    break
+            except ValueError:
+                if line == "take":
+                    should_take = True
+                    break
+        if should_take:
             fluidlog.notice("watch auto-adopt stack=%s infra=%s", name, infra)
             cmd_place(name, force=True, yes=True)
     return 0
