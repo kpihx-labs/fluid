@@ -276,9 +276,9 @@ def _auth_headers(token: str) -> dict[str, str]:
     }
 
 
-def _fetch_peer_bundles(
+def _fetch_peer_bundles_and_meta(
     bases: list[str], *, timeout: float = 3.0
-) -> tuple[str | None, dict[str, str] | None]:
+) -> tuple[str | None, dict[str, str] | None, dict[str, Any] | None]:
     for base in bases:
         req = urllib.request.Request(f"{base}{BUNDLE_LIST_PATH}", method="GET")
         try:
@@ -286,11 +286,23 @@ def _fetch_peer_bundles(
                 if resp.status == 200:
                     payload = json.loads(resp.read().decode("utf-8"))
                     bundles = payload.get("bundles")
+                    ext_stacks = payload.get("external_stacks")
                     if isinstance(bundles, dict):
-                        return base, {str(k): str(v) for k, v in bundles.items()}
+                        return (
+                            base,
+                            {str(k): str(v) for k, v in bundles.items()},
+                            ext_stacks if isinstance(ext_stacks, dict) else None,
+                        )
         except Exception:
             continue
-    return None, None
+    return None, None, None
+
+
+def _fetch_peer_bundles(
+    bases: list[str], *, timeout: float = 3.0
+) -> tuple[str | None, dict[str, str] | None]:
+    base, bundles, _ext = _fetch_peer_bundles_and_meta(bases, timeout=timeout)
+    return base, bundles
 
 
 def _upload_bundle_to_peer(
@@ -467,6 +479,87 @@ def push_bundle(
     }
 
 
+def _should_adopt_remote_external_meta(
+    local_entry: dict[str, Any] | None,
+    remote_entry: dict[str, Any],
+    *,
+    bundle_just_synced: bool = False,
+) -> bool:
+    """Decide whether a peer's external-stacks.jsonc entry should replace our local entry."""
+    if not isinstance(remote_entry, dict):
+        return False
+    if local_entry is None:
+        return True
+    if local_entry == remote_entry:
+        return False
+    if bundle_just_synced:
+        return True
+    rem_ts = str(remote_entry.get("updated_at") or "").strip()
+    loc_ts = str(local_entry.get("updated_at") or "").strip()
+    if rem_ts and loc_ts:
+        return rem_ts > loc_ts
+    if rem_ts and not loc_ts:
+        return True
+    if (
+        not loc_ts
+        and local_entry.get("placement") == "replicated"
+        and remote_entry.get("placement") == "single-writer"
+    ):
+        return True
+    return False
+
+
+def _sync_external_stacks_meta(
+    identity: str,
+    peer_ext_maps: dict[str, dict[str, Any]],
+    synced_bundles: set[str],
+    *,
+    external_path: Path | None = None,
+) -> list[str]:
+    """Merge newer/missing external-stacks.jsonc entries discovered on online peers."""
+    from fluid.core.paths import external_stacks_path, load_jsonc, write_external_stacks
+
+    ep = external_path or external_stacks_path()
+    data: dict[str, Any] = {"version": 1, "stacks": {}}
+    if ep.is_file():
+        try:
+            loaded = load_jsonc(ep)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            pass
+    local_stacks = data.setdefault("stacks", {})
+    changed: list[str] = []
+
+    for peer, remote_stacks in peer_ext_maps.items():
+        if peer == identity or not isinstance(remote_stacks, dict):
+            continue
+        for name, remote_entry in remote_stacks.items():
+            if not is_safe_stack_name(name) or not isinstance(remote_entry, dict):
+                continue
+            carriers = list(remote_entry.get("carriers") or [])
+            if identity not in carriers:
+                continue
+            local_entry = local_stacks.get(name) if isinstance(local_stacks.get(name), dict) else None
+            if _should_adopt_remote_external_meta(
+                local_entry,
+                remote_entry,
+                bundle_just_synced=(name in synced_bundles),
+            ):
+                local_stacks[name] = remote_entry
+                changed.append(name)
+                fluidlog.notice(
+                    "external-stacks synced stack=%s from=%s placement=%s",
+                    name,
+                    peer,
+                    remote_entry.get("placement"),
+                )
+
+    if changed:
+        write_external_stacks(ep, data)
+    return changed
+
+
 def reconcile_bundles_from_peers(
     *,
     identity: str,
@@ -477,7 +570,7 @@ def reconcile_bundles_from_peers(
     force: bool = False,
     prepull_on_update: bool = True,
 ) -> list[str]:
-    """Pull missing or updated external app bundles from online higher-priority peers.
+    """Pull missing or updated external app bundles and metadata from online peers.
 
     Throttled to once per `_RECONCILE_MIN_INTERVAL_SEC` unless `force=True` or a
     declared external stack is missing its local `apps/<stack>/` dir completely.
@@ -517,24 +610,25 @@ def reconcile_bundles_from_peers(
     local_shas = list_local_bundles(base_root)
 
     # Cache GET /api/v1/app-bundles per unique online peer (1 tiny HTTP call per peer)
-    peer_cache: dict[str, tuple[str | None, dict[str, str] | None]] = {}
+    peer_cache: dict[str, tuple[str | None, dict[str, str] | None, dict[str, Any] | None]] = {}
 
-    def _get_peer_map(peer: str) -> tuple[str | None, dict[str, str] | None]:
+    def _get_peer_map(peer: str) -> tuple[str | None, dict[str, str] | None, dict[str, Any] | None]:
         if peer in peer_cache:
             return peer_cache[peer]
         if ts_data is not None and is_peer_known_offline(peer, infras, status_data=ts_data):
-            peer_cache[peer] = (None, None)
-            return None, None
+            peer_cache[peer] = (None, None, None)
+            return None, None, None
         pmeta = infras_map.get(peer)
         if not isinstance(pmeta, dict):
-            peer_cache[peer] = (None, None)
-            return None, None
+            peer_cache[peer] = (None, None, None)
+            return None, None, None
         bases = [f"http://{h}:{port}" for h in peer_host_candidates(pmeta)]
-        res = _fetch_peer_bundles(bases, timeout=2.5) if bases else (None, None)
+        res = _fetch_peer_bundles_and_meta(bases, timeout=2.5) if bases else (None, None, None)
         peer_cache[peer] = res
         return res
 
     updated: list[str] = []
+    peer_ext_maps: dict[str, dict[str, Any]] = {}
     for name, st in ext_candidates:
         carriers = list(st.get("carriers") or [])
         local_sha = local_shas.get(name, "")
@@ -544,7 +638,9 @@ def reconcile_bundles_from_peers(
                 continue
             if not in_successor_window(carriers, peer, identity, k):
                 continue
-            base, remote_map = _get_peer_map(peer)
+            base, remote_map, remote_ext = _get_peer_map(peer)
+            if remote_ext:
+                peer_ext_maps[peer] = remote_ext
             if not base or not remote_map:
                 continue
             remote_sha = remote_map.get(name, "")
@@ -573,6 +669,15 @@ def reconcile_bundles_from_peers(
                 cfile = str(st.get("compose_file") or "docker-compose.yml")
                 _prepull_stack_async(name, base_root / name, cfile)
             break
+
+    if peer_ext_maps:
+        ext_path = (base_root.parent / "external-stacks.jsonc") if root is not None else None
+        _sync_external_stacks_meta(
+            identity,
+            peer_ext_maps,
+            set(updated),
+            external_path=ext_path,
+        )
 
     return updated
 

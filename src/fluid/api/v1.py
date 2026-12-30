@@ -1099,9 +1099,26 @@ def handle_get(
         return True
 
     if sub == "/app-bundles":
+        from fluid.core.paths import parse_jsonc_text
         from fluid.replication.bundle import list_local_bundles
 
-        handler._send(200, {"identity": state.identity, "bundles": list_local_bundles()})
+        ext_stacks: dict[str, Any] = {}
+        ext_path = state.external_stacks_path
+        if ext_path.is_file():
+            try:
+                loaded = parse_jsonc_text(ext_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("stacks"), dict):
+                    ext_stacks = loaded["stacks"]
+            except Exception:
+                pass
+        handler._send(
+            200,
+            {
+                "identity": state.identity,
+                "bundles": list_local_bundles(),
+                "external_stacks": ext_stacks,
+            },
+        )
         return True
 
     if sub.startswith("/app-bundle/"):
@@ -1331,6 +1348,7 @@ def handle_post(
             },
             "replication": rep_block,
             "backup": bool(body.get("backup", False)),
+            "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         data.setdefault("stacks", {})[stack_name] = entry
         write_external_stacks(ext_path, data)

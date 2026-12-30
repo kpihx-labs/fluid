@@ -208,7 +208,7 @@ def _acquire_transactional(stack: str, infra: str) -> int:
         _run_p2p(["release", "--service", stack, "--identity", infra])
         return 1
 
-    check_stack(stack)
+    check_stack(stack, wait_sec=10.0)
     r_run = _run_p2p(["hold", "--service", stack, "--identity", infra, "--status", "running"])
     if r_run.returncode != 0:
         compose_down(stack)
@@ -247,7 +247,7 @@ def cmd_place(
         rc = compose_up("fluid")
         if rc != 0:
             return rc
-        check_stack("fluid")
+        check_stack("fluid", wait_sec=12.0)
         rc_setup = cmd_setup("install")
         if rc_setup != 0:
             return rc_setup
@@ -262,7 +262,7 @@ def cmd_place(
         rc = compose_up(stack)
         if rc != 0:
             return rc
-        check_stack(stack)
+        check_stack(stack, wait_sec=10.0)
         try:
             from fluid.replication.bundle import is_external_bundle_stack, push_bundle
 

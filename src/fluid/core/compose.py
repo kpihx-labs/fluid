@@ -6,6 +6,7 @@ import os
 import shutil
 import socket
 import subprocess
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any, NoReturn
@@ -286,49 +287,62 @@ def _tcp_open(host: str, port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-def check_stack(stack: str) -> int:
+def check_stack(stack: str, *, wait_sec: float = 0.0) -> int:
     st = stack_meta(stack)
     health = st.get("health") or {}
     htype = str(health.get("type") or "docker")
     infra = current_infra()
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
 
     if htype == "tcp":
         port = int(health["port"])
         host = str(health.get("host") or "127.0.0.1")
         tip = tailnet_ip_for(infra)
         candidates = [tip or "127.0.0.1"] if host == "TAILNET_IP" else ([host, tip] if tip and tip != host else [host])
-        for h in candidates:
-            if _tcp_open(h, port):
-                suffix = f" ({h})" if h != "127.0.0.1" else ""
-                print(f"OK: {stack} tcp/{port}{suffix}")
-                return 0
+        while True:
+            for h in candidates:
+                if _tcp_open(h, port):
+                    suffix = f" ({h})" if h != "127.0.0.1" else ""
+                    print(f"OK: {stack} tcp/{port}{suffix}")
+                    return 0
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
         print(f"FAIL: {stack} tcp/{port} closed")
         return 1
 
     if htype == "http":
         url = str(health["url"])
-        try:
-            with urllib.request.urlopen(url, timeout=3.0) as resp:
-                if 200 <= resp.status < 400:
-                    print(f"OK: {stack} http {resp.status}")
-                    return 0
-        except Exception:
-            pass
+        while True:
+            try:
+                with urllib.request.urlopen(url, timeout=3.0) as resp:
+                    if 200 <= resp.status < 400:
+                        print(f"OK: {stack} http {resp.status}")
+                        return 0
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
         print(f"FAIL: {stack} http unreachable ({url})")
         return 1
 
     container = str(health.get("container") or stack)
-    r = subprocess.run(
-        ["docker", "ps", "--filter", f"name=^{container}$", "--format", "{{.Names}}\t{{.Status}}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    out = r.stdout.strip()
-    if out:
-        print(out)
-        print(f"OK: {stack} running")
-        return 0
+    while True:
+        r = subprocess.run(
+            ["docker", "ps", "--filter", f"name=^{container}$", "--format", "{{.Names}}\t{{.Status}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        out = r.stdout.strip()
+        if out:
+            print(out)
+            print(f"OK: {stack} running")
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
     print(f"FAIL: {stack} not running ({container})")
     return 1
 
