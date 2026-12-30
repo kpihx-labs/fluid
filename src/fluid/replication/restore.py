@@ -162,8 +162,11 @@ def _extract_archive_to_volume(snap_dir: Path, filename: str, volume_name: str) 
             "find /dst -mindepth 1 -maxdepth 1 -exec rm -rf {} + && "
             "tar -C /dst -xpf - && "
             "if [ \"$(stat -c '%u:%g' /dst)\" = \"0:0\" ]; then "
-            "  own=$(find /dst -mindepth 1 -maxdepth 2 ! -uid 0 -exec stat -c '%u:%g' {} + 2>/dev/null | head -n 1); "
-            "  [ -n \"$own\" ] && chown \"$own\" /dst || true; "
+            "  for f in /dst/* /dst/*/*; do "
+            "    [ -e \"$f\" ] || continue; "
+            "    own=$(stat -c '%u:%g' \"$f\"); "
+            "    if [ \"$own\" != \"0:0\" ]; then chown \"$own\" /dst; break; fi; "
+            "  done; "
             "fi"
         ),
     ]

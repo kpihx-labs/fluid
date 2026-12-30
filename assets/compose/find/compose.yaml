@@ -57,9 +57,8 @@ services:
     image: registry.gitlab.com/fmd-foss/fmd-server:0.16.0
     container_name: find-fmd
     restart: unless-stopped
-    sysctls:
-      - net.ipv6.conf.all.disable_ipv6=1
-      - net.ipv6.conf.default.disable_ipv6=1
+    environment:
+      FMD_METRICSADDRPORT: "127.0.0.1:9100"
     volumes:
       - fmd_data:/var/lib/fmd-server/db
     networks:
