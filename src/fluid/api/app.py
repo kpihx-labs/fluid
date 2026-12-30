@@ -144,6 +144,7 @@ class FluidState:
             os.environ.get("FLUID_IDENTITY", "").strip() or self._detect_identity()
         )
         self._load()
+        api_v1.heal_snapshots_ownership(self)
 
     def _detect_identity(self) -> str:
         host = os.environ.get("HOSTNAME", "") or os.uname().nodename

@@ -430,6 +430,67 @@ def _snapshots_root(state: Any) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(str(raw)))).resolve()
 
 
+def _align_snapshot_ownership(target: Path, root: Path) -> None:
+    """Align snapshot dirs/files created by the root container with host `root` uid:gid."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    try:
+        st = root.stat()
+        uid, gid = st.st_uid, st.st_gid
+        if uid == 0 and gid == 0:
+            return
+        cur = target
+        while cur != root and root in cur.parents:
+            try:
+                if cur.is_dir():
+                    os.chmod(cur, 0o755)
+                os.chown(cur, uid, gid)
+            except OSError:
+                pass
+            cur = cur.parent
+        if target.is_dir():
+            for walk_root, dirs, files in os.walk(target):
+                wp = Path(walk_root)
+                for d in dirs:
+                    dp = wp / d
+                    try:
+                        os.chmod(dp, 0o755)
+                        os.chown(dp, uid, gid)
+                    except OSError:
+                        pass
+                for f in files:
+                    fp = wp / f
+                    try:
+                        os.chown(fp, uid, gid)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def heal_snapshots_ownership(state: Any) -> None:
+    """One-shot startup self-heal for legacy root-owned snapshot subdirs under root."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    root = _snapshots_root(state)
+    if not root.is_dir():
+        return
+    try:
+        ref = root.stat()
+        if ref.st_uid == 0 and ref.st_gid == 0:
+            return
+        for entry in root.iterdir():
+            if not entry.is_dir() or entry.name == "restic":
+                continue
+            try:
+                if entry.stat().st_uid != ref.st_uid:
+                    _align_snapshot_ownership(entry, root)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
 def _restic_exe() -> str | None:
     return os.environ.get("FLUID_RESTIC_BIN") or shutil.which("restic")
 
@@ -610,6 +671,7 @@ def handle_snapshot_upload(
             out.flush()
             os.fsync(out.fileno())
         os.replace(partial, dest)
+        _align_snapshot_ownership(dest_dir, root)
     except OSError as exc:
         try:
             if partial is not None:
