@@ -263,6 +263,13 @@ def cmd_place(
         if rc != 0:
             return rc
         check_stack(stack)
+        try:
+            from fluid.replication.bundle import is_external_bundle_stack, push_bundle
+
+            if is_external_bundle_stack(stack, st):
+                push_bundle(stack, identity=infra)
+        except Exception as exc:  # noqa: BLE001 — never fail place on standby push
+            fluidlog.warning("place bundle push skipped stack=%s err=%s", stack, exc)
         fluidlog.notice("place ok stack=%s infra=%s placement=replicated", stack, infra)
         return 0
 
@@ -355,6 +362,14 @@ def cmd_place(
 
     if stack == "nextcloud":
         write_traefik_mesh_fallback(identity=infra, nextcloud_local=True)
+
+    try:
+        from fluid.replication.bundle import is_external_bundle_stack, push_bundle
+
+        if is_external_bundle_stack(stack, st):
+            push_bundle(stack, identity=infra, cfg=cfg)
+    except Exception as exc:  # noqa: BLE001 — never fail place on standby push
+        fluidlog.warning("place bundle push skipped stack=%s err=%s", stack, exc)
 
     print(f"placed {stack} → {infra} (clean)")
     fluidlog.notice("place done stack=%s infra=%s placement=%s", stack, infra, placement)
@@ -822,28 +837,35 @@ def cmd_watch() -> int:
         except Exception:
             pass
 
-    # 2. Ensure local public-edge replicas (traefik, cloudflared) + mesh-fallback config
+    # 2. Ensure local replicated stacks (infra mesh + any declared replicated stack)
     if infra in list((stacks.get("traefik") or {}).get("carriers") or []):
         write_traefik_mesh_fallback(identity=infra)
     for name, st in stacks.items():
+        if name == "fluid":
+            continue
         placement = str(st.get("placement") or "single-writer")
         carriers = list(st.get("carriers") or [])
-        if should_ensure_local_edge(
-            stack=name,
-            placement=placement,
-            is_carrier=(infra in carriers),
-            compose_up=compose_is_up(name, running_projects),
-        ) or (
-            name == "adguard"
-            and placement == "replicated"
-            and infra in carriers
-            and not compose_is_up(name, running_projects)
-        ):
-            if name in ("traefik", "adguard") and tailscale_ready() != 0:
-                fluidlog.debug("watch skip %s start until tailscale is ready infra=%s", name, infra)
-                continue
-            fluidlog.notice("watch ensure local edge stack=%s infra=%s", name, infra)
-            compose_up(name)
+        if placement != "replicated" or infra not in carriers:
+            continue
+        if compose_is_up(name, running_projects):
+            continue
+        cdir_raw = str(st.get("compose_dir") or "").replace("$FLUID_ROOT", str(ROOT))
+        cfile = str(st.get("compose_file") or "compose.yaml")
+        if not cdir_raw or not (expand_path(cdir_raw) / cfile).is_file():
+            continue
+        if name in ("traefik", "adguard") and tailscale_ready() != 0:
+            fluidlog.debug("watch skip %s start until tailscale is ready infra=%s", name, infra)
+            continue
+        fluidlog.notice("watch ensure replicated stack=%s infra=%s", name, infra)
+        compose_up(name)
+
+    # 2b. Reconcile missing/updated external app bundles from online peers (SHA-256)
+    try:
+        from fluid.replication.bundle import reconcile_bundles_from_peers
+
+        reconcile_bundles_from_peers(identity=infra, cfg=cfg, stacks=stacks)
+    except Exception as exc:  # noqa: BLE001 — never block watch
+        fluidlog.warning("watch bundle reconcile skipped: %s", exc)
 
     if not health.get("auto_enabled"):
         return 0

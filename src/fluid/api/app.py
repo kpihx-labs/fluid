@@ -1560,7 +1560,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         assert STATE is not None
         path = urlparse(self.path).path.rstrip("/") or "/"
-        if path.startswith("/api/v1") and api_v1.handle_get(self, STATE, self.path):
+        if path.startswith("/api/v1") and api_v1.handle_get(
+            self, STATE, self.path, auth_checker=require_mutation_auth
+        ):
             return
         if path == "/health":
             self._send(
@@ -1728,6 +1730,11 @@ class Handler(BaseHTTPRequestHandler):
                 self, STATE, self.path, auth_checker=require_mutation_auth
             )
             return
+        if path == api_v1.BUNDLE_UPLOAD_PATH:
+            api_v1.handle_bundle_upload(
+                self, STATE, self.path, auth_checker=require_mutation_auth
+            )
+            return
         try:
             body = self._read_json()
         except (json.JSONDecodeError, ValueError) as e:
@@ -1735,7 +1742,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if path.startswith("/api/v1") and api_v1.handle_post(
-                self, STATE, self.path, body, auth_checker=require_mutation_auth
+                self,
+                STATE,
+                self.path,
+                body,
+                auth_checker=require_mutation_auth,
+                on_external_register=lambda: notify_external_stacks(origin=STATE.identity),
             ):
                 return
             if path == "/sync":

@@ -136,14 +136,18 @@ def replication_of(
       snapshot   — periodic HTTP tar.zst push to K successors (+Restic) (default if replication absent)
       native     — service-owned HA (streaming, raft, …)
       continuous — Syncthing sendonly→receiveonly on data_path to K successors
+      none       — stateless workload (app bundle + image prepull only, zero snapshot I/O)
 
     Interval / keep: stack.replication.* first, else fluid.jsonc continuous.* /
     snapshot.* via fluid_cfg. Missing in both → ValueError (no invented defaults).
     """
     r = (stack or {}).get("replication") or {}
     mode = str(r.get("mode") or "snapshot")
-    if mode not in ("native", "snapshot", "continuous"):
+    if mode not in ("none", "native", "snapshot", "continuous"):
         raise ValueError(f"invalid replication.mode={mode!r}")
+
+    if mode == "none":
+        return {"mode": "none", "interval_sec": 0, "keep": 0}
 
     fc = fluid_cfg or {}
     cont = fc.get("continuous") or {}

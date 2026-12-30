@@ -49,6 +49,7 @@ MAX_JOBS_RETAINED = 100
 MAX_LOG_LINES_PER_JOB = 2000
 
 SNAPSHOT_UPLOAD_PATH = "/api/v1/snapshot/upload"
+BUNDLE_UPLOAD_PATH = "/api/v1/app-bundle/upload"
 SNAPSHOT_MAX_BYTES = int(os.environ.get("FLUID_SNAPSHOT_MAX_BYTES") or 2 * 1024**3)
 SNAPSHOT_CHUNK_BYTES = 64 * 1024
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -309,6 +310,25 @@ def build_openapi_spec() -> dict[str, Any]:
         f"{SNAPSHOT_UPLOAD_PATH}": {
             "post": {
                 "summary": "Receive a Bearer-authenticated tar.zst snapshot from a peer",
+                "x-fluid-token": "Authorization: Bearer <FLUID_DEPLOY_TOKEN>",
+            }
+        },
+        "/api/v1/app-bundles": {"get": {"summary": "List local external app-bundle SHA-256 fingerprints"}},
+        "/api/v1/app-bundle/{stack}": {
+            "get": {
+                "summary": "Download authenticated tar.gz app bundle for an external stack",
+                "x-fluid-token": "Authorization: Bearer <FLUID_DEPLOY_TOKEN>",
+            }
+        },
+        f"{BUNDLE_UPLOAD_PATH}": {
+            "post": {
+                "summary": "Receive an authenticated tar.gz app bundle from a peer or CI runner",
+                "x-fluid-token": "Authorization: Bearer <FLUID_DEPLOY_TOKEN>",
+            }
+        },
+        "/api/v1/external-stacks/register": {
+            "post": {
+                "summary": "Register or update an external stack contract and broadcast to mesh",
                 "x-fluid-token": "Authorization: Bearer <FLUID_DEPLOY_TOKEN>",
             }
         },
@@ -643,6 +663,85 @@ def handle_snapshot_upload(
     return True
 
 
+def handle_bundle_upload(
+    handler: Any, state: Any, raw_path: str, *, auth_checker: Any
+) -> bool:
+    """Receive a Bearer/X-Fluid-Token authenticated tar.gz app bundle and extract atomically."""
+    from fluid.replication.bundle import (
+        BUNDLE_MAX_BYTES,
+        apps_root,
+        extract_bundle_tar_gz,
+        is_safe_stack_name,
+    )
+
+    parsed = urllib.parse.urlparse(raw_path)
+    if parsed.path.rstrip("/") != BUNDLE_UPLOAD_PATH:
+        return False
+    if not auth_checker(handler):
+        handler._send(401, {"error": "invalid token"})
+        return True
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    target_infra = (qs.get("infra") or [""])[0].strip()
+    if target_infra and target_infra != state.identity:
+        handler._send(400, {"error": f"bundle upload must target {state.identity}"})
+        return True
+
+    try:
+        stack = _safe_header(handler, "X-Fluid-Stack")
+        if not is_safe_stack_name(stack):
+            raise ValueError(f"invalid stack name: {stack}")
+        source = _safe_header(handler, "X-Fluid-Source", required=False) or "ci"
+        expected_sha = str(handler.headers.get("X-Fluid-Bundle-Sha256") or "").strip().lower()
+        try:
+            length = int(handler.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            handler._send(411, {"error": "Content-Length required"})
+            return True
+        if length > BUNDLE_MAX_BYTES:
+            handler._send(413, {"error": f"bundle exceeds {BUNDLE_MAX_BYTES} bytes"})
+            return True
+    except ValueError as exc:
+        handler._send(400, {"error": str(exc)})
+        return True
+
+    data = handler.rfile.read(length)
+    if len(data) != length:
+        handler._send(400, {"error": "incomplete bundle upload body"})
+        return True
+
+    dest_dir = apps_root() / stack
+    try:
+        sha = extract_bundle_tar_gz(data, dest_dir)
+    except Exception as exc:
+        handler._send(400, {"error": f"bundle extract failed: {exc}"})
+        return True
+
+    if expected_sha and sha != expected_sha:
+        fluidlog.warning(
+            "bundle upload sha mismatch stack=%s expected=%s got=%s",
+            stack,
+            expected_sha[:12],
+            sha[:12],
+        )
+
+    handler._send(
+        200,
+        {
+            "ok": True,
+            "identity": state.identity,
+            "source": source,
+            "stack": stack,
+            "sha256": sha,
+            "bytes": length,
+            "path": str(dest_dir),
+        },
+    )
+    return True
+
+
 def _list_snapshots(state: Any) -> dict[str, Any]:
     root = _snapshots_root(state)
     items: list[dict[str, Any]] = []
@@ -789,7 +888,9 @@ def _list_ci_contracts(state: Any) -> dict[str, Any]:
     return {"identity": state.identity, "path": str(ext_path), "contracts": contracts}
 
 
-def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
+def handle_get(
+    handler: Any, state: Any, raw_path: str, *, auth_checker: Any = None
+) -> bool:
     """Handle GET /api/v1/* requests. Returns True if handled."""
     parsed = urllib.parse.urlparse(raw_path)
     path = parsed.path.rstrip("/")
@@ -935,6 +1036,39 @@ def handle_get(handler: Any, state: Any, raw_path: str) -> bool:
         handler._send(200, _list_snapshots(state))
         return True
 
+    if sub == "/app-bundles":
+        from fluid.replication.bundle import list_local_bundles
+
+        handler._send(200, {"identity": state.identity, "bundles": list_local_bundles()})
+        return True
+
+    if sub.startswith("/app-bundle/"):
+        from fluid.replication.bundle import apps_root, is_safe_stack_name, pack_bundle_tar_gz
+
+        if auth_checker is not None and not auth_checker(handler):
+            handler._send(401, {"error": "invalid token"})
+            return True
+        stack_name = urllib.parse.unquote(sub[len("/app-bundle/") :]).strip()
+        if not is_safe_stack_name(stack_name):
+            handler._send(400, {"error": f"invalid stack name: {stack_name}"})
+            return True
+        app_dir = apps_root() / stack_name
+        if not app_dir.is_dir():
+            handler._send(404, {"error": f"app bundle not found: {stack_name}"})
+            return True
+        try:
+            archive, sha = pack_bundle_tar_gz(app_dir)
+        except Exception as exc:
+            handler._send(500, {"error": f"bundle pack failed: {exc}"})
+            return True
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/gzip")
+        handler.send_header("Content-Length", str(len(archive)))
+        handler.send_header("X-Fluid-Bundle-Sha256", sha)
+        handler.end_headers()
+        handler.wfile.write(archive)
+        return True
+
     if sub == "/backups":
         handler._send(200, _list_backups(state))
         return True
@@ -1049,6 +1183,7 @@ def handle_post(
     body: dict[str, Any],
     *,
     auth_checker: Any,
+    on_external_register: Any = None,
 ) -> bool:
     """Handle POST /api/v1/* requests. Returns True if handled."""
     parsed = urllib.parse.urlparse(raw_path)
@@ -1073,6 +1208,77 @@ def handle_post(
     if sub == "/notify/test":
         res = run_operation("notify.test", {**body, "infra": state.identity})
         handler._send(200 if res.get("ok") else 400, res)
+        return True
+
+    if sub == "/external-stacks/register":
+        from fluid.core.paths import parse_jsonc_text, write_external_stacks
+        from fluid.replication.bundle import is_safe_stack_name
+
+        stack_name = str(body.get("stack") or "").strip()
+        if not is_safe_stack_name(stack_name):
+            handler._send(400, {"error": "valid 'stack' name required"})
+            return True
+        carriers_raw = body.get("carriers")
+        if isinstance(carriers_raw, str):
+            carriers = [c.strip() for c in carriers_raw.split(",") if c.strip()]
+        elif isinstance(carriers_raw, list):
+            carriers = [str(c).strip() for c in carriers_raw if str(c).strip()]
+        else:
+            carriers = []
+        if not carriers:
+            handler._send(400, {"error": "'carriers' required"})
+            return True
+        placement = str(body.get("placement") or "single-writer").strip()
+        if placement not in ("single-writer", "replicated"):
+            handler._send(400, {"error": f"invalid placement: {placement}"})
+            return True
+        rep_mode = str(body.get("replication_mode") or ("none" if placement == "replicated" else "snapshot")).strip()
+        if rep_mode not in ("none", "native", "snapshot", "continuous"):
+            handler._send(400, {"error": f"invalid replication_mode: {rep_mode}"})
+            return True
+        rep_block: dict[str, Any]
+        if rep_mode == "snapshot":
+            rep_block = {
+                "mode": "snapshot",
+                "interval_sec": int(body.get("replication_interval_sec") or 300),
+                "keep": int(body.get("replication_keep") or 2),
+            }
+        else:
+            rep_block = {"mode": rep_mode}
+
+        ext_path = state.external_stacks_path
+        data: dict[str, Any] = {"version": 1, "stacks": {}}
+        if ext_path.is_file():
+            try:
+                loaded = parse_jsonc_text(ext_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                pass
+        entry: dict[str, Any] = {
+            "description": str(body.get("description") or stack_name),
+            "kind": "container",
+            "placement": placement,
+            "carriers": carriers,
+            "compose_dir": f"$HOME/.config/fluid/apps/{stack_name}",
+            "compose_file": str(body.get("compose_file") or "docker-compose.yml"),
+            "project_name": str(body.get("project_name") or f"fluid-{stack_name}"),
+            "health": {
+                "type": "docker",
+                "container": str(body.get("health_container") or stack_name),
+            },
+            "replication": rep_block,
+            "backup": bool(body.get("backup", False)),
+        }
+        data.setdefault("stacks", {})[stack_name] = entry
+        write_external_stacks(ext_path, json.dumps(data, indent=2) + "\n")
+        state.reload_from_disk(reason="api_register")
+        if callable(on_external_register):
+            try:
+                on_external_register()
+            except Exception as exc:
+                fluidlog.warning("external register broadcast failed: %s", exc)
+        handler._send(200, {"ok": True, "identity": state.identity, "stack": stack_name, "entry": entry})
         return True
 
     if sub.startswith("/ops/"):

@@ -21,6 +21,8 @@ variables:
   CI_RUNNER_TAG: ""
   FLUID_STACK: ""
   FLUID_PLACEMENT: "single-writer"
+  # Replication mode: snapshot (stateful), none (stateless — 0 snapshot I/O), native (replicated)
+  FLUID_REPLICATION_MODE: ""
   COMPOSE_PROJECT: ""
   COMPOSE_FILE: "docker-compose.yml"
   COMPOSE_DIR: "."
@@ -60,7 +62,11 @@ build:
       fi
       docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" build
       if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-main}" ] && [ -n "${CI_REGISTRY_IMAGE:-}" ]; then
-        docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" push || true
+        if [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
+          docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" push
+        else
+          docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" push || true
+        fi
       fi
   interruptible: true
 
@@ -96,42 +102,93 @@ deploy:
       test -n "${FLUID_STACK}"
       test -n "${COMPOSE_PROJECT}"
       cd "${COMPOSE_DIR}"
-      APP_DIR="${FLUID_APPS_ROOT:-$HOME/.config/fluid/apps}/${FLUID_STACK}"
-      mkdir -p "${APP_DIR}"
-      cp -f "${COMPOSE_FILE}" "${APP_DIR}/${COMPOSE_FILE}"
-      if [ -f .env ]; then
-        cp -f .env "${APP_DIR}/.env"
-        chmod 600 "${APP_DIR}/.env"
-      fi
       if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
         echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
       fi
-      # Auto-register / update external stack entry in ~/.config/fluid/external-stacks.jsonc (outside git)
-      EXT_FILE="${FLUID_EXTERNAL_STACKS:-$HOME/.config/fluid/external-stacks.jsonc}"
-      mkdir -p "$(dirname "${EXT_FILE}")"
-      python3 -c '
-      import json, re, sys
-      from pathlib import Path
-      p = Path(sys.argv[1])
-      stack, carriers_csv, placement, proj, cfile, hcont, desc = sys.argv[2:9]
-      data = {"version": 1, "stacks": {}}
-      if p.is_file():
-          raw = re.sub(r"(?m)^[ \t]*//.*\n?", "", p.read_text(encoding="utf-8"))
-          data = json.loads(raw)
-      data.setdefault("stacks", {})[stack] = {
-          "description": desc,
-          "kind": "container",
-          "placement": placement,
-          "carriers": [c.strip() for c in carriers_csv.split(",") if c.strip()],
-          "compose_dir": f"$HOME/.config/fluid/apps/{stack}",
-          "compose_file": cfile,
-          "project_name": proj,
-          "health": {"type": "docker", "container": hcont},
-          "replication": {"mode": "snapshot", "interval_sec": 300, "keep": 2},
-          "backup": False,
-      }
-      p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-      ' "${EXT_FILE}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}"
+      REP_MODE="${FLUID_REPLICATION_MODE:-}"
+      if [ -z "${REP_MODE}" ]; then
+        if [ "${FLUID_PLACEMENT:-single-writer}" = "replicated" ]; then
+          REP_MODE="native"
+        else
+          REP_MODE="snapshot"
+        fi
+      fi
+      if [ -n "${FLUID_API_URL:-}" ] && [ -n "${FLUID_DEPLOY_TOKEN:-}" ] && ! command -v fluid >/dev/null 2>&1 && [ ! -x "${FLUID_CLI:-$HOME/.local/bin/fluid}" ]; then
+        # HTTP API deploy mode (Docker-executor runner without host bind mounts)
+        BUNDLE_TGZ="/tmp/fluid-bundle-${FLUID_STACK}.tar.gz"
+        BUNDLE_FILES="${COMPOSE_FILE}"
+        [ -f .env ] && BUNDLE_FILES="${BUNDLE_FILES} .env"
+        tar -czf "${BUNDLE_TGZ}" ${BUNDLE_FILES}
+        curl -fsS -X POST "${FLUID_API_URL%/}/api/v1/app-bundle/upload" \
+          -H "Authorization: Bearer ${FLUID_DEPLOY_TOKEN}" \
+          -H "X-Fluid-Stack: ${FLUID_STACK}" \
+          -H "X-Fluid-Source: ci-${CI_RUNNER_TAG}" \
+          --data-binary "@${BUNDLE_TGZ}"
+        rm -f "${BUNDLE_TGZ}"
+        python3 -c '
+        import json, os, sys, urllib.request
+        url = os.environ["FLUID_API_URL"].rstrip("/") + "/api/v1/external-stacks/register"
+        payload = {
+            "stack": sys.argv[1],
+            "carriers": sys.argv[2],
+            "placement": sys.argv[3],
+            "project_name": sys.argv[4],
+            "compose_file": sys.argv[5],
+            "health_container": sys.argv[6],
+            "description": sys.argv[7],
+            "replication_mode": sys.argv[8],
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + os.environ["FLUID_DEPLOY_TOKEN"],
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            print(resp.read().decode("utf-8"))
+        ' "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}" "${REP_MODE}"
+      else
+        APP_DIR="${FLUID_APPS_ROOT:-$HOME/.config/fluid/apps}/${FLUID_STACK}"
+        mkdir -p "${APP_DIR}"
+        cp -f "${COMPOSE_FILE}" "${APP_DIR}/${COMPOSE_FILE}"
+        if [ -f .env ]; then
+          cp -f .env "${APP_DIR}/.env"
+          chmod 600 "${APP_DIR}/.env"
+        fi
+        # Auto-register / update external stack entry in ~/.config/fluid/external-stacks.jsonc (outside git)
+        EXT_FILE="${FLUID_EXTERNAL_STACKS:-$HOME/.config/fluid/external-stacks.jsonc}"
+        mkdir -p "$(dirname "${EXT_FILE}")"
+        python3 -c '
+        import json, re, sys
+        from pathlib import Path
+        p = Path(sys.argv[1])
+        stack, carriers_csv, placement, proj, cfile, hcont, desc, rep_mode = sys.argv[2:10]
+        data = {"version": 1, "stacks": {}}
+        if p.is_file():
+            raw = re.sub(r"(?m)^[ \t]*//.*\n?", "", p.read_text(encoding="utf-8"))
+            data = json.loads(raw)
+        if rep_mode == "snapshot":
+            rep = {"mode": "snapshot", "interval_sec": 300, "keep": 2}
+        else:
+            rep = {"mode": rep_mode}
+        data.setdefault("stacks", {})[stack] = {
+            "description": desc,
+            "kind": "container",
+            "placement": placement,
+            "carriers": [c.strip() for c in carriers_csv.split(",") if c.strip()],
+            "compose_dir": f"$HOME/.config/fluid/apps/{stack}",
+            "compose_file": cfile,
+            "project_name": proj,
+            "health": {"type": "docker", "container": hcont},
+            "replication": rep,
+            "backup": False,
+        }
+        p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        ' "${EXT_FILE}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}" "${REP_MODE}"
+      fi
   environment:
     name: fluid/${CI_RUNNER_TAG}/${FLUID_STACK}
   interruptible: false
@@ -150,9 +207,21 @@ fluid:
       test -n "${FLUID_STACK}"
       if command -v fluid >/dev/null 2>&1; then
         F="$(command -v fluid)"
-      else
+      elif [ -x "${FLUID_CLI:-$HOME/.local/bin/fluid}" ]; then
         F="${FLUID_CLI:-$HOME/.local/bin/fluid}"
+      else
+        F=""
       fi
-      export FLUID_IDENTITY="${FLUID_IDENTITY:-$CI_RUNNER_TAG}"
-      "$F" place --force --yes "${FLUID_STACK}"
+      if [ -n "${F}" ]; then
+        "$F" reload || true
+        "$F" place --force --yes "${FLUID_STACK}"
+      elif [ -n "${FLUID_API_URL:-}" ] && [ -n "${FLUID_DEPLOY_TOKEN:-}" ]; then
+        curl -fsS -X POST "${FLUID_API_URL%/}/api/v1/ops/place" \
+          -H "Content-Type: application/json" \
+          -H "Authorization: Bearer ${FLUID_DEPLOY_TOKEN}" \
+          -d "{\"stack\":\"${FLUID_STACK}\",\"force\":true,\"yes\":true,\"sync\":true}"
+      else
+        echo "FAIL: neither local fluid CLI nor FLUID_API_URL+FLUID_DEPLOY_TOKEN available"
+        exit 1
+      fi
   interruptible: false
