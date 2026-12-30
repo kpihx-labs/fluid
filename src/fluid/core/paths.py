@@ -155,4 +155,9 @@ def load_root_env(override: bool = False) -> dict[str, str]:
 
 
 def expand_path(raw: str) -> Path:
+    if Path("/config-ext").is_dir():
+        for prefix in ("$HOME/.config/fluid", "${HOME}/.config/fluid", "~/.config/fluid"):
+            if raw == prefix or raw.startswith(prefix + "/"):
+                raw = "/config-ext" + raw[len(prefix) :]
+                break
     return Path(os.path.expandvars(os.path.expanduser(raw)))
