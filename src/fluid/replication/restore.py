@@ -163,7 +163,7 @@ def _extract_archive_to_volume(snap_dir: Path, filename: str, volume_name: str) 
             "tar -C /dst -xpf - && "
             "if [ \"$(stat -c '%u:%g' /dst)\" = \"0:0\" ]; then "
             "  own=$(find /dst -mindepth 1 -maxdepth 2 ! -uid 0 -exec stat -c '%u:%g' {} + 2>/dev/null | head -n 1); "
-            "  [ -n \"$own\" ] && chown \"$own\" /dst; "
+            "  [ -n \"$own\" ] && chown \"$own\" /dst || true; "
             "fi"
         ),
     ]

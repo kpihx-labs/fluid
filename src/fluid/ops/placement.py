@@ -851,7 +851,7 @@ def cmd_watch() -> int:
             continue
         cdir_raw = str(st.get("compose_dir") or "").replace("$FLUID_ROOT", str(ROOT))
         cfile = str(st.get("compose_file") or "compose.yaml")
-        if not cdir_raw or not (expand_path(cdir_raw) / cfile).is_file():
+        if cdir_raw and not (expand_path(cdir_raw) / cfile).is_file():
             continue
         if name in ("traefik", "adguard") and tailscale_ready() != 0:
             fluidlog.debug("watch skip %s start until tailscale is ready infra=%s", name, infra)
@@ -888,6 +888,15 @@ def cmd_watch() -> int:
             continue
         carriers = list(st.get("carriers") or [])
         if infra not in carriers:
+            continue
+        cdir_raw = str(st.get("compose_dir") or "").replace("$FLUID_ROOT", str(ROOT))
+        cfile = str(st.get("compose_file") or "compose.yaml")
+        if cdir_raw and not (expand_path(cdir_raw) / cfile).is_file():
+            fluidlog.debug(
+                "watch skip auto-adopt stack=%s infra=%s reason=missing_compose_file",
+                name,
+                infra,
+            )
             continue
         with _IN_FLIGHT_LOCK:
             if name in _IN_FLIGHT_ADOPTIONS:
