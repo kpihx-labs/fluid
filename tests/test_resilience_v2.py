@@ -181,11 +181,13 @@ def test_failback_waits_for_stability_and_aborts_on_snapshot_failure() -> None:
             mock.patch("fluid.ops.p2p.try_get_peer", return_value=({"status": "ok"}, "http://100.64.0.1:7676")),
             mock.patch("fluid.replication.snapshot.snapshot_push", return_value=0) as snap_ok,
             mock.patch.object(placement, "cmd_release", return_value=0) as rel_ok,
+            mock.patch.object(placement, "_trigger_remote_place", return_value=True) as handoff_ok,
             mock.patch("fluid.core.notify.send_event"),
         ):
             assert placement._reconcile_failback(infra="node-b", cfg=cfg, stacks=stacks, now=1250.0) == 0
             snap_ok.assert_called_once_with("postgres", force=True)
             rel_ok.assert_called_once_with("postgres")
+            handoff_ok.assert_called_once()
 
 
 def test_snapshot_defers_cleanly_when_peer_offline() -> None:

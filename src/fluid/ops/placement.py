@@ -1016,6 +1016,43 @@ def _save_failback_seen(path: Path, seen: dict[str, float]) -> None:
         pass
 
 
+def _trigger_remote_place(
+    infras: dict[str, Any],
+    cfg: dict[str, Any],
+    peer: str,
+    stack: str,
+    *,
+    from_peer: str,
+    timeout: float = 90.0,
+) -> bool:
+    """Ask higher-priority carrier to immediately adopt `stack` (restoring from `from_peer`)."""
+    from fluid.core.peer_url import peer_base_candidates
+
+    load_root_env()
+    token = os.environ.get("FLUID_DEPLOY_TOKEN", "").strip()
+    port = int((cfg.get("api") or {}).get("listen_port") or 7676)
+    bases = peer_base_candidates(infras, peer, port)
+    payload = json.dumps(
+        {"stack": stack, "force": True, "yes": True, "from_peer": from_peer, "sync": True}
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        headers["X-Fluid-Token"] = token
+    for base in bases:
+        req = urllib.request.Request(
+            f"{base}/api/v1/ops/place", data=payload, headers=headers, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status in (200, 202):
+                    return True
+        except Exception as exc:
+            fluidlog.debug("failback remote place %s on %s via %s failed: %s", stack, peer, base, exc)
+            continue
+    return False
+
+
 def _reconcile_failback(
     *,
     infra: str,
@@ -1051,6 +1088,7 @@ def _reconcile_failback(
 
     rc_total = 0
     seen_dirty = False
+    deferred_handoffs: list[tuple[str, str]] = []
     for name in ordered_names:
         if target_stack and name != target_stack:
             continue
@@ -1121,12 +1159,22 @@ def _reconcile_failback(
             seen_dirty = True
             if rel_rc != 0:
                 rc_total = 1
+            # Active handoff to primary (defer nextcloud until postgres is placed on primary)
+            if name == "nextcloud" and "postgres" in held:
+                deferred_handoffs.append((name, higher_peer))
+            else:
+                ok_remote = _trigger_remote_place(
+                    infras, cfg, higher_peer, name, from_peer=infra
+                )
+                fluidlog.notice(
+                    "failback handoff stack=%s target=%s ok=%s", name, higher_peer, ok_remote
+                )
             try:
                 from fluid.core import notify as fluid_notify
 
                 fluid_notify.send_event(
                     title=f"Failback: {name} → {higher_peer}",
-                    body=f"Final sync complete; released {name} on {infra} so primary {higher_peer} resumes ownership.",
+                    body=f"Final sync complete; handed off {name} from {infra} to primary {higher_peer}.",
                     severity="ok",
                     infra=infra,
                     op="failback",
@@ -1137,6 +1185,10 @@ def _reconcile_failback(
             fluidlog.warning("failback error stack=%s target=%s err=%s", name, higher_peer, exc)
             rc_total = 1
             continue
+
+    for name, higher_peer in deferred_handoffs:
+        ok_remote = _trigger_remote_place(infras, cfg, higher_peer, name, from_peer=infra)
+        fluidlog.notice("failback deferred handoff stack=%s target=%s ok=%s", name, higher_peer, ok_remote)
 
     if seen_dirty:
         _save_failback_seen(state_path, seen)

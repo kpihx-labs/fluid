@@ -21,6 +21,7 @@ from fluid.core.peer_url import (
     peer_base_candidates,
     peer_primary_base,
 )
+from fluid.ops.tailscale import check_failover_witness
 from fluid.ops.window import (
     closer_successors,
     decide_relay,
@@ -719,6 +720,22 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
         if len(carriers) <= 1:
             print(json.dumps({"action": "noop", "reason": "no_predecessor"}))
             return 0
+        # Never steal an unheld/released stack when a higher-priority carrier is online
+        if idx > 0:
+            for cand in carriers[:idx]:
+                rem, _ = try_get_peer(infra, cfg, cand, ["/health"], timeout=timeout)
+                if rem and rem.get("ok"):
+                    print(
+                        json.dumps(
+                            {
+                                "action": "wait",
+                                "holder": cand,
+                                "reason": "higher_priority_carrier_online",
+                                "k": k,
+                            }
+                        )
+                    )
+                    return 0
         holder = carriers[(idx - 1) % len(carriers)]
 
     if holder == args.identity:
@@ -789,18 +806,17 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
         return 0
 
     # Decentralized anti-split-brain witness (Tailscale presence + failover_grace_sec)
-    from fluid.ops.tailscale import check_failover_witness
-
-    grace_sec = float((cfg.get("sync") or {}).get("failover_grace_sec", 90))
-    witness = check_failover_witness(holder=holder, infras=infra, grace_sec=grace_sec)
-    if not witness.get("allow"):
+    grace_sec = float((cfg.get("sync") or {}).get("failover_grace_sec") or 90)
+    witness = check_failover_witness(holder, infra, grace_sec)
+    if not witness["allow"]:
         print(
             json.dumps(
                 {
                     "action": "wait",
                     "holder": holder,
-                    "reason": witness.get("reason", "witness_blocked"),
+                    "reason": witness["reason"],
                     "witness": witness,
+                    "k": k,
                 }
             )
         )
