@@ -1,0 +1,12 @@
+[Unit]
+Description=Timer: Fluid daily standby image pre-pull
+
+[Timer]
+OnBootSec=15min
+OnUnitInactiveSec=86400s
+AccuracySec=5min
+RandomizedDelaySec=1800s
+Unit=fluid-prepull.service
+
+[Install]
+WantedBy=timers.target

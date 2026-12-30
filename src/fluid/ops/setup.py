@@ -703,6 +703,22 @@ def apply_plan(
                 ),
             )
 
+    # --- prepull (standby image pre-warm) ---
+    act("install fluid-prepull.timer OnUnitInactiveSec=86400s OnBootSec=15min")
+    if not dry_run:
+        copy_service("fluid-prepull.service", trigger_interval_sec=86400)
+        write_unit(
+            "fluid-prepull.timer",
+            timer_body(
+                description="Timer: Fluid daily standby image pre-pull",
+                on_boot="15min",
+                on_active="86400s",
+                accuracy="5min",
+                unit="fluid-prepull.service",
+                randomized_delay="1800s",
+            ),
+        )
+
     if dry_run:
         act("DRY-RUN: no daemon-reload / enable / syncthing")
         return actions
@@ -715,7 +731,7 @@ def apply_plan(
     act(f"enable --now fluid-watch.service rc={r.returncode}")
     r = systemctl_user("restart", "fluid-watch.service")
     act(f"restart fluid-watch.service rc={r.returncode}")
-    for unit in ("fluid-continuous.timer",):
+    for unit in ("fluid-continuous.timer", "fluid-prepull.timer"):
         r = systemctl_user("enable", "--now", unit)
         act(f"enable --now {unit} rc={r.returncode}")
     for name in plan["snapshot_stacks"]:

@@ -157,7 +157,15 @@ def _extract_archive_to_volume(snap_dir: Path, filename: str, volume_name: str) 
     dst_cmd = [
         "docker", "run", "--rm", "-i", "--label", "fluid.helper=true",
         "-v", f"{volume_name}:/dst", img,
-        "sh", "-c", "find /dst -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -C /dst -xf -",
+        "sh", "-c",
+        (
+            "find /dst -mindepth 1 -maxdepth 1 -exec rm -rf {} + && "
+            "tar -C /dst -xpf - && "
+            "if [ \"$(stat -c '%u:%g' /dst)\" = \"0:0\" ]; then "
+            "  own=$(find /dst -mindepth 1 -maxdepth 2 ! -uid 0 -exec stat -c '%u:%g' {} + 2>/dev/null | head -n 1); "
+            "  [ -n \"$own\" ] && chown \"$own\" /dst; "
+            "fi"
+        ),
     ]
 
     p_read = None

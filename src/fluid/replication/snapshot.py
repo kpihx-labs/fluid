@@ -833,9 +833,12 @@ def _snapshot_push_locked(
         # Any exception or early exit before commit leaves zero .partial debris.
         if created_here and not committed:
             shutil.rmtree(partial_dir, ignore_errors=True)
-    # Rotate local snapshots (all-or-nothing per snapshot id).
-    snaps = sorted([p for p in stack_dir.iterdir() if p.is_dir() and not p.name.endswith(".partial")], reverse=True)
-    for old in snaps[keep:]:
+    # Rotate local snapshots (all-or-nothing per snapshot id; never prune the just-created final_dir).
+    snaps = sorted(
+        [p for p in stack_dir.iterdir() if p.is_dir() and not p.name.endswith(".partial") and p != final_dir],
+        reverse=True,
+    )
+    for old in snaps[max(0, keep - 1) :]:
         shutil.rmtree(old, ignore_errors=True)
 
     files = sorted(p for p in final_dir.iterdir() if p.is_file())

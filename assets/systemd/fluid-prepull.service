@@ -1,0 +1,18 @@
+[Unit]
+Description=Fluid standby image pre-pull (low priority)
+After=network-online.target
+StartLimitBurst=4
+StartLimitIntervalSec=300
+
+[Service]
+Type=oneshot
+Restart=on-failure
+RestartSec=5s
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+IOWeight=10
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=FLUID_ROOT=%h/Labs/KpihX-Labs/fluid
+EnvironmentFile=-%h/.config/fluid/identity.conf
+ExecStart=%h/.local/bin/fluid prepull
