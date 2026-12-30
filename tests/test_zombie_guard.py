@@ -324,7 +324,9 @@ def test_watch_keeps_manual_recovery_out_of_auto_adoption() -> None:
         ["watch-successor", "--service", "automatic", "--identity", carrier],
         capture=True,
     )
-    place.assert_called_once_with("automatic", force=True, yes=True, from_peer="")
+    place.assert_called_once_with(
+        "automatic", force=True, yes=True, from_peer="", skip_remote_release=True
+    )
 
 
 def test_watch_skips_zombie_stop_on_api_lookup_failure() -> None:

@@ -223,6 +223,7 @@ def cmd_place(
     force: bool = False,
     yes: bool = False,
     from_peer: str = "",
+    skip_remote_release: bool = False,
 ) -> int:
     if soft and force:
         print("place: --soft and --force are mutually exclusive", file=sys.stderr)
@@ -296,7 +297,7 @@ def cmd_place(
             return 1
         holder = ""
 
-    if holder and holder != infra:
+    if holder and holder != infra and not skip_remote_release:
         print(f"place: remote step-down on {holder} for {stack}")
         sd = _run_p2p(["remote-release", "--service", stack, "--peer", holder, "--identity", infra])
         if sd.returncode != 0:
@@ -831,9 +832,14 @@ def cmd_watch() -> int:
             placement=placement,
             is_carrier=(infra in carriers),
             compose_up=compose_is_up(name, running_projects),
+        ) or (
+            name == "adguard"
+            and placement == "replicated"
+            and infra in carriers
+            and not compose_is_up(name, running_projects)
         ):
-            if name == "traefik" and tailscale_ready() != 0:
-                fluidlog.debug("watch skip traefik start until tailscale is ready infra=%s", infra)
+            if name in ("traefik", "adguard") and tailscale_ready() != 0:
+                fluidlog.debug("watch skip %s start until tailscale is ready infra=%s", name, infra)
                 continue
             fluidlog.notice("watch ensure local edge stack=%s infra=%s", name, infra)
             compose_up(name)
@@ -886,7 +892,7 @@ def cmd_watch() -> int:
                     break
         if should_take:
             fluidlog.notice("watch auto-adopt stack=%s infra=%s from=%s", name, infra, take_from or "unknown")
-            cmd_place(name, force=True, yes=True, from_peer=take_from)
+            cmd_place(name, force=True, yes=True, from_peer=take_from, skip_remote_release=True)
 
     # 4. Safe automatic failback to higher-priority carrier once stable
     if str((cfg.get("sync") or {}).get("failback_mode") or "manual") == "auto":
@@ -898,13 +904,13 @@ def cmd_watch() -> int:
 
 
 def _failback_state_path(cfg: dict[str, Any]) -> Path:
-    run_dir = os.environ.get("FLUID_RUN_DIR")
-    if run_dir:
-        return Path(run_dir) / "failback_seen.json"
+    state_dir = os.environ.get("FLUID_STATE_DIR") or os.environ.get("FLUID_RUN_DIR")
+    if state_dir:
+        return Path(state_dir) / "failback_seen.json"
     snap_raw = os.environ.get("FLUID_SNAPSHOT_ROOT") or (cfg.get("snapshot") or {}).get("root")
     if snap_raw:
-        return expand_path(str(snap_raw)).parent / "run" / "failback_seen.json"
-    return Path.home() / ".local" / "share" / "fluid" / "run" / "failback_seen.json"
+        return expand_path(str(snap_raw)).parent / "state" / "failback_seen.json"
+    return Path.home() / ".local" / "share" / "fluid" / "state" / "failback_seen.json"
 
 
 def _load_failback_seen(path: Path) -> dict[str, float]:

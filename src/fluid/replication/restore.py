@@ -38,8 +38,8 @@ def _snapshot_root(cfg: dict[str, Any] | None = None) -> Path | None:
 
 
 def _applied_marker_path(snap_root: Path, stack: str) -> Path:
-    run_dir = Path(os.environ.get("FLUID_RUN_DIR") or (snap_root.parent / "run"))
-    return run_dir / "applied" / f"{stack}.id"
+    state_dir = Path(os.environ.get("FLUID_STATE_DIR") or (snap_root.parent / "state"))
+    return state_dir / "applied" / f"{stack}.id"
 
 
 def _read_manifest(snap_dir: Path) -> dict[str, Any] | None:
