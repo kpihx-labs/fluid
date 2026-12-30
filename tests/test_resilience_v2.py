@@ -186,3 +186,52 @@ def test_failback_waits_for_stability_and_aborts_on_snapshot_failure() -> None:
             assert placement._reconcile_failback(infra="node-b", cfg=cfg, stacks=stacks, now=1250.0) == 0
             snap_ok.assert_called_once_with("postgres", force=True)
             rel_ok.assert_called_once_with("postgres")
+
+
+def test_snapshot_defers_cleanly_when_peer_offline() -> None:
+    from fluid.replication import snapshot
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        mp = root / "vol"
+        mp.mkdir()
+        (mp / "a.txt").write_text("hello", encoding="utf-8")
+
+        def fake_tar(vol: str, dest: Path, **_kw):
+            dest.write_bytes(b"zst-data")
+            return True
+
+        notify = mock.Mock()
+        upload = mock.Mock()
+        ts_offline = {
+            "BackendState": "Running",
+            "Self": {"Online": True},
+            "Peer": {"p1": {"TailscaleIPs": ["100.64.0.2"], "Online": False}},
+        }
+        with (
+            mock.patch.object(snapshot, "load_root_env"),
+            mock.patch.object(snapshot, "stack_meta", return_value={
+                "placement": "single-writer",
+                "carriers": ["node-a", "node-b"],
+                "replication": {"mode": "snapshot", "interval_sec": 300, "keep": 2},
+            }),
+            mock.patch.object(snapshot, "load_fluid_config", return_value={
+                "snapshot": {"root": str(root / "snaps"), "interval_sec": 300, "keep": 2},
+                "sync": {"successor_window_k": 1},
+            }),
+            mock.patch.object(snapshot, "load_infras", return_value=INFRAS),
+            mock.patch.object(snapshot, "current_infra", return_value="node-a"),
+            mock.patch.object(snapshot, "compose_is_up", return_value=True),
+            mock.patch.object(snapshot, "api_token", return_value="tok-test"),
+            mock.patch.object(snapshot, "_discover_volumes", return_value=["vol-a"]),
+            mock.patch.object(snapshot, "_volume_mountpoint", return_value=mp),
+            mock.patch.object(snapshot, "_tar_volume", side_effect=fake_tar),
+            mock.patch.object(snapshot, "_upload_file", upload),
+            mock.patch.object(snapshot, "_notify", notify),
+            mock.patch("fluid.ops.tailscale.tailscale_status", return_value=ts_offline),
+        ):
+            rc = snapshot.snapshot_push("alpha")
+        assert rc == 0
+        upload.assert_not_called()
+        notify.assert_not_called()
+        assert not (root / "snaps" / "alpha" / "node-a" / snapshot._FINGERPRINT_FILE).exists()

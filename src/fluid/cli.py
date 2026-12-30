@@ -25,6 +25,7 @@ Groups:
   place hold <stack>     Acquire lease without running docker compose
   release <stack|all>    Stop stack(s) locally and release lease(s)
   failback [stack]       Sync and return held stack(s) to higher-priority primary carrier
+  prepull [stack]        Pre-pull Docker images for standby stacks on this carrier
   watch [--daemon]       Zombie sweep + edge ensure + auto-adopt scan (--daemon: resident loop)
   auto [on|off|status]   Toggle or inspect auto-failover
   deploy [stack]         Trigger remote/local deploy via Fluid API
@@ -152,6 +153,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if group == "failback":
         return placement.cmd_failback(rest[0] if rest else "")
+
+    if group == "prepull":
+        return placement.cmd_prepull(rest[0] if rest else "")
 
     if group == "watch":
         unknown = [tok for tok in rest if tok != "--daemon"]

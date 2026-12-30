@@ -143,3 +143,20 @@ def is_peer_online(
         return False
     peer = _match_peer(peer_name, infras, data.get("Peer") or {})
     return bool(peer and peer.get("Online") is True)
+
+
+def is_peer_known_offline(
+    peer_name: str,
+    infras: dict[str, Any],
+    status_data: dict[str, Any] | None = None,
+) -> bool:
+    """True ONLY when Tailscale is running, self is online, AND `peer_name` is matched with Online=False."""
+    data = status_data if status_data is not None else tailscale_status()
+    if not data:
+        return False
+    if str(data.get("BackendState") or "") != "Running":
+        return False
+    if (data.get("Self") or {}).get("Online") is not True:
+        return False
+    peer = _match_peer(peer_name, infras, data.get("Peer") or {})
+    return bool(peer is not None and peer.get("Online") is False)

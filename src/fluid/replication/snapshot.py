@@ -840,8 +840,22 @@ def _snapshot_push_locked(
 
     files = sorted(p for p in final_dir.iterdir() if p.is_file())
     failed_peers: list[str] = []
+    deferred_peers: list[str] = []
+    delivered_peers: list[str] = []
     last_payload: dict[str, Any] = {}
+
+    from fluid.ops.tailscale import is_peer_known_offline, tailscale_status
+
+    ts_data = tailscale_status()
     for peer in dests:
+        if ts_data is not None and is_peer_known_offline(peer, infras, status_data=ts_data):
+            deferred_peers.append(peer)
+            fluidlog.info(
+                "snapshot upload deferred stack=%s peer=%s reason=peer_offline",
+                stack,
+                peer,
+            )
+            continue
         delivered = False
         errors: list[str] = []
         for host, port in _peer_api_bases(infras, cfg, peer):
@@ -862,6 +876,7 @@ def _snapshot_push_locked(
                     file_errors.append(f"{path.name}: {detail}")
             if not file_errors:
                 delivered = True
+                delivered_peers.append(peer)
                 fluidlog.info("snapshot uploaded stack=%s peer=%s via=%s:%s files=%s", stack, peer, host, port, len(files))
                 break
             first_detail = file_errors[0]
@@ -884,13 +899,22 @@ def _snapshot_push_locked(
         )
         return 1
 
+    if deferred_peers and not delivered_peers:
+        # Local snapshot kept; do NOT persist fingerprint so push happens once peer returns online.
+        fluidlog.info(
+            "snapshot kept locally stack=%s deferred=%s reason=peers_offline",
+            stack,
+            ",".join(deferred_peers),
+        )
+        return 0
+
     restic = last_payload.get("restic") or {}
     body = (
-        f"{identity} → {', '.join(dests)} · {len(files)} file(s) · "
+        f"{identity} → {', '.join(delivered_peers or dests)} · {len(files)} file(s) · "
         f"restic={restic.get('status', 'n/a')} · keep={keep}"
     )
-    if fingerprint is not None:
+    if fingerprint is not None and not deferred_peers:
         _save_last_fingerprint(stack_dir, fingerprint)
     _notify(f"Snapshot pushed: {stack}", body, "ok", identity, "snapshot.push")
-    fluidlog.info("snapshot ok stack=%s dests=%s", stack, ",".join(dests))
+    fluidlog.info("snapshot ok stack=%s dests=%s", stack, ",".join(delivered_peers or dests))
     return 0

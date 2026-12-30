@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -847,7 +848,7 @@ def cmd_watch() -> int:
     if not health.get("auto_enabled"):
         return 0
 
-    # 3. Auto-adopt orphaned single-writer stacks in K-window (respecting stack_order)
+    # 3. Auto-adopt orphaned single-writer stacks in K-window (2-wave, cache-aware, non-blocking)
     auto_adopt = bool((cfg.get("sync") or {}).get("auto_adopt", True))
     if not auto_adopt:
         return 0
@@ -855,6 +856,8 @@ def cmd_watch() -> int:
     for n in stacks:
         if n not in ordered_names:
             ordered_names.append(n)
+
+    candidates: list[tuple[str, str]] = []
     for name in ordered_names:
         st = stacks[name]
         if name == "fluid" or str(st.get("placement") or "single-writer") != "single-writer":
@@ -864,6 +867,9 @@ def cmd_watch() -> int:
         carriers = list(st.get("carriers") or [])
         if infra not in carriers:
             continue
+        with _IN_FLIGHT_LOCK:
+            if name in _IN_FLIGHT_ADOPTIONS:
+                continue
         r = _run_p2p(["watch-successor", "--service", name, "--identity", infra], capture=True)
         if r.returncode != 0:
             fluidlog.warning(
@@ -891,8 +897,54 @@ def cmd_watch() -> int:
                     should_take = True
                     break
         if should_take:
-            fluidlog.notice("watch auto-adopt stack=%s infra=%s from=%s", name, infra, take_from or "unknown")
-            cmd_place(name, force=True, yes=True, from_peer=take_from, skip_remote_release=True)
+            candidates.append((name, take_from))
+
+    if candidates:
+        # Wave 1: foundational data tiers (postgres, mongo) first so dependent stacks succeed
+        wave1 = [(n, fp) for n, fp in candidates if n in _FOUNDATION_STACKS]
+        wave2 = [(n, fp) for n, fp in candidates if n not in _FOUNDATION_STACKS]
+
+        if len(wave1) == 1:
+            n, fp = wave1[0]
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT_ADOPTIONS.add(n)
+            _adopt_one_stack(n, infra, fp)
+        elif len(wave1) > 1:
+            for n, _ in wave1:
+                with _IN_FLIGHT_LOCK:
+                    _IN_FLIGHT_ADOPTIONS.add(n)
+            with ThreadPoolExecutor(max_workers=min(2, len(wave1))) as pool:
+                list(pool.map(lambda item: _adopt_one_stack(item[0], infra, item[1]), wave1))
+
+        if wave2:
+            cached = _local_docker_images()
+            # Shortest-Job-First: cached-image stacks first, slow-pull stacks in non-blocking bg threads
+            fast_wave2 = [(n, fp) for n, fp in wave2 if _missing_compose_images(stacks[n], cached) == 0]
+            slow_wave2 = [(n, fp) for n, fp in wave2 if _missing_compose_images(stacks[n], cached) > 0]
+
+            # Dispatch slow-pull stacks asynchronously so they NEVER block cached stacks
+            for n, fp in slow_wave2:
+                with _IN_FLIGHT_LOCK:
+                    _IN_FLIGHT_ADOPTIONS.add(n)
+                t = threading.Thread(
+                    target=_adopt_one_stack,
+                    args=(n, infra, fp),
+                    name=f"fluid-adopt-{n}",
+                    daemon=True,
+                )
+                t.start()
+
+            if len(fast_wave2) == 1:
+                n, fp = fast_wave2[0]
+                with _IN_FLIGHT_LOCK:
+                    _IN_FLIGHT_ADOPTIONS.add(n)
+                _adopt_one_stack(n, infra, fp)
+            elif len(fast_wave2) > 1:
+                for n, _ in fast_wave2:
+                    with _IN_FLIGHT_LOCK:
+                        _IN_FLIGHT_ADOPTIONS.add(n)
+                with ThreadPoolExecutor(max_workers=min(3, len(fast_wave2))) as pool:
+                    list(pool.map(lambda item: _adopt_one_stack(item[0], infra, item[1]), fast_wave2))
 
     # 4. Safe automatic failback to higher-priority carrier once stable
     if str((cfg.get("sync") or {}).get("failback_mode") or "manual") == "auto":
@@ -1059,6 +1111,101 @@ def cmd_failback(stack: str = "") -> int:
     cfg = load_fluid_config()
     stacks = load_all_stacks().get("stacks") or {}
     return _reconcile_failback(infra=infra, cfg=cfg, stacks=stacks, target_stack=stack, manual=True)
+
+
+_IN_FLIGHT_LOCK = threading.Lock()
+_IN_FLIGHT_ADOPTIONS: set[str] = set()
+_FOUNDATION_STACKS = frozenset({"postgres", "mongo"})
+_ADOPT_IMAGE_LINE_RE = re.compile(r"^\s*image\s*:\s*['\"]?([^'\"\s#]+)['\"]?")
+
+
+def _local_docker_images() -> set[str]:
+    """Return cached local Docker image refs (repo:tag) in one fast call."""
+    try:
+        r = subprocess.run(
+            ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if r.returncode != 0:
+            return set()
+        return {ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()}
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+
+
+def _missing_compose_images(st: dict[str, Any], cached_images: set[str]) -> int:
+    """Count images referenced by a stack's compose file that are not cached locally."""
+    if not cached_images:
+        return 0
+    cdir = str(st.get("compose_dir") or "").replace("$FLUID_ROOT", str(ROOT))
+    cfile = str(st.get("compose_file") or "compose.yaml")
+    if not cdir:
+        return 0
+    p = expand_path(cdir) / cfile
+    if not p.is_file():
+        return 0
+    missing = 0
+    try:
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = _ADOPT_IMAGE_LINE_RE.match(line)
+            if not m:
+                continue
+            ref = m.group(1)
+            if "${" in ref:
+                continue
+            norm = ref if ":" in ref.rsplit("/", 1)[-1] else f"{ref}:latest"
+            if ref not in cached_images and norm not in cached_images:
+                missing += 1
+    except OSError:
+        return 0
+    return missing
+
+
+def _adopt_one_stack(name: str, infra: str, take_from: str) -> None:
+    try:
+        fluidlog.notice("watch auto-adopt stack=%s infra=%s from=%s", name, infra, take_from or "unknown")
+        cmd_place(name, force=True, yes=True, from_peer=take_from, skip_remote_release=True)
+    except Exception as exc:  # noqa: BLE001 — isolate per-stack adoption failure
+        fluidlog.warning("watch auto-adopt error stack=%s infra=%s err=%s", name, infra, exc)
+    finally:
+        with _IN_FLIGHT_LOCK:
+            _IN_FLIGHT_ADOPTIONS.discard(name)
+
+
+def cmd_prepull(target: str = "") -> int:
+    """Pre-pull Docker images for standby stacks (where infra is carrier, not yet running)."""
+    infra = current_infra()
+    stacks = load_all_stacks().get("stacks") or {}
+    running = running_compose_projects()
+    rc = 0
+    for name in stack_order():
+        if target and name != target:
+            continue
+        st = stacks.get(name) or {}
+        carriers = list(st.get("carriers") or [])
+        if infra not in carriers or name == "fluid":
+            continue
+        if compose_is_up(name, running):
+            continue
+        cdir_raw = str(st.get("compose_dir") or "").replace("$FLUID_ROOT", str(ROOT))
+        cfile = str(st.get("compose_file") or "compose.yaml")
+        if not cdir_raw:
+            continue
+        cdir = expand_path(cdir_raw)
+        if not (cdir / cfile).is_file():
+            continue
+        fluidlog.step("prepull stack=%s infra=%s", name, infra)
+        r = subprocess.run(
+            ["docker", "compose", "-f", cfile, "pull", "--ignore-pull-failures", "--quiet"],
+            cwd=str(cdir),
+            check=False,
+        )
+        if r.returncode != 0:
+            rc = 1
+    return rc
 
 
 WATCH_DAEMON_FALLBACK_SEC = 15.0
