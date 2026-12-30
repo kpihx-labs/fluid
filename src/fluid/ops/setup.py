@@ -434,6 +434,36 @@ def prune_stale_snapshot_units(
     return sorted(set(stale_timers) | set(stale_services))
 
 
+def reconcile_snapshot_units(wanted: Iterable[str]) -> tuple[list[str], list[str]]:
+    """Bidirectional reconciliation for fluid-snapshot@* timers: prune stale AND enable missing.
+
+    Ensures stateful external stacks registered via CI/CD automatically receive their
+    periodic snapshot timer without requiring a manual `fluid setup install`.
+    """
+    wanted_list = sorted(set(wanted))
+    pruned = prune_stale_snapshot_units(wanted_list)
+    if not user_systemd_ok():
+        return pruned, []
+    if not (UNIT_DIR / "fluid-snapshot@.timer").is_file() or not (UNIT_DIR / "fluid-snapshot@.service").is_file():
+        return pruned, []
+
+    listed = systemctl_user("list-unit-files", "fluid-snapshot@*.timer", "--no-legend").stdout
+    active = systemctl_user("list-timers", "fluid-snapshot@*.timer", "--all", "--no-legend").stdout
+    present = snapshot_instances(listed, active, suffix="timer")
+    added: list[str] = []
+    for name in wanted_list:
+        if name in present:
+            continue
+        unit = f"fluid-snapshot@{name}.timer"
+        r = systemctl_user("enable", "--now", unit)
+        if r.returncode == 0:
+            _log("info", f"auto-enabled {unit}")
+            added.append(name)
+        else:
+            _log("warning", f"auto-enable {unit} failed rc={r.returncode}")
+    return pruned, added
+
+
 _SYSTEMD_TIMESPAN_PART = re.compile(
     r"(\d+(?:\.\d+)?)\s*"
     r"(?:us|µs|ms|s|sec|min|m|h|hr|d|day|days|w|week|weeks|month|months|y|year|years)",

@@ -255,7 +255,10 @@ class FluidState:
         env = os.environ.get("FLUID_AUTO_ADOPT")
         if env is not None and env != "":
             return env.strip().lower() in ("1", "true", "yes", "on")
-        return bool(self.sync_cfg().get("auto_adopt", False))
+        sync = self.sync_cfg()
+        if "auto_adopt" in sync:
+            return bool(sync["auto_adopt"])
+        return self.auto_enabled()
 
     def leases_view(self) -> dict[str, Any]:
         with self.lock:

@@ -226,7 +226,7 @@ class TestExternalStacksSync(unittest.TestCase):
         text = (ROOT / "assets" / "ci-templates" / "docker-compose.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn('CI_RUNNER_TAG: ""', text)
+        self.assertIn('FLUID_RUNNER_TAG: "fluid"', text)
         self.assertIn('FLUID_CARRIERS: ""', text)
         self.assertNotIn('CI_RUNNER_TAG: "node-a"', text)
         self.assertNotIn('FLUID_CARRIERS: "node-a,node-b"', text)

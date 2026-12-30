@@ -4,7 +4,7 @@
   // GitLab runner token is NOT stored in Fluid — create via GitLab UI then register on host.
   // Empty FLUID_DEPLOY_TOKEN → mutation auth disabled (unsecured + warning).
   // Identity: assets/infras.json + Tailscale auto-detect (not .env).
-  // Override auto-adoption at runtime: `fluid auto off|on`.
+  // Override auto-adoption at runtime: `fluid config auto off|on`.
   "version": 1,
   "api": {
     "listen_host": "0.0.0.0",
@@ -13,10 +13,9 @@
     "pull_confirm_timeout_sec": 2.0
   },
   "sync": {
-    // When false: no orphan auto-take / remote deploy — manual CLI only.
+    // Master switch for automatic failover, orphan adoption, and remote deploy (default true).
+    // Per-stack opt-out only via `auto_adopt: false` when explicitly required.
     "auto_enabled": true,
-    // When true: fluid_watch adopts orphans (watch→take → place --force --yes + epoch++)
-    "auto_adopt": true,
     "heartbeat_sec": 15,
     "ttl_sec": 45,
     "orphan_pull_confirm": true,

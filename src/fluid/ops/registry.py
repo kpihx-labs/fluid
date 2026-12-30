@@ -17,6 +17,7 @@ from typing import Any, Callable
 from fluid.core import notify as fluid_notify
 from fluid.core.compose import tailscale_ready
 from fluid.ops import placement
+from fluid.replication.bundle import cmd_bundle_sync
 from fluid.replication.snapshot import snapshot_push
 
 OpHandler = Callable[[dict[str, Any]], dict[str, Any]]
@@ -235,6 +236,22 @@ def _op_backup(params: dict[str, Any]) -> dict[str, Any]:
     return _capture_rc(lambda: placement.cmd_backup(target, extra))
 
 
+def _op_failback(params: dict[str, Any]) -> dict[str, Any]:
+    stack = str(params.get("stack") or "").strip()
+    return _capture_rc(lambda: placement.cmd_failback(stack), hitl_yes=True)
+
+
+def _op_bundle_sync(params: dict[str, Any]) -> dict[str, Any]:
+    stack = str(params.get("stack") or "").strip()
+    force = bool(params.get("force", False))
+    return _capture_rc(lambda: cmd_bundle_sync(stack, force=force))
+
+
+def _op_prepull(params: dict[str, Any]) -> dict[str, Any]:
+    stack = str(params.get("stack") or "").strip()
+    return _capture_rc(lambda: placement.cmd_prepull(stack))
+
+
 def _op_notify_test(params: dict[str, Any]) -> dict[str, Any]:
     title = str(params.get("title") or "Fluid Notification Test").strip()
     body = str(params.get("body") or "Test message from Fluid control plane.").strip()
@@ -255,9 +272,9 @@ OPERATIONS: dict[str, OperationSpec] = {
     for op in (
         OperationSpec(
             name="ready",
-            group="ready",
+            group="status",
             summary="Check Tailscale connectivity",
-            cli_usage="fluid ready",
+            cli_usage="fluid status ready",
             mutating=False,
             danger="safe",
             kind="sync",
@@ -266,8 +283,8 @@ OPERATIONS: dict[str, OperationSpec] = {
         OperationSpec(
             name="status",
             group="status",
-            summary="Inspect local API, peers, leases, auto mode, or stack status",
-            cli_usage="fluid status [overview|peers|leases|auto|all|<stack>]",
+            summary="Inspect local API, peers, leases, or stack status",
+            cli_usage="fluid status [overview|peers|leases|all|<stack>]",
             mutating=False,
             danger="safe",
             kind="sync",
@@ -276,9 +293,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="where",
-            group="where",
+            group="status",
             summary="Show active lease holder for a stack",
-            cli_usage="fluid where <stack>",
+            cli_usage="fluid status where <stack>",
             mutating=False,
             danger="safe",
             kind="sync",
@@ -341,9 +358,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="release",
-            group="release",
+            group="place",
             summary="Stop a stack locally and release its lease",
-            cli_usage="fluid release <stack>",
+            cli_usage="fluid place release <stack>",
             mutating=True,
             danger="destructive",
             kind="job",
@@ -352,13 +369,24 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="release.all",
-            group="release",
+            group="place",
             summary="Stop all local stacks and release all leases",
-            cli_usage="fluid release all",
+            cli_usage="fluid place release all",
             mutating=True,
             danger="destructive",
             kind="job",
             handler=_op_release_all,
+        ),
+        OperationSpec(
+            name="place.failback",
+            group="place",
+            summary="Sync and return held stack(s) to a higher-priority primary carrier",
+            cli_usage="fluid place failback [stack]",
+            mutating=True,
+            danger="confirm",
+            kind="job",
+            params={"stack": {"type": "string", "default": ""}},
+            handler=_op_failback,
         ),
         OperationSpec(
             name="move",
@@ -388,9 +416,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="auto",
-            group="auto",
+            group="config",
             summary="Toggle or inspect auto-failover (on|off|status)",
-            cli_usage="fluid auto [on|off|status]",
+            cli_usage="fluid config auto [on|off|status]",
             mutating=True,
             danger="confirm",
             kind="sync",
@@ -424,9 +452,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="ci",
-            group="ci",
+            group="config",
             summary="Validate, list, or render external CI contracts",
-            cli_usage="fluid ci [validate|list|render]",
+            cli_usage="fluid config ci [validate|list|render]",
             mutating=False,
             danger="safe",
             kind="sync",
@@ -438,9 +466,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="reload",
-            group="reload",
+            group="config",
             summary="Trigger mesh configuration reload",
-            cli_usage="fluid reload",
+            cli_usage="fluid config reload",
             mutating=True,
             danger="safe",
             kind="sync",
@@ -448,9 +476,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="snapshot",
-            group="snapshot",
+            group="sync",
             summary="Snapshot volumes and stream to K successors over HTTP (+Restic)",
-            cli_usage="fluid snapshot <stack> [--dry-run] [--force|-f]",
+            cli_usage="fluid sync snapshot <stack> [--dry-run] [--force|-f]",
             mutating=True,
             danger="confirm",
             kind="job",
@@ -463,9 +491,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="continuous",
-            group="continuous",
+            group="sync",
             summary="Manage Syncthing continuous replication (status|apply|list|render)",
-            cli_usage="fluid continuous [status|apply|list|render]",
+            cli_usage="fluid sync continuous [status|apply|list|render]",
             mutating=True,
             danger="confirm",
             kind="job",
@@ -474,6 +502,31 @@ OPERATIONS: dict[str, OperationSpec] = {
                 "args": {"type": "array", "default": []},
             },
             handler=_op_continuous,
+        ),
+        OperationSpec(
+            name="sync.bundle",
+            group="sync",
+            summary="Push/pull external app bundles to/from K successors (SHA-256)",
+            cli_usage="fluid sync bundle [stack] [--force|-f]",
+            mutating=True,
+            danger="safe",
+            kind="job",
+            params={
+                "stack": {"type": "string", "default": ""},
+                "force": {"type": "boolean", "default": False},
+            },
+            handler=_op_bundle_sync,
+        ),
+        OperationSpec(
+            name="sync.prepull",
+            group="sync",
+            summary="Pre-pull Docker images for standby stacks on this carrier",
+            cli_usage="fluid sync prepull [stack]",
+            mutating=True,
+            danger="safe",
+            kind="job",
+            params={"stack": {"type": "string", "default": ""}},
+            handler=_op_prepull,
         ),
         OperationSpec(
             name="backup",
@@ -491,9 +544,9 @@ OPERATIONS: dict[str, OperationSpec] = {
         ),
         OperationSpec(
             name="notify.test",
-            group="notify",
+            group="config",
             summary="Send a test notification via the centralized Telegram notifier",
-            cli_usage="fluid notify test [message]",
+            cli_usage="fluid config notify test [message]",
             mutating=True,
             danger="safe",
             kind="sync",
@@ -508,21 +561,14 @@ OPERATIONS: dict[str, OperationSpec] = {
 }
 
 CLI_GROUPS: tuple[str, ...] = (
-    "ready",
     "status",
-    "where",
     "place",
-    "release",
-    "watch",
-    "auto",
-    "deploy",
-    "setup",
-    "ci",
-    "reload",
-    "snapshot",
-    "continuous",
+    "sync",
     "backup",
-    "notify",
+    "watch",
+    "config",
+    "setup",
+    "deploy",
 )
 
 

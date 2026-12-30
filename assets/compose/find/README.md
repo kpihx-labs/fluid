@@ -284,9 +284,7 @@ Configuration details enforced by the stack:
   `myresolver`, `find-headers` and `find-ratelimit` (60 avg / 30 burst).
 - `find-fmd` and `find-fmdn-bridge` are on `proxy` with `traefik.enable=false`; no host ports are
   published.
-- Find is `single-writer` with `auto_adopt: false`: a standby never starts with an empty or
-  out-of-date database after a lease expires. Use `fluid place --force --yes find` only after
-  fencing the previous holder (§11).
+- Find is `single-writer` (auto-adopted on failover via latest verified SQLite snapshot).
 
 ### 3.5 Admin login and enrollment
 
@@ -706,15 +704,13 @@ will fail to reconnect after a browser reload.
 
 ### 10.2 Failover and carrier move
 
-Find is `single-writer` with `auto_adopt: false`. Never start a second writer and never place on a
-standby with an empty or out-of-date database.
+Find is `single-writer` (auto-adopted on failover from its latest verified SQLite snapshot,
+and automatically failed back once the primary returns stable). For a planned manual move:
 
-1. **Quiesce** device traffic (stop collectors and external forwarders) before a planned move.
-2. On the current holder, capture and verify a final `fluid snapshot find`.
-3. Release the current holder through Fluid (`fluid release find`), confirming the lease is cleared.
-4. On the target, place Find through Fluid (`fluid place find` / `fluid place --force --yes find`
-   only after confirming the old holder is fenced). Verify `/ready`, the admin login, and the latest
-   expected report before resuming collectors.
+1. **Quiesce** device traffic (stop collectors and external forwarders) if needed.
+2. On the current holder, capture and verify a final `fluid sync snapshot find`.
+3. Release the current holder through Fluid (`fluid place release find`), confirming the lease is cleared.
+4. On the target, place Find through Fluid (`fluid place find`). Verify `/ready`, the admin login, and the latest expected report.
 
 ### 10.3 Restore from snapshot or encrypted backup
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Fluid continuous Syncthing reconcile (fluid continuous apply)
+Description=Fluid continuous Syncthing reconcile (fluid sync continuous apply)
 After=network-online.target
 StartLimitBurst=3
 StartLimitIntervalSec=300
@@ -8,6 +8,6 @@ StartLimitIntervalSec=300
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=FLUID_ROOT=%h/Labs/KpihX-Labs/fluid
-ExecStart=%h/.local/bin/fluid continuous apply
+ExecStart=%h/.local/bin/fluid sync continuous apply
 Restart=on-failure
 RestartSec=5s

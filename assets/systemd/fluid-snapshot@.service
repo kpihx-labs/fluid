@@ -8,7 +8,7 @@ StartLimitIntervalSec=300
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=FLUID_ROOT=%h/Labs/KpihX-Labs/fluid
-ExecStart=%h/.local/bin/fluid snapshot %i
+ExecStart=%h/.local/bin/fluid sync snapshot %i
 Restart=on-failure
 RestartSec=5s
 Nice=19

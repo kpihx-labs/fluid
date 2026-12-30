@@ -73,12 +73,12 @@ Rules:
    `FLUID_FORCE_UNSAFE=1`. Pull probes **all** carriers.
 5. Peers **outside** the holder’s K window never auto-take (use `place` / `place --force`).
 
-### Auto-adopt (opt-in)
+### Auto-adopt (default `true`)
 
-`sync.auto_adopt` default **`false`**. When **`true`** (and `auto_enabled`):
-`fluid watch` runs `watch-successor`; on `"action":"take"` the local peer
-(the first eligible living carrier in the K-window decision) calls `fluid_place --soft`
-with epoch++. Keep **false** until fencing + token are trusted in the fleet.
+Controlled globally by `sync.auto_enabled` (default **`true`**). `fluid watch` runs
+`watch-successor`; on `"action":"take"` (after Tailscale offline witness grace), the
+first eligible living carrier in the K-window runs `fluid place --force --yes` with
+`epoch++`. Per-stack `auto_adopt: false` is strictly an explicit opt-out.
 
 ### API auth (doctrine)
 

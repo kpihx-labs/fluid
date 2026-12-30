@@ -156,9 +156,16 @@ compose stopped here — no exception, no waiting for manual `release --force`.
 - Holder heartbeats to the next **K** peers; first living in window may relay.
 - **Fencing:** acquire via `GET /leases/{stack}` then hold with `epoch > server`;
   soft-reject + grace step-down on stale self; **409** on foreign hostile hold.
-- **`sync.auto_adopt`** — when true, `watch` → transactional `place --force --yes` on take.
+- **`sync.auto_enabled`** (default `true`) — master switch for automatic orphan adoption (`watch` → transactional `place --force --yes` on take) and failback. Per-stack `auto_adopt: false` is strictly an explicit opt-out.
 - **`FLUID_DEPLOY_TOKEN`** in `assets/.env` only (never `fluid.jsonc`). When set: required on all mutations via `X-Fluid-Token`. When absent/empty: auth **disabled**, comms unsecured (warning logged).
-- Replication: `snapshot` | `native` | `continuous` (Syncthing sendonly→receiveonly).
+- **2-axis architecture & stateless-first doctrine (GRAVÉ):**
+  - `placement: "replicated"` is reserved for the **infra mesh layer** (`fluid`, `traefik`, `cloudflared`, `adguard`, `watchtower`).
+  - `placement: "single-writer"` is used for **all application workloads** (0 RAM/CPU on standby carriers).
+  - `replication.mode`: `none` (stateless — 0 snapshot timer, 0 I/O; bundle + image pre-pull only) | `snapshot` (stateful periodic 5-min push, timers auto-reconciled by `watch`) | `continuous` (Syncthing) | `native` (replicated mesh).
+  - **Stateless-first app rule:** new external apps MUST use shared Fluid DBs (`postgres` / `mongo`) instead of local volumes so they stay stateless (`none` auto-inferred by CI template). Local volumes are reserved for unavoidable session/file state (`wa_session`, etc.).
+  - **Minimal-override / zero-redundancy rule (GRAVÉ):** NEVER redeclare a parameter or option in `stacks.jsonc`, `fluid.jsonc`, or `.gitlab-ci.yml` when it equals the default (e.g. omit `interval_sec`/`keep` when matching `fluid.jsonc`, omit `FLUID_PLACEMENT`/`FLUID_REPLICATION_MODE`/`CI_RUNNER_TAG` in app CI files).
+  - **8-group orthogonal CLI rule (GRAVÉ):** `status` · `place` (`adopt`/`hold`/`release`/`failback`) · `sync` (`snapshot`/`continuous`/`bundle`/`prepull`) · `backup` · `watch` · `config` (`auto`/`reload`/`ci`/`notify`) · `setup` · `deploy`. NEVER bolt on ad-hoc top-level commands; every operation MUST live in `ops/registry.py` with 100% CLI ↔ `/api/v1/ops/*` parity (`tests/test_parity.py`).
+  - **Zero `CI_RUNNER_TAG` rule:** fleet GitLab runners share the `fluid` tag; `deploy` probes `FLUID_CARRIERS` in priority order and deploys via Fluid HTTP API to the first online carrier.
   `continuous apply` idempotently ensures `.stfolder` markers in every `data_path`
   (direct host write → declared container → generic helper container running as
   the directory's uid/gid from `FLUID_MARKER_HELPER_IMAGE`) and generates/persists
@@ -177,10 +184,9 @@ Proof scenarios: `docs/scenario-proof.md`.
 | Knob | Default |
 |------|---------|
 | `sync.successor_window_k` | `1` |
-| `sync.auto_adopt` | (see `assets/fluid.jsonc`) |
+| `sync.auto_enabled` | `true` (per-stack `auto_adopt: false` opt-out only) |
 | `sync.heartbeat_sec` | `15` |
 | `sync.ttl_sec` | `45` |
-| `sync.auto_enabled` | `true` |
 | `snapshot.interval_sec` / `keep` | `300` / `2` |
 | `backup.keep` | `2` |
 | `continuous.resync_interval_sec` | (see `assets/fluid.jsonc`) |
@@ -203,7 +209,7 @@ timer 3600 s, `backup` 86400 s.
 | `src/fluid/cli.py` | Canonical `fluid` CLI entry |
 | `src/fluid/core/` | `compose.py`, `logging.py`, `paths.py`, `peer_url.py`, `notify.py`, `db_provision.py` |
 | `src/fluid/api/` | `app.py`, `v1.py`, `metrics.py` — unified `/api/v1` API + metrics; Docker build copies into the fluid image |
-| `src/fluid/replication/` | `snapshot.py`, `continuous.py`, `sqlite_archive.py` |
+| `src/fluid/replication/` | `snapshot.py`, `continuous.py`, `bundle.py`, `restore.py`, `sqlite_archive.py` |
 | `src/fluid/backup/` | `backup.py` |
 | `src/fluid/ops/` | `placement.py`, `zombie_guard.py`, `edge_resilience.py`, `p2p.py`, `setup.py`, `syncthing.py`, `window.py`, `ci_tool.py`, `registry.py` |
 | `src/fluid/validate/` | `assets.py` |

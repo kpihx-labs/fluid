@@ -745,15 +745,17 @@ def cmd_watch() -> int:
     except Exception as exc:  # noqa: BLE001 — never block watch
         fluidlog.warning("watch partial snapshot prune skipped: %s", exc)
 
-    # 0b. Reconcile fluid-snapshot@* timers with the effective manifest (auto-prune).
+    # 0b. Reconcile fluid-snapshot@* timers with the effective manifest (prune stale + enable missing).
     try:
-        from fluid.ops.setup import prune_stale_snapshot_units, snapshot_stacks
+        from fluid.ops.setup import reconcile_snapshot_units, snapshot_stacks
 
-        pruned = prune_stale_snapshot_units(snapshot_stacks(load_all_stacks()))
+        pruned, added = reconcile_snapshot_units(snapshot_stacks(load_all_stacks()))
         if pruned:
             fluidlog.notice("watch pruned stale snapshot timers stacks=%s", ",".join(pruned))
+        if added:
+            fluidlog.notice("watch auto-enabled snapshot timers stacks=%s", ",".join(added))
     except SystemExit as exc:
-        fluidlog.warning("watch snapshot prune skipped: %s", exc)
+        fluidlog.warning("watch snapshot reconcile skipped: %s", exc)
 
     # 1. Sweep zombie single-writer compose stacks (single `docker ps` for all stacks)
     running_projects = running_compose_projects()

@@ -18,7 +18,7 @@ def should_stop_local_compose(
     identity: str,
     lease: dict[str, Any] | None,
     compose_up: bool,
-    auto_adopt: bool = False,
+    auto_adopt: bool = True,
 ) -> bool:
     """Return True if this node must compose-down the stack (zombie / waste).
 

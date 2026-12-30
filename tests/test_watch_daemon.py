@@ -201,19 +201,19 @@ def test_cli_watch_dispatch() -> None:
 
 def test_cli_snapshot_force_dispatch() -> None:
     with mock.patch.object(cli, "snapshot_push", return_value=0) as push:
-        assert cli.main(["snapshot", "demo-stack", "--force"]) == 0
+        assert cli.main(["sync", "snapshot", "demo-stack", "--force"]) == 0
         push.assert_called_once_with("demo-stack", dry_run=False, force=True)
         push.reset_mock()
 
-        assert cli.main(["snapshot", "demo-stack", "--dry-run", "-f"]) == 0
+        assert cli.main(["sync", "snapshot", "demo-stack", "--dry-run", "-f"]) == 0
         push.assert_called_once_with("demo-stack", dry_run=True, force=True)
         push.reset_mock()
 
-        assert cli.main(["snapshot", "demo-stack"]) == 0
+        assert cli.main(["sync", "snapshot", "demo-stack"]) == 0
         push.assert_called_once_with("demo-stack", dry_run=False, force=False)
         push.reset_mock()
 
-        assert cli.main(["snapshot", "demo-stack", "--bogus"]) == 2
+        assert cli.main(["sync", "snapshot", "demo-stack", "--bogus"]) == 2
         push.assert_not_called()
 
 

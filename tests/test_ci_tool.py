@@ -17,8 +17,8 @@ class TestCiTool(unittest.TestCase):
     def test_template_exists_and_uses_variable_tag(self) -> None:
         self.assertTrue(TEMPLATE.is_file())
         body = TEMPLATE.read_text(encoding="utf-8")
-        self.assertIn("CI_RUNNER_TAG", body)
-        self.assertIn("$CI_RUNNER_TAG", body)
+        self.assertIn("FLUID_RUNNER_TAG", body)
+        self.assertIn("$FLUID_RUNNER_TAG", body)
         self.assertRegex(body, r"(?m)^fluid:\s*$")
         self.assertIn("stages:", body)
         for stage in ("build", "test", "deploy", "place"):

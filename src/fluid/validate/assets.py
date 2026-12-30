@@ -70,8 +70,8 @@ def main() -> int:
     assert cfg.get("ui", {}).get("enabled") is True, "ui.enabled should be true"
     sync = cfg.get("sync") or {}
     assert "auto_enabled" in sync, "sync.auto_enabled required"
-    assert "auto_adopt" in sync, "sync.auto_adopt required"
-    assert sync.get("auto_adopt") in (True, False), "auto_adopt bool"
+    if "auto_adopt" in sync:
+        assert sync.get("auto_adopt") in (True, False), "auto_adopt bool"
     assert "reload_poll_sec" in sync, "sync.reload_poll_sec required"
     assert int(sync.get("successor_window_k", 1)) >= 1, "successor_window_k >= 1"
     if "failover_grace_sec" in sync:
@@ -153,7 +153,7 @@ def main() -> int:
                 assert spec.get("paths"), f"{name}: paths required"
         if st.get("placement") == "single-writer":
             rep = st.get("replication") or {"mode": "snapshot"}
-            assert rep.get("mode") in ("native", "snapshot", "continuous"), name
+            assert rep.get("mode") in ("none", "native", "snapshot", "continuous"), name
             if rep.get("mode") == "continuous":
                 assert rep.get("data_path"), f"{name}: continuous requires data_path"
 

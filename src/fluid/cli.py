@@ -1,4 +1,4 @@
-"""Fluid CLI — 100% Python entrypoint (git-style groups, zero Bash indirection)."""
+"""Fluid CLI — 8 orthogonal git-style groups, zero aliases, 100% parity with ops.registry."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from fluid import __version__
 from fluid.core import logging as fluidlog
 from fluid.core.compose import tailscale_ready
 from fluid.ops import placement
+from fluid.replication.bundle import cmd_bundle_sync
 from fluid.replication.snapshot import snapshot_push
 
 HELP_TEXT = """Fluid — P2P meta-placement & multi-infra control plane
@@ -16,27 +17,32 @@ Usage:
   fluid [--version | -v] [--help | -h]
   fluid <group> [action|args]
 
-Groups:
-  ready                  Check Tailscale connectivity
-  status [sub]           overview (default) | peers | leases | auto | all | <stack>
-  where <stack>          Show active lease holder for <stack>
-  place <stack|all>      Place stack(s) on this infra [--soft|--force] [--from <peer>] [--yes]
-  place adopt <stack>    Adopt an already-running local compose stack
-  place hold <stack>     Acquire lease without running docker compose
-  release <stack|all>    Stop stack(s) locally and release lease(s)
-  failback [stack]       Sync and return held stack(s) to higher-priority primary carrier
-  prepull [stack]        Pre-pull Docker images for standby stacks on this carrier
-  bundle-sync [stack]    Push/pull external app bundles to/from K successors (SHA-256)
-  watch [--daemon]       Zombie sweep + edge ensure + auto-adopt scan (--daemon: resident loop)
-  auto [on|off|status]   Toggle or inspect auto-failover
-  deploy [stack]         Trigger remote/local deploy via Fluid API
-  setup [install|status] Install or inspect systemd --user timers + Syncthing
-  ci [validate|list|render] Validate or inspect external CI contracts
-  reload                 Trigger mesh config reload
-  snapshot <stack>       Snapshot volumes and POST to K successors [--dry-run] [--force|-f]
-  continuous [action]    Manage Syncthing continuous replication (status|apply|list|render)
-  backup [stack|all]     Run GPG-encrypted backup(s) (see fluid.jsonc)
-  notify test [msg]      Send a test notification via centralized Telegram notifier
+Groups (8 orthogonal domains):
+  status [overview|peers|leases|all|<stack>]   Inspect mesh, leases, or stack health
+  status where <stack>                         Show active lease holder for <stack>
+  status ready                                 Check Tailscale connectivity
+
+  place <stack|all> [--soft|--force] [--yes]   Place stack(s) on this infra [--from <peer>]
+  place adopt <stack>                          Adopt an already-running local compose stack
+  place hold <stack>                           Acquire lease without running docker compose
+  place release <stack|all>                    Stop stack(s) locally and release lease(s)
+  place failback [stack]                       Sync and return held stack(s) to primary carrier
+
+  sync snapshot <stack> [--dry-run] [-f]       Snapshot volumes and POST to K successors
+  sync continuous [status|apply|list|render]   Manage Syncthing continuous replication
+  sync bundle [stack] [--force|-f]             Push/pull external app bundles (SHA-256)
+  sync prepull [stack]                         Pre-pull Docker images for standby stacks
+
+  backup [stack|all]                           Run GPG-encrypted off-site backup(s)
+  watch [--daemon]                             Reconcile leases, edges, bundles, failback
+
+  config auto [on|off|status]                  Toggle or inspect auto-failover
+  config reload                                Trigger mesh config reload
+  config ci [validate|list|render]             Validate or inspect external CI contracts
+  config notify test [msg]                     Send a test Telegram notification
+
+  setup [install|status]                       Install or inspect systemd --user timers + Syncthing
+  deploy [stack]                               Trigger remote/local deploy via Fluid API
 """
 
 
@@ -99,11 +105,14 @@ def main(argv: list[str] | None = None) -> int:
 
     fluidlog.session_start("fluid", [group, *rest])
 
-    if group == "ready":
-        return tailscale_ready()
-
     if group == "status":
         sub = rest[0] if rest else "overview"
+        if sub == "ready":
+            return tailscale_ready()
+        if sub == "where":
+            if len(rest) < 2:
+                return _usage_error("status where requires <stack>")
+            return placement.cmd_where(rest[1])
         if sub in ("", "overview"):
             return placement.cmd_status_overview()
         if sub == "peers":
@@ -116,14 +125,9 @@ def main(argv: list[str] | None = None) -> int:
             return placement.cmd_check_all()
         return placement.cmd_check(sub)
 
-    if group == "where":
-        if not rest:
-            return _usage_error("where requires <stack>")
-        return placement.cmd_where(rest[0])
-
     if group == "place":
         if not rest:
-            return _usage_error("place requires <stack>|all|adopt|hold")
+            return _usage_error("place requires <stack>|all|adopt|hold|release|failback")
         sub = rest[0]
         if sub == "all":
             parsed = _parse_place_flags(rest[1:])
@@ -139,33 +143,51 @@ def main(argv: list[str] | None = None) -> int:
             if len(rest) < 2:
                 return _usage_error("place hold requires <stack>")
             return placement.cmd_hold_only(rest[1])
+        if sub == "release":
+            if len(rest) < 2:
+                return _usage_error("place release requires <stack>|all")
+            return placement.cmd_release_all() if rest[1] == "all" else placement.cmd_release(rest[1])
+        if sub == "failback":
+            return placement.cmd_failback(rest[1] if len(rest) > 1 else "")
         parsed = _parse_place_flags(rest)
         if parsed is None or not parsed[0]:
             return _usage_error("usage: fluid place <stack> [--soft|--force] [--from <peer>] [--yes]")
         stack, soft, force, yes, from_peer = parsed
         return placement.cmd_place(stack, soft=soft, force=force, yes=yes, from_peer=from_peer)
 
-    if group == "release":
+    if group == "sync":
         if not rest:
-            return _usage_error("release requires <stack>|all")
-        if rest[0] == "all":
-            return placement.cmd_release_all()
-        return placement.cmd_release(rest[0])
+            return _usage_error("sync requires snapshot|continuous|bundle|prepull")
+        sub = rest[0]
+        sub_rest = rest[1:]
+        if sub == "snapshot":
+            if not sub_rest or sub_rest[0].startswith("-"):
+                return _usage_error("sync snapshot requires <stack>")
+            flags = sub_rest[1:]
+            unknown = [tok for tok in flags if tok not in ("--dry-run", "--force", "-f")]
+            if unknown:
+                return _usage_error("invalid flags for sync snapshot (expected [--dry-run] [--force|-f])")
+            return snapshot_push(
+                sub_rest[0],
+                dry_run="--dry-run" in flags,
+                force="--force" in flags or "-f" in flags,
+            )
+        if sub == "continuous":
+            action = sub_rest[0] if sub_rest else "status"
+            return placement.cmd_continuous(action, sub_rest[1:])
+        if sub == "bundle":
+            force = "--force" in sub_rest or "-f" in sub_rest
+            positional = [tok for tok in sub_rest if tok not in ("--force", "-f")]
+            if len(positional) > 1:
+                return _usage_error("usage: fluid sync bundle [stack] [--force|-f]")
+            return cmd_bundle_sync(positional[0] if positional else "", force=force)
+        if sub == "prepull":
+            return placement.cmd_prepull(sub_rest[0] if sub_rest else "")
+        return _usage_error("sync actions: snapshot|continuous|bundle|prepull")
 
-    if group == "failback":
-        return placement.cmd_failback(rest[0] if rest else "")
-
-    if group == "prepull":
-        return placement.cmd_prepull(rest[0] if rest else "")
-
-    if group == "bundle-sync":
-        from fluid.replication.bundle import cmd_bundle_sync
-
-        force = "--force" in rest or "-f" in rest
-        positional = [tok for tok in rest if tok not in ("--force", "-f")]
-        if len(positional) > 1:
-            return _usage_error("usage: fluid bundle-sync [stack] [--force|-f]")
-        return cmd_bundle_sync(positional[0] if positional else "", force=force)
+    if group == "backup":
+        target = rest[0] if rest else "all"
+        return placement.cmd_backup(target, rest[1:])
 
     if group == "watch":
         unknown = [tok for tok in rest if tok != "--daemon"]
@@ -173,11 +195,35 @@ def main(argv: list[str] | None = None) -> int:
             return _usage_error("invalid flags for watch (expected [--daemon])")
         return placement.cmd_watch_daemon() if "--daemon" in rest else placement.cmd_watch()
 
-    if group == "auto":
-        return placement.cmd_auto(rest[0] if rest else "status")
+    if group == "config":
+        if not rest:
+            return _usage_error("config requires auto|reload|ci|notify")
+        sub = rest[0]
+        sub_rest = rest[1:]
+        if sub == "auto":
+            return placement.cmd_auto(sub_rest[0] if sub_rest else "status")
+        if sub == "reload":
+            return placement.cmd_reload()
+        if sub == "ci":
+            if not sub_rest:
+                return placement.cmd_ci("validate")
+            if sub_rest[0] in ("validate", "list", "render"):
+                return placement.cmd_ci(sub_rest[0], sub_rest[1:])
+            return _usage_error("config ci actions: validate|list|render")
+        if sub == "notify":
+            from fluid.ops.registry import run_operation
 
-    if group == "deploy":
-        return placement.cmd_deploy(rest[0] if rest else "")
+            action = sub_rest[0] if sub_rest else "test"
+            if action != "test":
+                return _usage_error("config notify actions: test [message]")
+            body = " ".join(sub_rest[1:]).strip() or "Test notification from fluid CLI."
+            res = run_operation("notify.test", {"body": body})
+            if res.get("ok"):
+                print(f"OK: telegram notification sent ({res.get('sent_chunks', 1)} chunk(s))")
+                return 0
+            print(f"FAIL: {res.get('error') or res.get('reason') or 'notify failed'}", file=sys.stderr)
+            return 1
+        return _usage_error("config actions: auto|reload|ci|notify")
 
     if group == "setup":
         if not rest:
@@ -188,48 +234,8 @@ def main(argv: list[str] | None = None) -> int:
             return placement.cmd_setup("install", rest)
         return _usage_error("setup actions: install|status")
 
-    if group == "ci":
-        if not rest:
-            return placement.cmd_ci("validate")
-        if rest[0] in ("validate", "list", "render"):
-            return placement.cmd_ci(rest[0], rest[1:])
-        return _usage_error("ci actions: validate|list|render")
-
-    if group == "reload":
-        return placement.cmd_reload()
-
-    if group == "snapshot":
-        if not rest or rest[0].startswith("-"):
-            return _usage_error("snapshot requires <stack>")
-        flags = rest[1:]
-        unknown = [tok for tok in flags if tok not in ("--dry-run", "--force", "-f")]
-        if unknown:
-            return _usage_error("invalid flags for snapshot (expected [--dry-run] [--force|-f])")
-        dry = "--dry-run" in flags
-        force = "--force" in flags or "-f" in flags
-        return snapshot_push(rest[0], dry_run=dry, force=force)
-
-    if group == "continuous":
-        action = rest[0] if rest else "status"
-        return placement.cmd_continuous(action, rest[1:])
-
-    if group == "backup":
-        target = rest[0] if rest else "all"
-        return placement.cmd_backup(target, rest[1:])
-
-    if group == "notify":
-        from fluid.ops.registry import run_operation
-
-        action = rest[0] if rest else "test"
-        if action != "test":
-            return _usage_error("notify actions: test [message]")
-        body = " ".join(rest[1:]).strip() or "Test notification from fluid CLI."
-        res = run_operation("notify.test", {"body": body})
-        if res.get("ok"):
-            print(f"OK: telegram notification sent ({res.get('sent_chunks', 1)} chunk(s))")
-            return 0
-        print(f"FAIL: {res.get('error') or res.get('reason') or 'notify failed'}", file=sys.stderr)
-        return 1
+    if group == "deploy":
+        return placement.cmd_deploy(rest[0] if rest else "")
 
     return _usage_error(f"unknown group '{group}'")
 

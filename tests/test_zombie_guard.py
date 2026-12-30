@@ -38,6 +38,7 @@ def test_stop_when_compose_up_no_lease() -> None:
         identity="node-b",
         lease=None,
         compose_up=True,
+        auto_adopt=False,
     )
 
 
@@ -47,6 +48,7 @@ def test_stop_when_compose_up_absent_lease() -> None:
         identity="node-b",
         lease={"holder": None, "source": "none", "status": "absent"},
         compose_up=True,
+        auto_adopt=False,
     )
 
 
