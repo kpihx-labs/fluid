@@ -110,6 +110,7 @@ deploy:
       test -n "${FLUID_CARRIERS}" || { echo "FAIL: FLUID_CARRIERS is required"; exit 1; }
       test -n "${FLUID_STACK}"
       test -n "${COMPOSE_PROJECT}"
+      command -v python3 >/dev/null 2>&1 || apk add --no-cache python3 >/dev/null
       cd "${COMPOSE_DIR}"
       if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
         echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
@@ -153,10 +154,21 @@ deploy:
       candidates = []
       if override:
           candidates.append(("override", override))
-      # Discover local Fluid API (shell runner 127.0.0.1 or Docker-executor host gateway 172.17.0.1)
+      # Discover local Fluid API (shell runner 127.0.0.1 or Docker-executor default gateway from /proc/net/route)
+      probes = [f"http://127.0.0.1:{port}", f"http://host.docker.internal:{port}"]
+      try:
+          for ln in open("/proc/net/route").read().splitlines()[1:]:
+              parts = ln.split()
+              if len(parts) >= 3 and parts[1] == "00000000":
+                  gw_hex = parts[2]
+                  gw = ".".join(str(int(gw_hex[i:i+2], 16)) for i in (6, 4, 2, 0))
+                  probes.append(f"http://{gw}:{port}")
+      except Exception:
+          pass
+      probes.append(f"http://172.17.0.1:{port}")
       local_id = ""
       local_base = ""
-      for probe in (f"http://127.0.0.1:{port}", f"http://host.docker.internal:{port}", f"http://172.17.0.1:{port}"):
+      for probe in dict.fromkeys(probes):
           try:
               with urllib.request.urlopen(f"{probe}/health", timeout=1.5) as r:
                   d = json.loads(r.read().decode("utf-8"))
@@ -232,37 +244,50 @@ deploy:
         BUNDLE_FILES="${COMPOSE_FILE}"
         [ -f .env ] && BUNDLE_FILES="${BUNDLE_FILES} .env"
         tar -czf "${BUNDLE_TGZ}" ${BUNDLE_FILES}
-        curl -fsS -X POST "${TARGET_URL}/api/v1/app-bundle/upload" \
-          -H "Authorization: Bearer ${FLUID_DEPLOY_TOKEN}" \
-          -H "X-Fluid-Stack: ${FLUID_STACK}" \
-          -H "X-Fluid-Source: ci-${CI_PROJECT_NAME:-app}" \
-          --data-binary "@${BUNDLE_TGZ}"
-        rm -f "${BUNDLE_TGZ}"
         python3 -c '
         import json, os, sys, urllib.request
-        url = sys.argv[1].rstrip("/") + "/api/v1/external-stacks/register"
-        payload = {
-            "stack": sys.argv[2],
-            "carriers": sys.argv[3],
-            "placement": sys.argv[4],
-            "project_name": sys.argv[5],
-            "compose_file": sys.argv[6],
-            "health_container": sys.argv[7],
-            "description": sys.argv[8],
-            "replication_mode": sys.argv[9],
-        }
+        from pathlib import Path
+        target = sys.argv[1].rstrip("/")
+        stack, carriers, placement, proj, cfile, hcont, desc, rep_mode, tgz = sys.argv[2:11]
+        token = os.environ["FLUID_DEPLOY_TOKEN"]
+        raw = Path(tgz).read_bytes()
         req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
+            f"{target}/api/v1/app-bundle/upload",
+            data=raw,
             headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer " + os.environ["FLUID_DEPLOY_TOKEN"],
+                "Content-Type": "application/gzip",
+                "Content-Length": str(len(raw)),
+                "Authorization": f"Bearer {token}",
+                "X-Fluid-Stack": stack,
+                "X-Fluid-Source": "ci-" + os.environ.get("CI_PROJECT_NAME", stack),
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            print(resp.read().decode("utf-8"))
-        ' "${TARGET_URL}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}" "${REP_MODE}"
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            print("bundle upload:", resp.read().decode("utf-8"))
+        payload = {
+            "stack": stack,
+            "carriers": carriers,
+            "placement": placement,
+            "project_name": proj,
+            "compose_file": cfile,
+            "health_container": hcont,
+            "description": desc,
+            "replication_mode": rep_mode,
+        }
+        req2 = urllib.request.Request(
+            f"{target}/api/v1/external-stacks/register",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=15) as resp:
+            print("register:", resp.read().decode("utf-8"))
+        ' "${TARGET_URL}" "${FLUID_STACK}" "${FLUID_CARRIERS}" "${FLUID_PLACEMENT:-single-writer}" "${COMPOSE_PROJECT}" "${COMPOSE_FILE}" "${FLUID_HEALTH_CONTAINER:-${FLUID_STACK}}" "${FLUID_DESCRIPTION:-${FLUID_STACK}}" "${REP_MODE}" "${BUNDLE_TGZ}"
+        rm -f "${BUNDLE_TGZ}"
       fi
   environment:
     name: fluid/${FLUID_STACK}
@@ -288,9 +313,22 @@ fluid:
       else
         test -n "${FLUID_TARGET_URL:-}" || { echo "FAIL: missing FLUID_TARGET_URL from deploy stage"; exit 1; }
         test -n "${FLUID_DEPLOY_TOKEN:-}" || { echo "FAIL: FLUID_DEPLOY_TOKEN required for remote HTTP place"; exit 1; }
-        curl -fsS -X POST "${FLUID_TARGET_URL}/api/v1/ops/place" \
-          -H "Content-Type: application/json" \
-          -H "Authorization: Bearer ${FLUID_DEPLOY_TOKEN}" \
-          -d "{\"stack\":\"${FLUID_STACK}\",\"force\":true,\"yes\":true,\"sync\":true}"
+        command -v python3 >/dev/null 2>&1 || apk add --no-cache python3 >/dev/null
+        python3 -c '
+        import json, os, sys, urllib.request
+        url = sys.argv[1].rstrip("/") + "/api/v1/ops/place"
+        payload = {"stack": sys.argv[2], "force": True, "yes": True, "sync": True}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + os.environ["FLUID_DEPLOY_TOKEN"],
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            print(resp.read().decode("utf-8"))
+        ' "${FLUID_TARGET_URL}" "${FLUID_STACK}"
       fi
   interruptible: false
