@@ -34,6 +34,7 @@ test:
 	python3 tests/test_snapshot_volume_tar.py
 	python3 tests/test_sqlite_helper.py
 	python3 tests/test_global_keep_cap.py
+	python3 tests/test_resilience_v2.py
 
 install:
 	uv tool install --force --reinstall .

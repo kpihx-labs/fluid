@@ -51,6 +51,33 @@ def assert_sqlite_timeout_sec(cfg: dict) -> int:
     return raw
 
 
+def assert_failover_sync(cfg: dict) -> dict:
+    """Validate sync failover knobs; fail closed on missing or invalid values."""
+    sync = cfg.get("sync") or {}
+    if not isinstance(sync, dict):
+        raise AssertionError("sync section required")
+
+    grace = sync.get("failover_grace_sec")
+    if isinstance(grace, bool) or not isinstance(grace, (int, float)) or grace <= 0:
+        raise AssertionError("sync.failover_grace_sec required (number > 0)")
+
+    mode = sync.get("failback_mode")
+    if not isinstance(mode, str) or mode not in ("auto", "manual", "off"):
+        raise AssertionError(
+            "sync.failback_mode required (one of 'auto', 'manual', 'off')"
+        )
+
+    stable = sync.get("failback_stable_sec")
+    if isinstance(stable, bool) or not isinstance(stable, (int, float)) or stable < 0:
+        raise AssertionError("sync.failback_stable_sec required (number >= 0)")
+
+    return {
+        "failover_grace_sec": grace,
+        "failback_mode": mode,
+        "failback_stable_sec": stable,
+    }
+
+
 def assert_no_hardcoded_identity(systemd_dir: pathlib.Path) -> None:
     """Forbid FLUID_IDENTITY= in systemd units; identity.conf + current_infra() only."""
     for unit in sorted(systemd_dir.glob("*.service")):
@@ -83,6 +110,7 @@ def main() -> int:
     snap_keep = (cfg.get("snapshot") or {}).get("keep")
     assert snap_keep is not None and int(snap_keep) >= 1, "snapshot.keep required and >= 1"
     assert_sqlite_timeout_sec(cfg)
+    assert_failover_sync(cfg)
     assert "node-b" in (infra.get("infras") or {}), "infras.json incomplete"
 
     deploy = cfg.get("deploy") or {}
