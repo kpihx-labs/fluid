@@ -183,7 +183,13 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_bundle_sync(positional[0] if positional else "", force=force)
         if sub == "prepull":
             return placement.cmd_prepull(sub_rest[0] if sub_rest else "")
-        return _usage_error("sync actions: snapshot|continuous|bundle|prepull")
+        if sub == "prune-volumes":
+            dry_run = "--dry-run" in sub_rest or "-n" in sub_rest
+            unknown = [tok for tok in sub_rest if tok not in ("--dry-run", "-n")]
+            if unknown:
+                return _usage_error("usage: fluid sync prune-volumes [--dry-run|-n]")
+            return placement.cmd_prune_volumes(dry_run=dry_run)
+        return _usage_error("sync actions: snapshot|continuous|bundle|prepull|prune-volumes")
 
     if group == "backup":
         target = rest[0] if rest else "all"

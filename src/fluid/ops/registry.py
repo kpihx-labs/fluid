@@ -252,6 +252,11 @@ def _op_prepull(params: dict[str, Any]) -> dict[str, Any]:
     return _capture_rc(lambda: placement.cmd_prepull(stack))
 
 
+def _op_prune_volumes(params: dict[str, Any]) -> dict[str, Any]:
+    dry_run = bool(params.get("dry_run", False))
+    return _capture_rc(lambda: placement.cmd_prune_volumes(dry_run=dry_run))
+
+
 def _op_notify_test(params: dict[str, Any]) -> dict[str, Any]:
     title = str(params.get("title") or "Fluid Notification Test").strip()
     body = str(params.get("body") or "Test message from Fluid control plane.").strip()
@@ -527,6 +532,17 @@ OPERATIONS: dict[str, OperationSpec] = {
             kind="job",
             params={"stack": {"type": "string", "default": ""}},
             handler=_op_prepull,
+        ),
+        OperationSpec(
+            name="sync.prune_volumes",
+            group="sync",
+            summary="Remove unmounted fluid-* Docker volumes belonging to deleted stacks",
+            cli_usage="fluid sync prune-volumes [--dry-run|-n]",
+            mutating=True,
+            danger="confirm",
+            kind="sync",
+            params={"dry_run": {"type": "boolean", "default": False}},
+            handler=_op_prune_volumes,
         ),
         OperationSpec(
             name="backup",

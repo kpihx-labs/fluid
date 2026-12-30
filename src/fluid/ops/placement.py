@@ -1387,3 +1387,89 @@ def cmd_check(stack: str) -> int:
 
 def cmd_check_all() -> int:
     return check_all()
+
+
+def find_orphan_fluid_volumes(
+    stacks: dict[str, Any] | None = None,
+    volumes: list[str] | None = None,
+) -> list[str]:
+    """Return local `fluid-*_*` Docker volumes whose stack/project is no longer declared."""
+    st_map = stacks if stacks is not None else (load_all_stacks().get("stacks") or {})
+    known_prefixes: set[str] = {"fluid-fluid_"}
+    for name, st in st_map.items():
+        known_prefixes.add(f"fluid-{name}_")
+        if isinstance(st, dict):
+            proj = str(st.get("project_name") or "").strip()
+            if proj:
+                known_prefixes.add(f"{proj}_")
+
+    if volumes is None:
+        r = subprocess.run(
+            ["docker", "volume", "ls", "--format", "{{.Name}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r.returncode != 0:
+            return []
+        vol_list = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    else:
+        vol_list = list(volumes)
+
+    orphans: list[str] = []
+    for vol in sorted(vol_list):
+        if not vol.startswith("fluid-") or "_" not in vol:
+            continue
+        if any(vol.startswith(pref) for pref in known_prefixes):
+            continue
+        orphans.append(vol)
+    return orphans
+
+
+def cmd_prune_volumes(*, dry_run: bool = False) -> int:
+    """Safely remove unmounted `fluid-*_*` Docker volumes belonging to removed stacks."""
+    orphans = find_orphan_fluid_volumes()
+    removed: list[str] = []
+    would_remove: list[str] = []
+    skipped_in_use: list[str] = []
+    failed: dict[str, str] = {}
+
+    for vol in orphans:
+        chk = subprocess.run(
+            ["docker", "ps", "-a", "--filter", f"volume={vol}", "-q"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if (chk.stdout or "").strip():
+            skipped_in_use.append(vol)
+            continue
+        if dry_run:
+            would_remove.append(vol)
+            continue
+        rm = subprocess.run(
+            ["docker", "volume", "rm", vol],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if rm.returncode == 0:
+            removed.append(vol)
+            fluidlog.notice("pruned orphan volume=%s", vol)
+        else:
+            failed[vol] = (rm.stderr or rm.stdout or f"rc={rm.returncode}").strip()[:200]
+
+    print(
+        json.dumps(
+            {
+                "ok": not failed,
+                "dry_run": dry_run,
+                "removed": removed,
+                "would_remove": would_remove,
+                "skipped_in_use": skipped_in_use,
+                "failed": failed,
+            },
+            indent=2,
+        )
+    )
+    return 0 if not failed else 1

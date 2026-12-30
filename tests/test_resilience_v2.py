@@ -237,3 +237,20 @@ def test_snapshot_defers_cleanly_when_peer_offline() -> None:
         upload.assert_not_called()
         notify.assert_not_called()
         assert not (root / "snaps" / "alpha" / "node-a" / snapshot._FINGERPRINT_FILE).exists()
+
+
+def test_find_orphan_fluid_volumes_preserves_declared_and_non_fluid() -> None:
+    stacks = {
+        "postgres": {"project_name": "fluid-postgres"},
+        "fluid-board": {"project_name": "fluid-board"},
+    }
+    volumes = [
+        "fluid-postgres_pg_data",
+        "fluid-board_fluid_board_data",
+        "fluid-fluid_fluid_state",
+        "fluid-db_mongo_data",
+        "fluid-db_pg_data",
+        "unrelated_user_vol",
+    ]
+    orphans = placement.find_orphan_fluid_volumes(stacks=stacks, volumes=volumes)
+    assert orphans == ["fluid-db_mongo_data", "fluid-db_pg_data"]
