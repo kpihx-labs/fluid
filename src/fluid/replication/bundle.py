@@ -124,6 +124,40 @@ def bundle_sha256(app_dir: Path) -> str:
     return h.hexdigest()
 
 
+def _align_host_ownership(target_dir: Path, ref_dir: Path) -> None:
+    """Ensure extracted bundle dirs are readable by host user (0755 + parent uid:gid when root)."""
+    try:
+        os.chmod(target_dir, 0o755)
+    except OSError:
+        pass
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    try:
+        ref = ref_dir if ref_dir.exists() else target_dir.parent
+        st = ref.stat()
+        uid, gid = st.st_uid, st.st_gid
+        if uid == 0 and gid == 0:
+            return
+        os.chown(target_dir, uid, gid)
+        for cur_root, dirs, files in os.walk(target_dir):
+            cur = Path(cur_root)
+            for d in dirs:
+                dp = cur / d
+                try:
+                    os.chmod(dp, 0o755)
+                    os.chown(dp, uid, gid)
+                except OSError:
+                    pass
+            for f in files:
+                fp = cur / f
+                try:
+                    os.chown(fp, uid, gid)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def list_local_bundles(root: Path | None = None) -> dict[str, str]:
     """Return {stack_name: sha256} for all non-empty app bundles under `root`."""
     base = root or apps_root()
@@ -133,6 +167,8 @@ def list_local_bundles(root: Path | None = None) -> dict[str, str]:
     for entry in sorted(base.iterdir()):
         if not entry.is_dir() or entry.name.startswith(".") or not is_safe_stack_name(entry.name):
             continue
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            _align_host_ownership(entry, base.parent)
         sha = bundle_sha256(entry)
         if sha:
             out[entry.name] = sha
@@ -202,6 +238,16 @@ def extract_bundle_tar_gz(data: bytes, dest_dir: Path) -> str:
         sha = bundle_sha256(tmp_dir)
         if not sha:
             raise ValueError("bundle archive contained no valid files")
+
+        _align_host_ownership(tmp_dir, dest_dir.parent.parent)
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and dest_dir.parent.exists():
+            try:
+                pst = dest_dir.parent.parent.stat()
+                if pst.st_uid != 0 or pst.st_gid != 0:
+                    os.chmod(dest_dir.parent, 0o755)
+                    os.chown(dest_dir.parent, pst.st_uid, pst.st_gid)
+            except OSError:
+                pass
 
         backup_dir: Path | None = None
         if dest_dir.exists():

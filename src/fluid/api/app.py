@@ -167,8 +167,15 @@ class FluidState:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
             self.held = data.get("held") or {}
             self.signals = data.get("signals") or {}
-            # Reconcile stale local holds against replicated placement or higher-epoch peer signals
+            # Reconcile stale local holds against removed stacks, replicated placement, or higher-epoch signals
             stacks_cfg = (self.stacks.get("stacks") or {}) if isinstance(self.stacks, dict) else {}
+            if stacks_cfg:
+                for k in list(self.held.keys()):
+                    if k not in stacks_cfg and k != CONFIG_RELOAD_SERVICE:
+                        self.held.pop(k, None)
+                for k in list(self.signals.keys()):
+                    if k not in stacks_cfg and k != CONFIG_RELOAD_SERVICE:
+                        self.signals.pop(k, None)
             for k in list(self.held.keys()):
                 st_meta = stacks_cfg.get(k) or {}
                 if str(st_meta.get("placement") or "") == "replicated":
@@ -374,6 +381,13 @@ class FluidState:
             self.cfg = cfg
             self.stacks = stacks
             self.infra = infra
+            valid_stacks = set((stacks.get("stacks") or {}).keys())
+            if valid_stacks:
+                for ghost in [s for s in list(self.held) if s not in valid_stacks and s != CONFIG_RELOAD_SERVICE]:
+                    self.held.pop(ghost, None)
+                    self._held_mono.pop(ghost, None)
+                for ghost in [s for s in list(self.signals) if s not in valid_stacks and s != CONFIG_RELOAD_SERVICE]:
+                    self.signals.pop(ghost, None)
             self._mtimes = {
                 "cfg": file_mtime(self.cfg_path),
                 "stacks": file_mtime(self.stacks_path),

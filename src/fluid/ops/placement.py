@@ -1099,39 +1099,44 @@ def _reconcile_failback(
             continue
 
         rep_mode = str((st.get("replication") or {}).get("mode") or "snapshot")
-        if rep_mode == "snapshot":
-            fluidlog.notice("failback final snapshot stack=%s target=%s", name, higher_peer)
-            snap_rc = snapshot_push(name, force=True)
-            if snap_rc != 0:
-                fluidlog.warning(
-                    "failback aborted stack=%s target=%s reason=final_snapshot_failed rc=%s",
-                    name,
-                    higher_peer,
-                    snap_rc,
-                )
-                rc_total = 1
-                continue
-        elif rep_mode == "continuous":
-            cmd_continuous("apply")
-
-        fluidlog.notice("failback releasing stack=%s from=%s to=%s", name, infra, higher_peer)
-        rel_rc = cmd_release(name)
-        seen.pop(key, None)
-        seen_dirty = True
-        if rel_rc != 0:
-            rc_total = 1
         try:
-            from fluid.core import notify as fluid_notify
+            if rep_mode == "snapshot":
+                fluidlog.notice("failback final snapshot stack=%s target=%s", name, higher_peer)
+                snap_rc = snapshot_push(name, force=True)
+                if snap_rc != 0:
+                    fluidlog.warning(
+                        "failback aborted stack=%s target=%s reason=final_snapshot_failed rc=%s",
+                        name,
+                        higher_peer,
+                        snap_rc,
+                    )
+                    rc_total = 1
+                    continue
+            elif rep_mode == "continuous":
+                cmd_continuous("apply")
 
-            fluid_notify.send_event(
-                title=f"Failback: {name} → {higher_peer}",
-                body=f"Final sync complete; released {name} on {infra} so primary {higher_peer} resumes ownership.",
-                severity="ok",
-                infra=infra,
-                op="failback",
-            )
-        except Exception:
-            pass
+            fluidlog.notice("failback releasing stack=%s from=%s to=%s", name, infra, higher_peer)
+            rel_rc = cmd_release(name)
+            seen.pop(key, None)
+            seen_dirty = True
+            if rel_rc != 0:
+                rc_total = 1
+            try:
+                from fluid.core import notify as fluid_notify
+
+                fluid_notify.send_event(
+                    title=f"Failback: {name} → {higher_peer}",
+                    body=f"Final sync complete; released {name} on {infra} so primary {higher_peer} resumes ownership.",
+                    severity="ok",
+                    infra=infra,
+                    op="failback",
+                )
+            except Exception:
+                pass
+        except Exception as exc:  # noqa: BLE001 — isolate per-stack failback error
+            fluidlog.warning("failback error stack=%s target=%s err=%s", name, higher_peer, exc)
+            rc_total = 1
+            continue
 
     if seen_dirty:
         _save_failback_seen(state_path, seen)
