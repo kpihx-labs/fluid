@@ -16,7 +16,7 @@ services:
       - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:443:443"
       - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:8080:8080"
       - "${TAILNET_IP:?run via fluid or export TAILNET_IP}:2223:2223"
-      - "127.0.0.1:2223:2223"
+      - "127.0.0.1:2225:2223"
     environment:
       - CLOUDFLARE_DNS_API_TOKEN=${CLOUDFLARE_DNS_API_TOKEN}
     volumes:
