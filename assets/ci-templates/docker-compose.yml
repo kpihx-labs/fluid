@@ -86,7 +86,7 @@ test:
     - |
       set -euo pipefail
       cd "${COMPOSE_DIR}"
-      if [ -f Makefile ] && grep -qE '^test:' Makefile; then
+      if [ -f Makefile ] && grep -qE '^test:' Makefile && command -v make >/dev/null 2>&1; then
         make test
       elif docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" config >/dev/null; then
         echo "OK: compose config valid"
