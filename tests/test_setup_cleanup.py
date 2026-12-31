@@ -112,9 +112,9 @@ def test_timer_body_rearms_from_inactive() -> None:
 
 
 def test_snapshot_timer_spreads_over_full_interval() -> None:
-    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
-    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
-    infra = load_jsonc(ROOT / "assets" / "infras.json")
+    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc.example")
+    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc.example")
+    infra = load_jsonc(ROOT / "assets" / "infras.json.example")
     plan = build_plan(cfg, stacks, infra)
     delay = plan["snapshot_random_delay"]
     assert delay == f"{plan['snapshot_sec']}s", (delay, plan["snapshot_sec"])

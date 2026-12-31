@@ -1,0 +1,226 @@
+{
+  // Fluid fundamental internal stacks (ordered).
+  // External app stacks (sapient, fluid-board, stock-api, ...) live in ~/.config/fluid/external-stacks.jsonc.
+  "version": 1,
+  "order": [
+    "fluid",
+    "traefik",
+    "cloudflared",
+    "adguard",
+    "vaultwarden",
+    "postgres",
+    "mongo",
+    "nextcloud",
+    "n8n",
+    "ai-gateway",
+    "find",
+    "portainer",
+    "watchtower"
+  ],
+  "stacks": {
+    "fluid": {
+      "description": "Fluid P2P API on each peer (Tailscale :7676)",
+      "kind": "container",
+      "placement": "replicated",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/fluid",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid",
+      "health": {"type": "tcp", "port": 7676},
+      "backup": false
+    },
+    "traefik": {
+      "description": "HTTPS reverse proxy + Let's Encrypt DNS-01 + dynamic routes (proxmox, portainer)",
+      "kind": "container",
+      "placement": "replicated",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/traefik",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-traefik",
+      "health": {"type": "tcp", "port": 443},
+      "replication": {"mode": "native"},
+      "backup": true,
+      "backup_spec": {
+        "method": "paths",
+        "paths": ["$FLUID_ROOT/assets/compose/traefik/letsencrypt"],
+        "encrypt": true,
+        "rclone_subdir": "Traefik"
+      }
+    },
+    "cloudflared": {
+      "description": "Cloudflare Tunnel connector (1 logical tunnel x N connectors)",
+      "kind": "container",
+      "placement": "replicated",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/cloudflared",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-cloudflared",
+      "health": {"type": "docker", "container": "cloudflared"},
+      "replication": {"mode": "native"},
+      "backup": false
+    },
+    "adguard": {
+      "description": "Per-infra AdGuard Home DNS (MagicDNS upstream, tailnet bind :53)",
+      "kind": "container",
+      "placement": "replicated",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/adguard",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-adguard",
+      "health": {"type": "tcp", "port": 53},
+      "replication": {"mode": "native"},
+      "backup": true,
+      "backup_spec": {
+        "method": "paths",
+        "paths": ["$FLUID_ROOT/assets/compose/adguard/conf"],
+        "encrypt": false,
+        "rclone_subdir": "AdGuard"
+      }
+    },
+    "vaultwarden": {
+      "description": "vault.example.com — Bitwarden-compatible password manager",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/vaultwarden",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-vaultwarden",
+      "health": {"type": "docker", "container": "vaultwarden"},
+      "replication": {"mode": "snapshot"},
+      "backup": true,
+      "backup_spec": {
+        "method": "sqlite-volume",
+        "volume_names": ["fluid-vaultwarden_vaultwarden_data"],
+        "sqlite_db": "db.sqlite3",
+        "encrypt": true,
+        "rclone_subdir": "Vaultwarden"
+      }
+    },
+    "postgres": {
+      "description": "Shared PostgreSQL 17 (internal TLS) + Adminer (adminer.example.com)",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/postgres",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-postgres",
+      "health": {"type": "docker", "container": "postgres"},
+      "replication": {"mode": "snapshot"},
+      "backup": true,
+      "backup_spec": {
+        "method": "pg-dump",
+        "container": "postgres",
+        "encrypt": true,
+        "rclone_subdir": "Postgres"
+      }
+    },
+    "mongo": {
+      "description": "Shared MongoDB 7 (internal TLS + CA) + Mongo Express (mongo.example.com)",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/mongo",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-mongo",
+      "health": {"type": "docker", "container": "mongo"},
+      "replication": {"mode": "snapshot"},
+      "backup": true,
+      "backup_spec": {
+        "method": "docker-volume",
+        "volume_names": ["fluid-mongo_mongo_data"],
+        "encrypt": true,
+        "rclone_subdir": "Mongo"
+      }
+    },
+    "nextcloud": {
+      "description": "cloud.example.com — continuous Syncthing data replication",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/nextcloud",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-nextcloud",
+      "health": {"type": "docker", "container": "nextcloud"},
+      "replication": {
+        "mode": "continuous",
+        "interval_sec": 30,
+        "data_path": "$HOME/.local/share/fluid/data/nextcloud"
+      },
+      "backup": false
+    },
+    "n8n": {
+      "description": "n8n.example.com + n8n-hooks.example.com — workflow automation",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/n8n",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-n8n",
+      "health": {"type": "docker", "container": "n8n"},
+      "replication": {"mode": "snapshot"},
+      "backup": false
+    },
+    "ai-gateway": {
+      "description": "AI Gateway v2 — SQLite-backed admin dashboard & scoped token proxy for AI microservices",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/ai-gateway",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-ai-gateway",
+      "health": {"type": "docker", "container": "ai-gateway"},
+      "replication": {"mode": "snapshot"},
+      "backup": true,
+      "backup_spec": {
+        "method": "sqlite-volume",
+        "volume_names": ["fluid-ai-gateway_ai_gateway_data"],
+        "sqlite_db": "ai_gateway.db",
+        "encrypt": true,
+        "rclone_subdir": "AI-Gateway"
+      }
+    },
+    "find": {
+      "description": "Device recovery, location history and collector command queue",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/find",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-find",
+      "health": {"type": "docker", "container": "find"},
+      "replication": {"mode": "snapshot"},
+      "backup": true,
+      "backup_spec": {
+        "method": "sqlite-volume",
+        "volume_names": ["fluid-find_find_data"],
+        "sqlite_db": "find.db",
+        "sqlite_live_path": "/data/find.db",
+        "encrypt": true,
+        "rclone_subdir": "Find"
+      }
+    },
+    "portainer": {
+      "description": "portainer.example.com — inspect-only Docker GUI",
+      "kind": "container",
+      "placement": "single-writer",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/portainer",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-portainer",
+      "health": {"type": "tcp", "port": 9443},
+      "replication": {"mode": "snapshot"},
+      "backup": false
+    },
+    "watchtower": {
+      "description": "Automated image updater per carrier (vault/DB labels disable)",
+      "kind": "container",
+      "placement": "replicated",
+      "carriers": ["node-a", "node-b"],
+      "compose_dir": "$FLUID_ROOT/assets/compose/watchtower",
+      "compose_file": "compose.yaml",
+      "project_name": "fluid-watchtower",
+      "health": {"type": "docker", "container": "watchtower"},
+      "backup": false
+    }
+  }
+}

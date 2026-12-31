@@ -159,7 +159,7 @@ class TestAppBundlePackExtract(unittest.TestCase):
                 mock.patch("fluid.ops.tailscale.tailscale_status", return_value={}),
                 mock.patch("fluid.ops.tailscale.is_peer_known_offline", return_value=False),
                 mock.patch.object(
-                    bundle, "_fetch_peer_bundles", return_value=("http://100.64.0.1:7676", {"web": sha})
+                    bundle, "_fetch_peer_bundles_and_meta", return_value=("http://100.64.0.1:7676", {"web": sha}, {})
                 ),
                 mock.patch.object(bundle, "_download_bundle_from_peer", return_value=(archive, sha)),
             ):

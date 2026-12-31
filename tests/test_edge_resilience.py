@@ -109,7 +109,7 @@ def test_stacks_jsonc_traefik_replicated() -> None:
     text = re.sub(
         r"(?m)^[ \t]*//.*\n",
         "",
-        (ROOT / "assets" / "stacks.jsonc").read_text(encoding="utf-8"),
+        (ROOT / "assets" / "stacks.jsonc.example").read_text(encoding="utf-8"),
     )
     stacks = json.loads(text)
     st = stacks["stacks"]["traefik"]
@@ -178,7 +178,7 @@ def test_write_mesh_fallback_idempotent() -> None:
 def test_acme_has_certs_detection() -> None:
     assert not _acme_has_certs(b"")
     assert not _acme_has_certs(b'{"myresolver": {"Certificates": null}}')
-    assert _acme_has_certs(b'{"myresolver": {"Certificates": [{"domain": {"main": "kpihx-labs.com"}}]}}')
+    assert _acme_has_certs(b'{"myresolver": {"Certificates": [{"domain": {"main": "example.com"}}]}}')
 
 
 def test_acme_sync_uses_http_only_no_ssh() -> None:
@@ -187,7 +187,7 @@ def test_acme_sync_uses_http_only_no_ssh() -> None:
     assert "try_get_peer" in src
 
     acme_payload = json.dumps(
-        {"myresolver": {"Certificates": [{"domain": {"main": "kpihx-labs.com"}}]}}
+        {"myresolver": {"Certificates": [{"domain": {"main": "example.com"}}]}}
     ).encode("utf-8")
     infra = {
         "infras": {
@@ -265,7 +265,7 @@ def test_acme_sync_fail_closed_when_peer_unreachable() -> None:
 
 def test_acme_http_endpoint_reports_state_without_ssh() -> None:
     acme_payload = json.dumps(
-        {"myresolver": {"Certificates": [{"domain": {"main": "kpihx-labs.com"}}]}}
+        {"myresolver": {"Certificates": [{"domain": {"main": "example.com"}}]}}
     ).encode("utf-8")
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

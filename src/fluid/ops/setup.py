@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from fluid.core import logging as fluidlog
-from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
+from fluid.core.paths import ENV_FILE, ROOT, fluid_config_path, infras_path, load_all_stacks
 
 SYSTEMD_SRC = ROOT / "assets" / "systemd"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
@@ -212,7 +212,7 @@ def with_restart_policy(
     failures so they cannot loop every RestartSec forever, while healthy timer
     activations are accounted for via `derived_start_limit_burst`. Idempotent, additive.
     """
-    config = cfg if cfg is not None else load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    config = cfg if cfg is not None else load_jsonc(fluid_config_path())
     limit_interval = int(
         interval_sec if interval_sec is not None else require(config, "setup.restart_interval_sec")
     )
@@ -852,9 +852,9 @@ def main() -> int:
 
     # load_all_stacks imported at module level
 
-    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    cfg = load_jsonc(fluid_config_path())
     stacks = load_all_stacks()
-    infra = load_jsonc(ROOT / "assets" / "infras.json")
+    infra = load_jsonc(infras_path())
     if not ENV_FILE.is_file():
         raise SystemExit(
             f"FAIL: missing {ENV_FILE} — copy assets/.env.example before setup"

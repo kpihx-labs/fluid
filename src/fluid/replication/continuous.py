@@ -31,7 +31,7 @@ from typing import Any
 from xml.dom import minidom
 
 from fluid.core import logging as fluidlog
-from fluid.core.paths import ROOT
+from fluid.core.paths import ROOT, fluid_config_path, infras_path, stacks_manifest_path
 from fluid.ops.window import replication_of, successor_window_k, successors_of
 
 FULL_LINE_COMMENT = re.compile(r"^[ \t]*//")
@@ -52,17 +52,17 @@ def expand_path(p: str) -> Path:
 
 
 def load_cfg() -> dict[str, Any]:
-    p = Path(os.environ.get("FLUID_CONFIG", ROOT / "assets" / "fluid.jsonc"))
+    p = Path(os.environ.get("FLUID_CONFIG", fluid_config_path()))
     return parse_jsonc(p) if p.exists() else {}
 
 
 def load_stacks() -> dict[str, Any]:
-    p = Path(os.environ.get("FLUID_STACKS", ROOT / "assets" / "stacks.jsonc"))
+    p = Path(os.environ.get("FLUID_STACKS", stacks_manifest_path()))
     return parse_jsonc(p)
 
 
 def load_infra() -> dict[str, Any]:
-    p = Path(os.environ.get("FLUID_INFRA", ROOT / "assets" / "infras.json"))
+    p = Path(os.environ.get("FLUID_INFRA", infras_path()))
     if p.suffix == ".jsonc":
         return parse_jsonc(p)
     return json.loads(p.read_text(encoding="utf-8"))

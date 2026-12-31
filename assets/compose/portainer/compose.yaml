@@ -15,7 +15,7 @@ services:
     # Traefik routing via Docker labels on the active carrier; other carriers forward via mesh-fallback.
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.portainer.rule=Host(`portainer.kpihx-labs.com`)"
+      - "traefik.http.routers.portainer.rule=Host(`portainer.${FLUID_DOMAIN:-example.com}`)"
       - "traefik.http.routers.portainer.entrypoints=websecure"
       - "traefik.http.routers.portainer.tls=true"
       - "traefik.http.routers.portainer.tls.certresolver=myresolver"

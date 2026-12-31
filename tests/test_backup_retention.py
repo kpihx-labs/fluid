@@ -313,7 +313,7 @@ def test_integrity_gate_blocks_remote_and_local_rotation() -> None:
 
 
 def test_config_keep_is_two_everywhere() -> None:
-    cfg = bmod.load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    cfg = bmod.load_jsonc(ROOT / "assets" / "fluid.jsonc.example")
     assert cfg["backup"]["keep"] == 2
     assert cfg["snapshot"]["keep"] == 2
     # Frequencies unchanged.
@@ -322,9 +322,9 @@ def test_config_keep_is_two_everywhere() -> None:
     assert cfg["continuous"]["resync_interval_sec"] == 3600
     assert cfg["backup"]["interval_sec"] == 86400
 
-    stacks_text = (ROOT / "assets" / "stacks.jsonc").read_text(encoding="utf-8")
+    stacks_text = (ROOT / "assets" / "stacks.jsonc.example").read_text(encoding="utf-8")
     assert '"keep": 3' not in stacks_text
-    stacks = bmod.load_jsonc(ROOT / "assets" / "stacks.jsonc")
+    stacks = bmod.load_jsonc(ROOT / "assets" / "stacks.jsonc.example")
     repl_keeps = [
         st["replication"]["keep"]
         for st in stacks["stacks"].values()

@@ -288,7 +288,7 @@ All unit tests live in **`tests/`** at the skill root (`tests/test_*.py`). Run v
 
 **Fluid is agnostic of the hosting network, not of the public Internet.**
 
-- **Never hardcode as authoritative config** (compose, template, config, script, secret) any hosting-network value: campus/residential DNS (`129.104.x.x`, eduroam-style resolvers), LAN ranges (`10.10.10.x`), or another node's tailnet IP (`100.x.y.z` tied to a specific infra). Inject those at deploy time via env vars or secrets; prefer the node's MagicDNS name over its IP.
-- **Allowed hardcoded**: public network-independent values (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, public hostnames such as `*.kpihx-labs.com`), the MagicDNS resolver `100.100.100.100`, `127.0.0.1`, `0.0.0.0`, and tailnet suffixes (`*.tail<id>.ts.net`).
+- **Never hardcode as authoritative config** (compose, template, config, script, secret) any hosting-network value: campus/residential DNS (`129.104.x.x`, eduroam-style resolvers), LAN ranges (`192.0.2.x`), or another node's tailnet IP (`100.x.y.z` tied to a specific infra). Inject those at deploy time via env vars or secrets; prefer the node's MagicDNS name over its IP.
+- **Allowed hardcoded**: public network-independent values (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, public hostnames such as `*.example.com`), the MagicDNS resolver `100.100.100.100`, `127.0.0.1`, `0.0.0.0`, and tailnet suffixes (`*.tail<id>.ts.net`).
 - **Markdown docs stay generic**: any hosting-network IP or hostname may appear ONLY as a clearly-labeled *example* / historical illustration (`e.g. 129.104.x.x`, `<lan-ip>`), never as the documented truth or copy-pasteable value.
 - **DNS is per-infra**: each infra runs its own AdGuard; it resolves through MagicDNS and never depends on another infra's resolver. Node IP rewrites use the local node's MagicDNS name or a deploy-time variable.

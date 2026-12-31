@@ -44,7 +44,7 @@ def ensure_postgres_db(stack: str, compose_dir: Path) -> None:
         return
 
     pg_env = parse_env_file(ROOT / "assets" / "compose" / "postgres" / ".env")
-    pg_admin = pg_env.get("POSTGRES_USER", "").strip() or "kpihx"
+    pg_admin = pg_env.get("POSTGRES_USER", "").strip() or "postgres"
 
     role_sql = (
         "DO $$ BEGIN\n"

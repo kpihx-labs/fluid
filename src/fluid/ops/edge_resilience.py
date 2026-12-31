@@ -22,7 +22,7 @@ from typing import Any
 
 # Stacks that form the public edge (must stay up on every Docker carrier).
 EDGE_STACKS = ("traefik", "cloudflared")
-DEFAULT_PUBLIC_DOMAIN = "kpihx-labs.com"
+DEFAULT_PUBLIC_DOMAIN = os.environ.get("FLUID_DOMAIN", "example.com")
 MESH_HOP_HEADER = "X-Fluid-Mesh-Hop"
 MESH_FALLBACK_REL = Path("assets/traefik-dynamic/mesh-fallback.yml")
 ACME_JSON_REL = Path("assets/compose/traefik/letsencrypt/acme.json")
@@ -315,20 +315,20 @@ def public_path_alive(*, replica_traefik_up: dict[str, bool]) -> bool:
 
 
 def scenario_traefik_holder_falls_successor_keeps_edge() -> dict[str, Any]:
-    """Simulate: pve Traefik dies; ubuntu Traefik stays up; zombie must not stop ubuntu.
+    """Simulate: primary Traefik dies; secondary Traefik stays up; zombie must not stop secondary.
 
-    Models Cloudflare multi-connector failover: traffic can move to ubuntu's
-    cloudflared→https://traefik:443 path while pve is down.
+    Models Cloudflare multi-connector failover: traffic can move to secondary's
+    cloudflared->https://traefik:443 path while primary is down.
     """
     carriers = ["node-a", "node-b"]
-    # After crash: only ubuntu still runs Traefik
+    # After crash: only node-b still runs Traefik
     traefik_up = {
         "node-a": False,
         "node-b": True,
     }
     from fluid.ops.zombie_guard import should_stop_local_compose
 
-    # Replicated Traefik on ubuntu must never be swept as zombie
+    # Replicated Traefik on node-b must never be swept as zombie
     stop_ubuntu = should_stop_local_compose(
         placement="replicated",
         identity="node-b",

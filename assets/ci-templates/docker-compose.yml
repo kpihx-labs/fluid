@@ -12,7 +12,7 @@
 # Minimal include from any external app repo:
 #
 #   include:
-#     - project: 'kpihx-labs/fluid'
+#     - project: 'your-org/fluid'
 #       file: '/assets/ci-templates/docker-compose.yml'
 #
 #   variables:

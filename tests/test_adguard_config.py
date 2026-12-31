@@ -23,7 +23,7 @@ LIVE_SAMPLE = """\
 http:
   address: 0.0.0.0:80
 users:
-  - name: kpihx
+  - name: user
     password: $2y$05$not-a-real-hash-kept-verbatim
 dns:
   bootstrap_dns:
@@ -31,7 +31,7 @@ dns:
   upstream_dns:
     - 100.100.100.100
   rewrites:
-    - domain: '*.kpihx-labs.com'
+    - domain: '*.example.com'
       answer: 100.64.0.2
       enabled: true
   rewrites_enabled: true
@@ -44,10 +44,10 @@ filters:
 class TestAdguardSplitDns(unittest.TestCase):
     def test_template_declares_explicit_rewrites_and_loop_fix(self) -> None:
         text = TEMPLATE.read_text(encoding="utf-8")
-        self.assertNotIn("- domain: '*.kpihx-labs.com'", text)
+        self.assertNotIn("- domain: '*.example.com'", text)
         self.assertEqual(len(sync.FLUID_SERVICES), 15)
         for svc in sync.FLUID_SERVICES:
-            self.assertIn(f"- domain: {svc}.kpihx-labs.com", text)
+            self.assertIn(f"- domain: {svc}.${{FLUID_DOMAIN}}", text)
         self.assertIn("- domain: '*.homelab'", text)
         self.assertIn(sync.MAGICDNS_ROUTED, text)
         for doh in sync.DOH_UPSTREAMS:
@@ -69,9 +69,9 @@ class TestAdguardSplitDns(unittest.TestCase):
         self.assertIn("password: $2y$05$not-a-real-hash-kept-verbatim", new)
         self.assertIn("url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt", new)
         rewrites = sync.extract_block(new, "rewrites")
-        self.assertNotIn("*.kpihx-labs.com", rewrites)
+        self.assertNotIn("*.example.com", rewrites)
         for svc in sync.FLUID_SERVICES:
-            self.assertIn(f"- domain: {svc}.kpihx-labs.com", rewrites)
+            self.assertIn(f"- domain: {svc}.example.com", rewrites)
             self.assertIn("answer: 100.64.0.1", rewrites)
         self.assertIn("- domain: '*.homelab'", rewrites)
         upstream = sync.extract_block(new, "upstream_dns")

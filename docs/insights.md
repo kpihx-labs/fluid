@@ -13,7 +13,7 @@
 - **CLI compaction (2026-12-12):** removed carry/migrate/force-carry/up/force-release/down/unhold/check/sync/peers/leases as top-level names; `status` absorbs check/peers/leases; `place adopt|hold|all` absorb adopt/hold/place-all.
 - **Replication fix (2026-12-12):** snapshot-push crashed under `set -e` because `df` ran on missing `snapshot.root` before `mkdir` — timers looped exit 1. Also skip android successors for volume rsync. Syncthing: `ensure-syncthing.py` + compose `fluid-syncthing`; nextcloud data is host bind matching `data_path`.
 - **Snapshot transport (2026-12-22):** SSH/rsync + `id_ed25519_fluid` replaced by HTTP streaming tar.zst to `POST /api/v1/snapshot/upload`, authenticated with `Authorization: Bearer <FLUID_DEPLOY_TOKEN>`; the API image carries restic and commits uploads with keep-N retention. Notification feed mirrors Telegram events in the board UI with throttled successes.
-- **UI:** `fluid.kpihx-labs.com` on by default (`ui.enabled: true`); detach by removing `fluid-ui` service.
+- **UI:** `fluid.example.com` on by default (`ui.enabled: true`); detach by removing `fluid-ui` service.
 - **placement:** `single-writer` vs `replicated` in `stacks.jsonc`. **traefik** + cloudflared + gitlab-runner = replicated (public edge); postgres/vault/n8n = single-writer.
 - **Public edge (2026-12-12):** Traefik → replicated; watch `fluid_ensure_edge_replicas`; zombie never stops edge replicas; CF multi-connector failover. **Live origin = `https://traefik:443`** (verified API) — never invent `:80`. AGENTS: never purge compose/jsonc lines without knowing their role.
 - **GitLab Runner × Fluid CI (2026-12-12, purge auto-register 2026-12-12):** one tag per carrier = `infras.json` key. Register = **manual** (UI Create group runner → `gitlab-runner register --non-interactive`). No `FLUID_GITLAB_RUNNER_TOKEN` / no `runner-register.py`. Template `assets/ci-templates/docker-compose.yml` (`$CI_RUNNER_TAG` + job `fluid`). `fluid ci validate|list|render`. stacks.jsonc `ci{}` on stock-api/sapient.
@@ -26,32 +26,32 @@
 - **Logging:** `src/fluid/core/logging.py` (Python CLI, syslog/journal; no bash logging shim) → syslog tag `fluid` (journalctl -t fluid). Secrets redacted. systemd units: StandardOutput/Error=journal + SyslogIdentifier fluid-backup|fluid-snapshot|fluid-continuous|fluid-watch, `Restart=on-failure` / `RestartSec=5s`. See `docs/logging.md`.
 - **Zombie guarantee:** `fluid_sweep_zombies` every `watch` cycle — single-writer compose down if not active local holder (`src/fluid/ops/zombie_guard.py` + `tests/test_zombie_guard.py`). AGENTS.md INVIOLABLE.
 - **Tests:** all unit tests live under `tests/` (not `src/fluid/`); `make check` / `make test` run them.
-- **Remotes:** GitHub `kpihx-labs/fluid` + GitLab `kpihx-labs/skills/fluid`; archaeology on branch `old`.
-- **Stack names:** `kpihx-labs` (compose dir `portal/`).
-- **n8n host:** `n8n.kpihx-labs.com` ; webhooks `ops-hooks.kpihx-labs.com`.
+- **Remotes:** GitHub `fluid-org/fluid` + GitLab `fluid-org/skills/fluid`; archaeology on branch `old`.
+- **Stack names:** `fluid-org` (compose dir `portal/`).
+- **n8n host:** `n8n.example.com` ; webhooks `ops-hooks.example.com`.
 
 ## AdGuard split-DNS overhaul (2026-12-31)
 
 Both carriers (`node-a` + `node-b`) ran a blunt
-`*.kpihx-labs.com → <local-node-tailnet-ip>` rewrite plus
+`*.example.com → <local-node-tailnet-ip>` rewrite plus
 `upstream_dns: [100.100.100.100]`. After the Cloudflare Pages migration
-(apex + `ui`, `science`, `tech`, `homelab.kpihx-labs.com`, `stock-ai`, `sapient-ai`),
+(apex + `ui`, `science`, `tech`, `homelab.example.com`, `stock-ai`, `sapient-ai`),
 that wildcard hijacked the Pages hostnames to the local Traefik (HTTP 404), and
 removing it exposed a DNS loop: `100.100.100.100` (Tailscale MagicDNS) forwarded
 non-tailnet queries back into the local AdGuard / split-DNS path (timeouts on
 `dig @100.64.0.2`, `@100.64.0.1`, `@1.1.1.1`, `@8.8.8.8`, `@9.9.9.9` while
 egress DNS was firewalled; DoH `https://1.1.1.1/dns-query` resolved
-`tech.kpihx-labs.com → 188.114.97.2`).
+`tech.example.com → 188.114.97.2`).
 
 **Fix applied live on both carriers:**
 
-1. **Removed** `*.kpihx-labs.com` wildcard rewrite; **installed 15 explicit**
+1. **Removed** `*.example.com` wildcard rewrite; **installed 15 explicit**
    self-hosted Fluid service rewrites → `100.64.0.1` (live active carrier
    `node-a`; inject via `ADGUARD_REWRITE_TARGET` / `assets/infras.json`
    on redeploy, never hardcode a hosting-network resolver):
    `adminer`, `ai`, `cloud`, `cursor-go`, `dns`, `find`, `fluid`, `mongo`,
    `n8n`, `n8n-hooks`, `portainer`, `sapient-api`, `stock-api`, `traefik`,
-   `vault` (each `<svc>.kpihx-labs.com`) **+ `*.homelab` → `100.64.0.1`**.
+   `vault` (each `<svc>.example.com`) **+ `*.homelab` → `100.64.0.1`**.
 2. **Broke the upstream loop** with domain-routed MagicDNS + DoH + fallback
    (`bootstrap_dns: [100.100.100.100]` unchanged):
 
@@ -72,8 +72,8 @@ egress DNS was firewalled; DoH `https://1.1.1.1/dns-query` resolved
    and retains `dns.google` as the third DoH upstream.
 
 **Validation (live HTTP 200):** Cloudflare Pages domains resolved to Edge
-`188.114.96.2` / `188.114.97.2` — `kpihx-labs.com`, `ui`, `science`, `tech`,
-`homelab.kpihx-labs.com`, `stock-ai`, `sapient-ai` — while self-hosted
+`188.114.96.2` / `188.114.97.2` — `example.com`, `ui`, `science`, `tech`,
+`homelab.example.com`, `stock-ai`, `sapient-ai` — while self-hosted
 `cloud` (`302`), `ai`, `fluid` resolved to `100.64.0.1`.
 
 **Persisted for redeployments:** `assets/compose/adguard/AdGuardHome.yaml.template`

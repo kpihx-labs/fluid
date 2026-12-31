@@ -30,7 +30,7 @@ class _FakeHandler:
 
 class _FakeState:
     def __init__(self, tmp_dir: Path) -> None:
-        self.identity = "kpihx-test"
+        self.identity = "user-test"
         self._auto = True
         self._cont_dir = tmp_dir / "continuous"
         self._cont_dir.mkdir(parents=True, exist_ok=True)
@@ -52,12 +52,12 @@ class _FakeState:
             "stacks": {
                 "nextcloud": {
                     "placement": "single-writer",
-                    "carriers": ["kpihx-test"],
+                    "carriers": ["user-test"],
                     "replication": {"mode": "continuous", "data_path": "/tmp/nc"},
                 }
             }
         }
-        self.infra = {"infras": {"kpihx-test": {"tailscale_ips": ["100.64.0.1"]}}}
+        self.infra = {"infras": {"user-test": {"tailscale_ips": ["100.64.0.1"]}}}
         self.external_stacks_path = tmp_dir / "external-stacks.jsonc"
 
     def auto_enabled(self) -> bool:

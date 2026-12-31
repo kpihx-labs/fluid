@@ -6,8 +6,8 @@ Only `upstream_dns`, `bootstrap_dns` and `rewrites` are managed. Admin `users:`
 verbatim — never overwrite the root:0600 live config with a bare template.
 
 Migration guarded here:
-  * remove the blunt `*.kpihx-labs.com` wildcard rewrite so Cloudflare Pages
-    domains (apex, ui, science, tech, homelab.kpihx-labs.com, stock-ai,
+  * remove the blunt `*.${FLUID_DOMAIN}` wildcard rewrite so Cloudflare Pages
+    domains (apex, ui, science, tech, homelab.example.com, stock-ai,
     sapient-ai) resolve
     directly to Cloudflare Edge instead of local Traefik 404;
   * install the 15 explicit self-hosted Fluid service rewrites + `*.homelab`;
@@ -33,13 +33,14 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[2]  # ~/Labs/KpihX-Labs/fluid
+ROOT = HERE.parents[2]  # ~/fluid
 TEMPLATE = HERE / "AdGuardHome.yaml.template"
 CONF_PATH = "/opt/adguardhome/conf/AdGuardHome.yaml"
 MANAGED_KEYS = ("upstream_dns", "bootstrap_dns", "rewrites")
-PRIMARY_CARRIER = "node-a"
+PRIMARY_CARRIER = os.environ.get("FLUID_PRIMARY_CARRIER", "")
+FLUID_DOMAIN = os.environ.get("FLUID_DOMAIN", "example.com")
 
-# 15 explicit self-hosted Fluid services (never a *.kpihx-labs.com wildcard).
+# 15 explicit self-hosted Fluid services (never a *.${FLUID_DOMAIN} wildcard).
 FLUID_SERVICES = (
     "adminer",
     "ai",
@@ -116,6 +117,8 @@ def render_template(
 
     lines = []
     for line in text.splitlines():
+        if "${FLUID_DOMAIN}" in line:
+            line = line.replace("${FLUID_DOMAIN}", FLUID_DOMAIN)
         if "${ADGUARD_REWRITE_TARGET}" in line:
             lines.append(line.replace("${ADGUARD_REWRITE_TARGET}", target))
         elif "${ADGUARD_FALLBACK_DNS}" in line:
@@ -150,16 +153,16 @@ def replace_block(text: str, key: str, new_block: str) -> str:
     return "\n".join(lines[:start] + replacement + lines[end:]) + "\n"
 
 
-def assert_converged(text: str, expected: dict[str, str]) -> None:
+def assert_converged(text: str, expected: dict[str, str], domain: str = FLUID_DOMAIN) -> None:
     """Fail closed on wildcard rewrites, upstream loops or template drift."""
     for key in MANAGED_KEYS:
         actual = extract_block(text, key)
         assert actual == expected[key], f"`{key}:` drift — run sync-adguard-config.py"
 
     rewrites = expected["rewrites"]
-    assert "- domain: '*.kpihx-labs.com'" not in rewrites, "wildcard rewrite forbidden"
+    assert f"- domain: '*.{domain}'" not in rewrites, "wildcard rewrite forbidden"
     for svc in FLUID_SERVICES:
-        assert f"- domain: {svc}.kpihx-labs.com" in rewrites, svc
+        assert f"- domain: {svc}.{domain}" in rewrites, svc
     assert "- domain: '*.homelab'" in rewrites, "*.homelab rewrite missing"
 
     upstream = expected["upstream_dns"]
@@ -184,8 +187,9 @@ def converge(
     for key in MANAGED_KEYS:
         out = replace_block(out, key, expected[key])
     assert_converged(out, expected)
-    assert "*.kpihx-labs.com" not in extract_block(out, "rewrites"), (
-        "wildcard *.kpihx-labs.com rewrite survived convergence"
+    domain = FLUID_DOMAIN
+    assert f"*.{domain}" not in extract_block(out, "rewrites"), (
+        f"wildcard *.{domain} rewrite survived convergence"
     )
     return out, out != raw
 

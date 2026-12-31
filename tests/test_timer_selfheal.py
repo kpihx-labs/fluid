@@ -192,8 +192,8 @@ def test_timer_needs_rearm_with_elapsed_and_infinity() -> None:
 def test_service_unit_bounds_restart_storms() -> None:
     base = "[Unit]\nDescription=Test\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n"
     patched = setup.with_restart_policy(base)
-    burst = setup.require(setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc"), "setup.restart_burst")
-    interval = setup.require(setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc"), "setup.restart_interval_sec")
+    burst = setup.require(setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc.example"), "setup.restart_burst")
+    interval = setup.require(setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc.example"), "setup.restart_interval_sec")
     assert f"StartLimitBurst={burst}" in patched.split("[Service]")[0]
     assert f"StartLimitIntervalSec={interval}" in patched.split("[Service]")[0]
     assert "Restart=on-failure" in patched
@@ -231,7 +231,7 @@ def test_rearm_elapsed_timers_rearms_only_enabled_stuck_units() -> None:
 
 
 def test_start_limit_burst_derived_from_configured_timer_interval() -> None:
-    cfg = setup.load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    cfg = setup.load_jsonc(ROOT / "assets" / "fluid.jsonc.example")
     watch_sec = int(setup.require(cfg, "sync.watch_sec"))
     window = int(setup.require(cfg, "setup.restart_interval_sec"))
     margin = int(setup.require(cfg, "setup.restart_burst_margin"))

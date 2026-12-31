@@ -1,5 +1,5 @@
 # Fluid P2P peer API — host network for Tailscale :7676.
-# Board UI is deployed separately via fluid-board submodule (fluid.kpihx-labs.com).
+# Board UI is deployed separately via fluid-board submodule (fluid.${FLUID_DOMAIN:-example.com}).
 services:
   fluid:
     build:
@@ -34,7 +34,10 @@ services:
       FLUID_SKILL_DIR: /fluid
       HOSTNAME: ${HOSTNAME:-}
     volumes:
-      - ${FLUID_ASSETS_DIR:-../../}:/config:ro
+      # File-level mounts dereference host symlinks (e.g. ~/.config/fluid/*.jsonc -> private ops store)
+      - ${FLUID_CONFIG_FILE:-${HOME}/.config/fluid/fluid.jsonc}:/config/fluid.jsonc:ro
+      - ${FLUID_STACKS_FILE:-${HOME}/.config/fluid/stacks.jsonc}:/config/stacks.jsonc:ro
+      - ${FLUID_INFRA_FILE:-${HOME}/.config/fluid/infras.json}:/config/infras.json:ro
       # rw: __config__ reconciliation writes the local external-stacks.jsonc cache atomically
       - ${HOME}/.config/fluid:/config-ext:rw
       - ${FLUID_ROOT:-../../..}:/fluid

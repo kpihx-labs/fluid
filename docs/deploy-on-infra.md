@@ -4,7 +4,7 @@
 Host addenda (OS packages + identity gates): [`deploy-pve-debian.md`](deploy-pve-debian.md).
 Failover doctrine: [`multi-node-failover.md`](multi-node-failover.md).
 
-- **Repo**: `$HOME/Labs/KpihX-Labs/fluid` (autonomous git repo; `fluid-board/` is a decoupled submodule).
+- **Repo**: `$HOME/Labs/Fluid-Labs/fluid` (autonomous git repo; `fluid-board/` is a decoupled submodule).
 - **CLI**: `fluid` (100% Python, installed via `make install` / `uv tool install --force --reinstall .`).
 - **Control Plane**: Unified `fluid.ops` registry (`CLI ⇄ /api/v1 ⇄ fluid-board UI`).
 - **Config (non-secret)**: `assets/infras.json`, `assets/fluid.jsonc`, `assets/stacks.jsonc`, `~/.config/fluid/external-stacks.jsonc`.
@@ -29,7 +29,7 @@ Checklist:
 - [ ] Node declared in `assets/infras.json` (key, MagicDNS, `tailscale_ips`).
 - [ ] Port **7676** reachable over Tailscale (Fluid P2P API `/api/v1`).
 - [ ] Host DNS is agnostic and persistent across reboots:
-  - On VMs behind Proxmox (`node-a`): host DNS points to the `kpihx-pve` `dnsmasq` relay (`10.10.10.1`), `cloud-init` network override is disabled (`/etc/cloud/cloud-init.disabled`), and Docker waits for network/DNS (`wait-network-dns.conf` systemd drop-in).
+  - On VMs behind Proxmox (`node-a`): host DNS points to the `hypervisor-a` `dnsmasq` relay (`192.0.2.1`), `cloud-init` network override is disabled (`/etc/cloud/cloud-init.disabled`), and Docker waits for network/DNS (`wait-network-dns.conf` systemd drop-in).
   - On workstations (`node-b`): `systemd-resolved` + Tailscale MagicDNS active.
 - [ ] Enough free disk (≥40 GB recommended if carrying stateful stacks).
 
@@ -38,11 +38,11 @@ Checklist:
 ## 1. Clone Fluid & Install CLI
 
 ```bash
-mkdir -p "$HOME/Labs/KpihX-Labs"
-cd "$HOME/Labs/KpihX-Labs"
-git clone git@gitlab.com:kpihx-labs/fluid.git
+mkdir -p "$HOME/Labs/Fluid-Labs"
+cd "$HOME/Labs/Fluid-Labs"
+git clone git@gitlab.com:fluid-org/fluid.git
 cd fluid
-git remote add github git@github.com:kpihx-labs/fluid.git 2>/dev/null || true
+git remote add github git@github.com:fluid-org/fluid.git 2>/dev/null || true
 make check
 make install
 fluid --version
@@ -57,7 +57,7 @@ General fleet secrets live **only** in `~/.config/fluid/.env` (mode `600`, never
 
 ```bash
 mkdir -p "$HOME/.config/fluid"
-cp "$HOME/Labs/KpihX-Labs/fluid/.env.example" "$HOME/.config/fluid/.env"
+cp "$HOME/Labs/Fluid-Labs/fluid/.env.example" "$HOME/.config/fluid/.env"
 chmod 600 "$HOME/.config/fluid/.env"
 ```
 
@@ -93,7 +93,7 @@ Also ensure backup/sync tools are installed (`gpg`, `sqlite3`, `rclone`, `uv`).
 Copy each `.env.example` to `.env` (`chmod 600`) for the stacks this carrier will run:
 
 ```bash
-F="$HOME/Labs/KpihX-Labs/fluid/assets/compose"
+F="$HOME/Labs/Fluid-Labs/fluid/assets/compose"
 for s in traefik cloudflared postgres mongo nextcloud n8n; do
   if [[ -f "$F/$s/.env.example" && ! -f "$F/$s/.env" ]]; then
     cp "$F/$s/.env.example" "$F/$s/.env"
@@ -107,9 +107,9 @@ done
 |---|---|
 | `traefik` | `CLOUDFLARE_DNS_API_TOKEN` (Zone Read + DNS Edit), `TRAEFIK_BASICAUTH_USERS` (`htpasswd -nB`, `$` doubled as `$$`), `ACME_EMAIL` |
 | `cloudflared` | `CF_TUNNEL_TOKEN` (shared Zero Trust tunnel `fluid` connector token) |
-| `adguard` | Converge `conf/AdGuardHome.yaml` via `assets/compose/adguard/sync-adguard-config.py` (`AdGuardHome.yaml.template`: `'[/ts.net/]100.100.100.100'` + DoH + fallback; **15 explicit** self-hosted Fluid rewrites + `*.homelab`, **no** `*.kpihx-labs.com` wildcard) |
+| `adguard` | Converge `conf/AdGuardHome.yaml` via `assets/compose/adguard/sync-adguard-config.py` (`AdGuardHome.yaml.template`: `'[/ts.net/]100.100.100.100'` + DoH + fallback; **15 explicit** self-hosted Fluid rewrites + `*.homelab`, **no** `*.example.com` wildcard) |
 | `vaultwarden` | No `.env` required (`DOMAIN`/`SIGNUPS_ALLOWED` in `compose.yaml`) |
-| `postgres` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=fluid` (TLS enabled; apps use their own DBs: `kpihx_labs`, `stockline`, `n8n`, `nextcloud`) |
+| `postgres` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=fluid` (TLS enabled; apps use their own DBs: `user_labs`, `stockline`, `n8n`, `nextcloud`) |
 | `mongo` | `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD` (TLS + CA) |
 | `nextcloud` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=nextcloud` (also used by `nextcloud-sftp` sidecar on `:2224`, or set `NEXTCLOUD_SFTP_PASSWORD`) |
 | `n8n` | Postgres creds, `N8N_HOST`, `N8N_EDITOR_BASE_URL`, `WEBHOOK_URL`, `N8N_ENCRYPTION_KEY` |
@@ -144,7 +144,7 @@ replace it with a bare template. Converge only `upstream_dns`, `bootstrap_dns` a
 `rewrites` from the versioned `AdGuardHome.yaml.template`:
 
 ```bash
-cd ~/Labs/KpihX-Labs/fluid/assets/compose/adguard
+cd ~/fluid/assets/compose/adguard
 python3 sync-adguard-config.py --container adguard --restart   # live carrier (backup .bak-sync)
 python3 sync-adguard-config.py --container adguard --check      # read-only drift gate
 # Host-file mode when running as root:
@@ -154,7 +154,7 @@ python3 sync-adguard-config.py --file conf/AdGuardHome.yaml --target 100.64.0.1
 `--target` defaults to the primary carrier IP from `assets/infras.json` (override with
 `ADGUARD_REWRITE_TARGET` / `TAILNET_IP`); `--fallback-dns` defaults to the deploy-time
 hosting-network upstream already present in the live config (`ADGUARD_FALLBACK_DNS`
-overrides). The script fails closed if a `*.kpihx-labs.com` wildcard rewrite or a bare
+overrides). The script fails closed if a `*.example.com` wildcard rewrite or a bare
 `100.100.100.100` upstream reappears. See `docs/insights.md` for the full split-DNS map.
 
 Then place **single-writer / stateful stacks** (only on the intended active holder; `--soft` skips if another peer already holds the lease):
@@ -177,7 +177,7 @@ fluid status
 ## 6. External CI Stacks & GitLab Runner
 
 ### Policy — One Group Runner per Infra
-Each carrier that runs GitLab CI deploys gets **one group runner** on `gitlab.com/groups/kpihx-labs/-/runners` with description and tag equal to its `assets/infras.json` key (e.g. `node-a`, `node-b`).
+Each carrier that runs GitLab CI deploys gets **one group runner** on `gitlab.com/groups/fluid-org/-/runners` with description and tag equal to its `assets/infras.json` key (e.g. `node-a`, `node-b`).
 
 ```bash
 curl -L https://packages.gitlab.com/install/repositories/runner/gitlab-runner/script.deb.sh | sudo bash
@@ -192,11 +192,11 @@ sudo gitlab-runner verify
 ```
 
 ### Shared CI Template
-External app repos (`fluid-board`, `kpihx-labs`, `stock-api`, `sapient-ai`, `cursor-go-proxy`) include:
+External app repos (`fluid-board`, `fluid-org`, `stock-api`, `sapient-ai`, `cursor-go-proxy`) include:
 
 ```yaml
 include:
-  - project: 'kpihx-labs/fluid'
+  - project: 'fluid-org/fluid'
     file: '/assets/ci-templates/docker-compose.yml'
 
 variables:
@@ -209,8 +209,8 @@ variables:
 ```
 
 ### `fluid-board` Control Plane CI/CD Variables
-Before deploying `fluid-board`, set these project CI/CD variables on `kpihx-labs/fluid-board`:
-- `FLUID_BOARD_ADMIN_USER` (e.g. `kpihx`)
+Before deploying `fluid-board`, set these project CI/CD variables on `fluid-org/fluid-board`:
+- `FLUID_BOARD_ADMIN_USER` (e.g. `user`)
 - `FLUID_BOARD_ADMIN_PASSWORD` (masked)
 - `FLUID_BOARD_SESSION_SECRET` (64-char random hex, masked)
 - `FLUID_DEPLOY_TOKEN` is automatically inherited from `~/.config/fluid/.env` on the carrier host during the `deploy` job (`umask 077`).
@@ -243,24 +243,24 @@ fluid notify test "Carrier online"
 1. `fluid status` → API UP, peers reachable, leases clean.
 2. `curl -s http://127.0.0.1:7676/api/v1/ops` → 20 operations registered.
 3. Cloudflare Zero Trust → tunnel **`fluid`** connector Healthy.
-4. `https://fluid.kpihx-labs.com/health` → `HTTP 200` (`auth_configured: true`).
+4. `https://fluid.example.com/health` → `HTTP 200` (`auth_configured: true`).
 5. `fluid backup all` once after initial data restore.
 6. Cold reboot test → verify `systemd-resolved`, Tailscale, Docker and all containers recover automatically with zero manual commands.
 
 | Service | URL |
 |---|---|
-| Portal | https://kpihx-labs.com |
-| Fluid Board (Control Plane) | https://fluid.kpihx-labs.com |
-| Vaultwarden | https://vault.kpihx-labs.com |
-| AdGuard DNS | https://dns.kpihx-labs.com |
-| Adminer (PostgreSQL) | https://adminer.kpihx-labs.com |
-| Mongo Express | https://mongo.kpihx-labs.com |
-| Nextcloud (Web + SFTP `:2223`) | https://cloud.kpihx-labs.com |
-| n8n | https://n8n.kpihx-labs.com |
-| n8n Webhooks | https://ops-hooks.kpihx-labs.com |
-| Stockline API | https://stock-api.kpihx-labs.com |
-| Sapient AI UI / API | https://sapient-ai.kpihx-labs.com · https://sapient-api.kpihx-labs.com |
-| Cursor Go Proxy | https://cursor-go.kpihx-labs.com |
-| Portainer | https://portainer.kpihx-labs.com |
-| Proxmox VE | https://proxmox.kpihx-labs.com |
-| Traefik Dashboard | https://traefik.kpihx-labs.com |
+| Portal | https://example.com |
+| Fluid Board (Control Plane) | https://fluid.example.com |
+| Vaultwarden | https://vault.example.com |
+| AdGuard DNS | https://dns.example.com |
+| Adminer (PostgreSQL) | https://adminer.example.com |
+| Mongo Express | https://mongo.example.com |
+| Nextcloud (Web + SFTP `:2223`) | https://cloud.example.com |
+| n8n | https://n8n.example.com |
+| n8n Webhooks | https://ops-hooks.example.com |
+| Stockline API | https://stock-api.example.com |
+| Sapient AI UI / API | https://sapient-ai.example.com · https://sapient-api.example.com |
+| Cursor Go Proxy | https://cursor-go.example.com |
+| Portainer | https://portainer.example.com |
+| Proxmox VE | https://proxmox.example.com |
+| Traefik Dashboard | https://traefik.example.com |

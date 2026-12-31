@@ -32,7 +32,8 @@ def main() -> int:
     assert rep["data_path"]
     assert rep["interval_sec"] == 30
 
-    identity = "node-a"
+    carriers = (stacks.get("stacks") or {})["nextcloud"]["carriers"]
+    identity = carriers[0]
     root, meta = build_config_xml(
         identity=identity,
         cfg=cfg,
@@ -54,7 +55,7 @@ def main() -> int:
 
     # Successor view: receiveonly
     root2, _ = build_config_xml(
-        identity="node-b",
+        identity=carriers[1],
         cfg=cfg,
         stacks=stacks,
         infra=infra,

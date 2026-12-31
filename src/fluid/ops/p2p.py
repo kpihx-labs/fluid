@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fluid.core import logging as fluidlog
-from fluid.core.paths import ROOT, load_all_stacks
+from fluid.core.paths import ROOT, fluid_config_path, infras_path, load_all_stacks, stacks_manifest_path
 from fluid.core.peer_url import (
     evaluate_mesh_alignment,
     peer_base_candidates,
@@ -45,19 +45,19 @@ def parse_jsonc(path: Path) -> dict[str, Any]:
 
 
 def load_cfg() -> dict[str, Any]:
-    p = Path(os.environ.get("FLUID_CONFIG", ROOT / "assets" / "fluid.jsonc"))
+    p = Path(os.environ.get("FLUID_CONFIG", fluid_config_path()))
     return parse_jsonc(p) if p.exists() else {}
 
 
 def load_stacks() -> dict[str, Any]:
     # load_all_stacks imported at module level
 
-    p = Path(os.environ.get("FLUID_STACKS", ROOT / "assets" / "stacks.jsonc"))
+    p = Path(os.environ.get("FLUID_STACKS", stacks_manifest_path()))
     return load_all_stacks(stacks_path=p)
 
 
 def load_infra() -> dict[str, Any]:
-    p = Path(os.environ.get("FLUID_INFRA", ROOT / "assets" / "infras.json"))
+    p = Path(os.environ.get("FLUID_INFRA", infras_path()))
     if p.suffix == ".jsonc":
         return parse_jsonc(p)
     return json.loads(p.read_text(encoding="utf-8"))

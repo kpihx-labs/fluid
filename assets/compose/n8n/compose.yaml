@@ -17,8 +17,8 @@ services:
       - DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false
       - N8N_PORT=5678
       - N8N_PROTOCOL=https
-      - N8N_EDITOR_BASE_URL=https://n8n.kpihx-labs.com
-      - WEBHOOK_URL=https://n8n-hooks.kpihx-labs.com
+      - N8N_EDITOR_BASE_URL=https://n8n.${FLUID_DOMAIN:-example.com}
+      - WEBHOOK_URL=https://n8n-hooks.${FLUID_DOMAIN:-example.com}
       - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
       - GENERIC_TIMEZONE=Europe/Paris
       - TZ=Europe/Paris
@@ -34,13 +34,13 @@ services:
       - n8n_data:/home/node/.n8n
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.n8n-private.rule=Host(`n8n.kpihx-labs.com`)"
+      - "traefik.http.routers.n8n-private.rule=Host(`n8n.${FLUID_DOMAIN:-example.com}`)"
       - "traefik.http.routers.n8n-private.entrypoints=websecure"
       - "traefik.http.routers.n8n-private.tls=true"
       - "traefik.http.routers.n8n-private.tls.certresolver=myresolver"
       - "traefik.http.routers.n8n-private.middlewares=n8n-headers"
       - "traefik.http.services.n8n.loadbalancer.server.port=5678"
-      - "traefik.http.routers.n8n-webhooks.rule=Host(`n8n-hooks.kpihx-labs.com`) && (PathPrefix(`/webhook`) || PathPrefix(`/webhook-test`) || PathPrefix(`/webhook-waiting`))"
+      - "traefik.http.routers.n8n-webhooks.rule=Host(`n8n-hooks.${FLUID_DOMAIN:-example.com}`) && (PathPrefix(`/webhook`) || PathPrefix(`/webhook-test`) || PathPrefix(`/webhook-waiting`))"
       - "traefik.http.routers.n8n-webhooks.entrypoints=websecure"
       - "traefik.http.routers.n8n-webhooks.tls=true"
       - "traefik.http.routers.n8n-webhooks.tls.certresolver=myresolver"

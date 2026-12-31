@@ -3,7 +3,7 @@
 ## Model
 
 Every peer runs its own **`fluid`** HTTP API (Tailscale). No central board.
-Stack name is **`fluid`**. Human UI at `fluid.kpihx-labs.com` is **on by default**
+Stack name is **`fluid`**. Human UI at `fluid.example.com` is **on by default**
 (`assets/fluid.jsonc` → `ui.enabled`).
 
 Source of truth:
@@ -26,7 +26,7 @@ Underlay = **Tailscale**. Cloudflare = public edge only.
 
 ## Public edge (Traefik + cloudflared) — GRAVÉ
 
-Path (verified live Cloudflare tunnel `kpihx-labs`, API GET configurations +
+Path (verified live Cloudflare tunnel `fluid-org`, API GET configurations +
 `k-cloudflare` → `references/tunnel-ingress-traefik.md`):
 
 **browser → Cloudflare Tunnel → `cloudflared` (réseau Docker `proxy`) → `https://traefik:443` (`noTLSVerify: true`) → routers Traefik → apps.**

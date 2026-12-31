@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fluid.core import logging as fluidlog
-from fluid.core.paths import ENV_FILE, ROOT, load_all_stacks
+from fluid.core.paths import ENV_FILE, ROOT, fluid_config_path, load_all_stacks
 from fluid.replication.sqlite_archive import write_sqlite_archive
 from fluid.validate.assets import assert_sqlite_timeout_sec
 
@@ -615,7 +615,7 @@ def backup_sqlite_volume(name: str, st: dict, spec: dict, dest: Path, stamp: str
                 ["gzip", "-c"],
                 volume=vol,
                 sqlite_timeout_sec=assert_sqlite_timeout_sec(
-                    load_jsonc(ROOT / "assets" / "fluid.jsonc")
+                    load_jsonc(fluid_config_path())
                 ),
             )
             encrypted = maybe_encrypt(staged, bcfg)
@@ -752,7 +752,7 @@ def run_backup(target: str) -> int:
     fluidlog.step("backup run target=%s", target)
     fluidlog.debug("config: loaded stacks.jsonc + fluid.jsonc (secrets from .env, not logged)")
     stacks = load_all_stacks()
-    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    cfg = load_jsonc(fluid_config_path())
     bcfg = cfg_backup(cfg)
     if "enabled" not in bcfg:
         raise SystemExit("FAIL: fluid.jsonc backup.enabled required")

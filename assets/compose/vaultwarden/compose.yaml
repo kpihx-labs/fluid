@@ -7,14 +7,14 @@ services:
     # Non-secret public config inlined: no .env needed for this stack.
     environment:
       - SIGNUPS_ALLOWED=false
-      - DOMAIN=https://vault.kpihx-labs.com
+      - DOMAIN=https://vault.${FLUID_DOMAIN:-example.com}
     volumes:
       - vaultwarden_data:/data
     networks:
       - proxy
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.vault.rule=Host(`vault.kpihx-labs.com`)"
+      - "traefik.http.routers.vault.rule=Host(`vault.${FLUID_DOMAIN:-example.com}`)"
       - "traefik.http.routers.vault.entrypoints=websecure"
       - "traefik.http.routers.vault.tls=true"
       - "traefik.http.routers.vault.tls.certresolver=myresolver"

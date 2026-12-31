@@ -8,7 +8,7 @@ import pathlib
 import re
 import sys
 
-from fluid.core.paths import ENV_FILE, ROOT
+from fluid.core.paths import ENV_FILE, ROOT, fluid_config_path, infras_path, stacks_manifest_path
 
 
 BACKUP_METHODS = frozenset({"sqlite-volume", "pg-dump", "docker-volume", "paths"})
@@ -89,9 +89,9 @@ def assert_no_hardcoded_identity(systemd_dir: pathlib.Path) -> None:
 
 
 def main() -> int:
-    stacks = load_jsonc(ROOT / "assets" / "stacks.jsonc")
-    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
-    infra = json.loads((ROOT / "assets" / "infras.json").read_text(encoding="utf-8"))
+    stacks = load_jsonc(stacks_manifest_path())
+    cfg = load_jsonc(fluid_config_path())
+    infra = json.loads((infras_path()).read_text(encoding="utf-8"))
     assert "fluid" in stacks.get("stacks", {}), "missing stack fluid"
     assert stacks["order"][0] == "fluid", "fluid must be first in order"
     assert cfg.get("ui", {}).get("enabled") is True, "ui.enabled should be true"
@@ -111,7 +111,7 @@ def main() -> int:
     assert snap_keep is not None and int(snap_keep) >= 1, "snapshot.keep required and >= 1"
     assert_sqlite_timeout_sec(cfg)
     assert_failover_sync(cfg)
-    assert "node-b" in (infra.get("infras") or {}), "infras.json incomplete"
+    assert len(infra.get("infras") or {}) >= 1, "infras.json incomplete"
 
     deploy = cfg.get("deploy") or {}
     assert isinstance(deploy, dict), "deploy section required"
@@ -189,8 +189,8 @@ def main() -> int:
     # (k-cloudflare: https://traefik:443) — do not invent :80 in validators.
     tr = stacks["stacks"]["traefik"]
     assert tr.get("placement") == "replicated", "traefik must be placement=replicated"
-    assert tr.get("carriers") == ["node-a", "node-b"], (
-        "traefik carriers must be Linux Docker peers (node-a, node-b)"
+    assert len(tr.get("carriers") or []) >= 1, (
+        "traefik carriers must list at least one Linux Docker peer"
     )
     assert int((tr.get("health") or {}).get("port") or 0) == 443, "traefik health.port=443"
     cf = stacks["stacks"]["cloudflared"]
@@ -216,14 +216,14 @@ def main() -> int:
         "AdGuard template + sync script required to survive redeployments"
     )
     tmpl_body = adguard_tmpl.read_text(encoding="utf-8")
-    assert "- domain: '*.kpihx-labs.com'" not in tmpl_body, (
-        "blunt *.kpihx-labs.com wildcard rewrite must stay removed"
+    assert "- domain: '*.${FLUID_DOMAIN}'" not in tmpl_body, (
+        "blunt wildcard rewrite must stay removed"
     )
     for svc in (
         "adminer", "ai", "cloud", "cursor-go", "dns", "find", "fluid", "mongo",
         "n8n", "n8n-hooks", "portainer", "sapient-api", "stock-api", "traefik", "vault",
     ):
-        assert f"- domain: {svc}.kpihx-labs.com" in tmpl_body, f"AdGuard template missing {svc}"
+        assert f"- domain: {svc}.${{FLUID_DOMAIN}}" in tmpl_body, f"AdGuard template missing {svc}"
     assert "- domain: '*.homelab'" in tmpl_body, "AdGuard template missing *.homelab"
     assert "'[/ts.net/]100.100.100.100'" in tmpl_body, "AdGuard template missing domain-routed MagicDNS"
     assert "https://1.1.1.1/dns-query" in tmpl_body, "AdGuard template missing Cloudflare DoH"
@@ -238,10 +238,11 @@ def main() -> int:
         "docker" + "-host",
     )
     # Allowed exact AdGuard split-DNS tokens (the rewrite domain `*.homelab` and
-    # the Cloudflare Pages hostname `homelab.kpihx-labs.com` are NOT legacy host labels).
+    # public hostnames are NOT legacy host labels).
     allowed = (
         "*." + "home" + "lab",
-        "home" + "lab" + ".kpihx-labs.com",
+        "home" + "lab" + ".example.com",
+        "home" + "lab" + ".${fluid_domain}",
     )
     skip_parts = {".git", "__pycache__", "node_modules", ".venv"}
     skip_files = {"validate-assets.py"}  # self; tokens only appear as concatenations above
@@ -264,7 +265,7 @@ def main() -> int:
         for bad in banned:
             assert bad not in low, f"forbidden token {bad!r} in {path.relative_to(ROOT)}"
 
-    for key in ("node-a", "node-b", "node-c"):
+    for key in list((infra.get("infras") or {}).keys()):
         assert key in (infra.get("infras") or {}), f"infras.json missing {key}"
 
     # CI template + ops tools (GitLab Runner × Fluid)

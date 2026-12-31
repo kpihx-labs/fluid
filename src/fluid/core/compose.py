@@ -28,7 +28,7 @@ def current_infra() -> str:
 
     Order: FLUID_IDENTITY > Tailscale Self (DNSName, TailscaleIPs, HostName) > hostname.
     Never returns an unknown identity: a short OS hostname that differs from its
-    infra key (e.g. `pve-debian` vs `node-a`) would compare unequal to
+    infra key (e.g. `node-short` vs `node-a`) would compare unequal to
     lease holders and trigger zombie compose stops.
     """
     infras = (load_infras().get("infras") or {})

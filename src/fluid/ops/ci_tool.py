@@ -14,10 +14,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fluid.core.paths import ROOT, external_stacks_path, load_jsonc
+from fluid.core.paths import ROOT, external_stacks_path, infras_path, load_jsonc
 
 EXTERNAL_STACKS_FILE = external_stacks_path()
-INFRAS_FILE = ROOT / "assets" / "infras.json"
+INFRAS_FILE = infras_path()
 TEMPLATE_FILE = ROOT / "assets" / "ci-templates" / "docker-compose.yml"
 
 
@@ -121,7 +121,7 @@ def cmd_render(stack: str) -> int:
     cfile = st.get("compose_file") or "docker-compose.yml"
     print(
         f"""include:
-  - project: 'kpihx-labs/skills/fluid'
+  - project: 'your-org/fluid'
     file: '/assets/ci-templates/docker-compose.yml'
 
 variables:

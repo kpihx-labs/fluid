@@ -11,3 +11,11 @@ assets/compose/adguard/work/
 assets/compose/adguard/conf/AdGuardHome.yaml
 assets/compose/traefik/letsencrypt/
 assets/traefik-dynamic/mesh-fallback.yml
+
+# Concrete operator configs live in ~/.config/fluid/ (never commit)
+assets/fluid.jsonc
+assets/infras.json
+assets/stacks.jsonc
+assets/traefik-dynamic/proxmox-proxy.yml
+assets/compose/nextcloud/assetlinks.json
+assets/compose/nextcloud/vdirsyncer.conf

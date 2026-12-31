@@ -12,30 +12,36 @@ from typing import Any
 _JSONC_COMMENT = re.compile(r"(?m)^[ \t]*//.*\n?")
 
 
+def _is_fluid_root(p: Path) -> bool:
+    return (p / "assets" / "stacks.jsonc").is_file() or (
+        p / "assets" / "stacks.jsonc.example"
+    ).is_file()
+
+
 def find_root() -> Path:
-    """Locate the Fluid project root (containing assets/stacks.jsonc)."""
+    """Locate the Fluid project root (containing assets/stacks.jsonc[.example])."""
     for var in ("FLUID_ROOT", "FLUID_SKILL_DIR"):
         env_root = os.environ.get(var)
         if env_root:
             p = Path(env_root).expanduser().resolve()
-            if (p / "assets" / "stacks.jsonc").is_file():
+            if _is_fluid_root(p):
                 return p
 
-    # Editable / in-repo execution: src/fluid/core/paths.py → parents[3] = repo root
+    # Editable / in-repo execution: src/fluid/core/paths.py -> parents[3] = repo root
     cand = Path(__file__).resolve().parents[3]
-    if (cand / "assets" / "stacks.jsonc").is_file():
+    if _is_fluid_root(cand):
         return cand
 
     # CWD or ancestor
     cwd = Path.cwd().resolve()
     for p in (cwd, *cwd.parents):
-        if (p / "assets" / "stacks.jsonc").is_file():
+        if _is_fluid_root(p):
             return p
 
     # Standard installed / container locations
     home = Path.home()
-    for p in (Path("/fluid"), home / "Labs" / "KpihX-Labs" / "fluid", home / "fluid"):
-        if (p / "assets" / "stacks.jsonc").is_file():
+    for p in (Path("/fluid"), home / "fluid"):
+        if _is_fluid_root(p):
             return p
 
     return cand
@@ -100,13 +106,42 @@ def external_stacks_path() -> Path:
     )
 
 
+def resolve_config_file(env_var: str, filename: str) -> Path:
+    """Resolve a Fluid config file: env override -> ~/.config/fluid/ -> assets/ -> assets/*.example."""
+    raw = os.environ.get(env_var)
+    if raw:
+        return Path(raw)
+    user_cfg = CONFIG_DIR / filename
+    if user_cfg.is_file():
+        return user_cfg
+    repo_cfg = ROOT / "assets" / filename
+    if repo_cfg.is_file():
+        return repo_cfg
+    example_cfg = ROOT / "assets" / f"{filename}.example"
+    if example_cfg.is_file():
+        return example_cfg
+    return user_cfg
+
+
+def fluid_config_path() -> Path:
+    return resolve_config_file("FLUID_CONFIG", "fluid.jsonc")
+
+
+def infras_path() -> Path:
+    return resolve_config_file("FLUID_INFRA", "infras.json")
+
+
+def stacks_manifest_path() -> Path:
+    return resolve_config_file("FLUID_STACKS", "stacks.jsonc")
+
+
 def load_fluid_config(config_path: Path | None = None) -> dict[str, Any]:
-    p = config_path or Path(os.environ.get("FLUID_CONFIG", ROOT / "assets" / "fluid.jsonc"))
+    p = config_path or fluid_config_path()
     return load_jsonc(p) if p.is_file() else {}
 
 
 def load_infras(infra_path: Path | None = None) -> dict[str, Any]:
-    p = infra_path or Path(os.environ.get("FLUID_INFRA", ROOT / "assets" / "infras.json"))
+    p = infra_path or infras_path()
     return load_jsonc(p) if p.is_file() else {"infras": {}}
 
 
@@ -115,7 +150,7 @@ def load_all_stacks(
     external_path: Path | None = None,
 ) -> dict[str, Any]:
     """Load internal stacks.jsonc and merge ~/.config/fluid/external-stacks.jsonc."""
-    sp = stacks_path or Path(os.environ.get("FLUID_STACKS", ROOT / "assets" / "stacks.jsonc"))
+    sp = stacks_path or stacks_manifest_path()
     ep = external_path or external_stacks_path()
     data = load_jsonc(sp) if sp.is_file() else {"version": 1, "order": [], "stacks": {}}
     merged_stacks = dict(data.get("stacks") or {})

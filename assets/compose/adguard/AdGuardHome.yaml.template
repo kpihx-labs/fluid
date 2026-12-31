@@ -10,8 +10,8 @@
 #   ${ADGUARD_FALLBACK_DNS}   — hosting-network resolver (injected via env or
 #                              preserved from the existing live upstream_dns)
 #
-# Wildcard `*.kpihx-labs.com` is DELIBERATELY ABSENT: Cloudflare Pages domains
-# (kpihx-labs.com, ui, science, tech, homelab.kpihx-labs.com, stock-ai, sapient-ai) must resolve
+# Wildcard `*.${FLUID_DOMAIN}` is DELIBERATELY ABSENT: Cloudflare Pages domains
+# (${FLUID_DOMAIN}, ui, science, tech, homelab.${FLUID_DOMAIN}, stock-ai, sapient-ai) must resolve
 # directly to the Cloudflare Edge instead of being hijacked into local Traefik 404.
 
 upstream_dns:
@@ -23,49 +23,49 @@ upstream_dns:
 bootstrap_dns:
   - 100.100.100.100
 rewrites:
-  - domain: adminer.kpihx-labs.com
+  - domain: adminer.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: ai.kpihx-labs.com
+  - domain: ai.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: cloud.kpihx-labs.com
+  - domain: cloud.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: cursor-go.kpihx-labs.com
+  - domain: cursor-go.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: dns.kpihx-labs.com
+  - domain: dns.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: find.kpihx-labs.com
+  - domain: find.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: fluid.kpihx-labs.com
+  - domain: fluid.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: mongo.kpihx-labs.com
+  - domain: mongo.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: n8n.kpihx-labs.com
+  - domain: n8n.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: n8n-hooks.kpihx-labs.com
+  - domain: n8n-hooks.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: portainer.kpihx-labs.com
+  - domain: portainer.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: sapient-api.kpihx-labs.com
+  - domain: sapient-api.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: stock-api.kpihx-labs.com
+  - domain: stock-api.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: traefik.kpihx-labs.com
+  - domain: traefik.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
-  - domain: vault.kpihx-labs.com
+  - domain: vault.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
   - domain: '*.homelab'

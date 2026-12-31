@@ -102,7 +102,7 @@
   },
   "ui": {
     "enabled": true,
-    "public_host": "fluid.kpihx-labs.com"
+    "public_host": "fluid.example.com"
   },
   "paths": {
     "state_dir": "/var/lib/fluid",

@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 from fluid.core import logging as fluidlog
-from fluid.core.paths import ROOT, load_all_stacks
+from fluid.core.paths import ROOT, fluid_config_path, load_all_stacks
 
 COMPOSE_DIR = ROOT / "assets" / "compose" / "fluid" / "syncthing"
 HELPER_IMAGE_ENV = "FLUID_MARKER_HELPER_IMAGE"
@@ -273,7 +273,7 @@ def start_docker_syncthing(home: Path, *, root: Path, gui: str, cfg: dict | None
     env["FLUID_DATA_ROOT"] = str(root)
     env["STGUIADDRESS"] = gui if "://" not in gui else gui.split("://", 1)[-1]
     env["HOME"] = str(Path.home())
-    puid, _data_gid, paths = desired_daemon_identity(cfg or load_jsonc(ROOT / "assets" / "fluid.jsonc"))
+    puid, _data_gid, paths = desired_daemon_identity(cfg or load_jsonc(fluid_config_path()))
     # Data owner UID for writes; host GID + UMASK=0002 keep the shared home writable by the host.
     pgid = os.getgid()
     ensure_data_paths_writable(paths, puid)
@@ -312,7 +312,7 @@ def wait_gui(addr: str, seconds: float = 25.0, apikey: str = "") -> bool:
 def ensure(*, force_docker: bool = False) -> int:
     # load_all_stacks imported at module level
 
-    cfg = load_jsonc(ROOT / "assets" / "fluid.jsonc")
+    cfg = load_jsonc(fluid_config_path())
     stacks = load_all_stacks()
     if not continuous_needed(stacks):
         print(json.dumps({"ok": True, "skipped": True, "reason": "no continuous stacks"}))

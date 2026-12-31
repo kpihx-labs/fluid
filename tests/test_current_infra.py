@@ -150,11 +150,11 @@ class TestCurrentInfra(unittest.TestCase):
         unit = src.read_text(encoding="utf-8")
         self.assertIn("EnvironmentFile=-%h/.config/fluid/identity.conf\n", unit)
         self.assertNotIn("FLUID_IDENTITY=", unit)
-        for infra in json.loads((ROOT / "assets" / "infras.json").read_text(encoding="utf-8"))["infras"]:
+        for infra in json.loads((ROOT / "assets" / "infras.json.example").read_text(encoding="utf-8"))["infras"]:
             self.assertNotIn(infra, unit)
         for required in (
             "Environment=PATH=",
-            "Environment=FLUID_ROOT=%h/Labs/KpihX-Labs/fluid",
+            "Environment=FLUID_ROOT=%h/fluid",
             "ExecStart=%h/.local/bin/fluid watch",
         ):
             self.assertIn(required, unit)

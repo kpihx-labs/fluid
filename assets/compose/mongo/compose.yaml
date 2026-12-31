@@ -1,4 +1,4 @@
-# Fluid MongoDB 7 + Mongo Express stack (mongo.kpihx-labs.com).
+# Fluid MongoDB 7 + Mongo Express stack (mongo.${FLUID_DOMAIN:-example.com}).
 services:
   mongo:
     image: mongo:7
@@ -44,7 +44,7 @@ services:
       - proxy
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.mongo-trusted.rule=Host(`mongo.kpihx-labs.com`)"
+      - "traefik.http.routers.mongo-trusted.rule=Host(`mongo.${FLUID_DOMAIN:-example.com}`)"
       - "traefik.http.routers.mongo-trusted.entrypoints=websecure"
       - "traefik.http.routers.mongo-trusted.tls=true"
       - "traefik.http.routers.mongo-trusted.tls.certresolver=myresolver"

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "tailnet_dns_suffix": "tailnet.ts.net",
+  "infras": {
+    "node-a": {
+      "hostname": "node-a",
+      "magicdns": "node-a.tailnet.ts.net",
+      "tailscale_ips": ["100.64.0.1"],
+      "os": "linux",
+      "peer": true,
+      "note": "Debian VM on PVE — Docker compose carrier"
+    },
+    "node-b": {
+      "hostname": "node-b",
+      "magicdns": "node-b.tailnet.ts.net",
+      "tailscale_ips": ["100.64.0.2"],
+      "os": "linux",
+      "peer": true,
+      "note": "Workstation — Docker compose carrier"
+    },
+    "node-c": {
+      "hostname": "node-c",
+      "magicdns": "node-c.tailnet.ts.net",
+      "tailscale_ips": ["100.64.0.3"],
+      "os": "android",
+      "peer": false,
+      "note": "Termux mobile command post — fluid CLI + SSH + .agents (no Docker stacks)"
+    }
+  }
+}

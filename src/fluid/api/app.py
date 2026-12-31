@@ -153,12 +153,6 @@ class FluidState:
             hn = str(meta.get("hostname") or name).lower()
             if host_l == hn or host_l.replace("_", "-") == hn or name in host_l:
                 return name
-        if "pve-debian" in host_l:
-            return "node-a"
-        if "ubuntu" in host_l:
-            return "node-b"
-        if "android" in host_l:
-            return "node-c"
         return host_l or "unknown"
 
     def _load(self) -> None:

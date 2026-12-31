@@ -1,0 +1,21 @@
+# Point at the PVE API reachable from the carrier (LAN / Tailscale).
+http:
+  services:
+    proxmox-service:
+      loadBalancer:
+        servers:
+          - url: "https://hypervisor-a.tailnet.ts.net:8006"
+        serversTransport: "pveTransport"
+
+  serversTransports:
+    pveTransport:
+      insecureSkipVerify: true
+
+  routers:
+    pve-router:
+      rule: "Host(`proxmox.example.com`)"
+      service: "proxmox-service"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: "myresolver"

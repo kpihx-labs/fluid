@@ -1,4 +1,4 @@
-# New Fluid stack — replaces polytask. Public URL: cloud.kpihx-labs.com
+# New Fluid stack — replaces polytask. Public URL: cloud.${FLUID_DOMAIN:-example.com}
 # Data path MUST match stacks.jsonc replication.data_path (continuous / Syncthing).
 services:
   nextcloud-redis:
@@ -24,15 +24,15 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - PGSSLMODE=require
       - REDIS_HOST=nextcloud-redis
-      - NEXTCLOUD_TRUSTED_DOMAINS=cloud.kpihx-labs.com
+      - NEXTCLOUD_TRUSTED_DOMAINS=cloud.${FLUID_DOMAIN:-example.com}
       - OVERWRITEPROTOCOL=https
     volumes:
       # Bind host path (not anonymous/named-only) so Syncthing can mirror the same tree
       - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}:/var/www/html
       - ./apache-mpm-prefork.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro
-      - ./opcache-recommended.ini:/usr/local/etc/php/conf.d/zz-kpihx-opcache.ini:ro
+      - ./opcache-recommended.ini:/usr/local/etc/php/conf.d/zz-fluid-opcache.ini:ro
       - ./service-worker.js:/var/www/html/apps/notifications/js/service-worker.js:ro
-      - ./assetlinks.json:/etc/apache2/assetlinks.json:ro
+      - ${FLUID_NEXTCLOUD_ASSETLINKS:-${HOME}/.config/fluid/nextcloud/assetlinks.json}:/etc/apache2/assetlinks.json:ro
       - ./apache-assetlinks.conf:/etc/apache2/conf-enabled/zz-assetlinks.conf:ro
       - ./apps/mail_notifier:/var/www/html/custom_apps/mail_notifier:ro
       - ./apps/calendar_notifier:/var/www/html/custom_apps/calendar_notifier:ro
@@ -45,7 +45,7 @@ services:
       - nextcloud-redis
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.nextcloud.rule=Host(`cloud.kpihx-labs.com`)"
+      - "traefik.http.routers.nextcloud.rule=Host(`cloud.${FLUID_DOMAIN:-example.com}`)"
       - "traefik.http.routers.nextcloud.entrypoints=websecure"
       - "traefik.http.routers.nextcloud.tls=true"
       - "traefik.http.routers.nextcloud.tls.certresolver=myresolver"
@@ -84,9 +84,9 @@ services:
     ports:
       - "2224:22"
     environment:
-      - SFTP_USERS=kpihx:${NEXTCLOUD_SFTP_PASSWORD:-${POSTGRES_PASSWORD}}:33:33
+      - SFTP_USERS=${NEXTCLOUD_SFTP_USER:-user}:${NEXTCLOUD_SFTP_PASSWORD:-${POSTGRES_PASSWORD}}:33:33
     volumes:
-      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}/data/kpihx/files:/home/user/files
+      - ${NEXTCLOUD_DATA:-${HOME}/.local/share/fluid/data/nextcloud}/data/${NEXTCLOUD_SFTP_USER:-user}/files:/home/${NEXTCLOUD_SFTP_USER:-user}/files
     networks:
       - proxy
 
@@ -99,15 +99,15 @@ services:
     cap_add:
       - MKNOD
     environment:
-      - aliasgroup1=https://cloud.kpihx-labs.com:443,http://nextcloud:80
-      - server_name=cloud.kpihx-labs.com
+      - aliasgroup1=https://cloud.${FLUID_DOMAIN:-example.com}:443,http://nextcloud:80
+      - server_name=cloud.${FLUID_DOMAIN:-example.com}
       - DONT_GEN_SSL_CERT=true
-      - extra_params=--o:ssl.enable=false --o:ssl.termination=true --o:server_name=cloud.kpihx-labs.com
+      - extra_params=--o:ssl.enable=false --o:ssl.termination=true --o:server_name=cloud.${FLUID_DOMAIN:-example.com}
     networks:
       - proxy
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.collabora.rule=Host(`cloud.kpihx-labs.com`) && (PathPrefix(`/browser`) || PathPrefix(`/hosting`) || PathPrefix(`/cool`) || PathPrefix(`/lool`))"
+      - "traefik.http.routers.collabora.rule=Host(`cloud.${FLUID_DOMAIN:-example.com}`) && (PathPrefix(`/browser`) || PathPrefix(`/hosting`) || PathPrefix(`/cool`) || PathPrefix(`/lool`))"
       - "traefik.http.routers.collabora.priority=100"
       - "traefik.http.routers.collabora.entrypoints=websecure"
       - "traefik.http.routers.collabora.tls=true"
@@ -151,7 +151,7 @@ services:
       - nextcloud-redis
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.nextcloud-push.rule=Host(`cloud.kpihx-labs.com`) && PathPrefix(`/push`)"
+      - "traefik.http.routers.nextcloud-push.rule=Host(`cloud.${FLUID_DOMAIN:-example.com}`) && PathPrefix(`/push`)"
       - "traefik.http.routers.nextcloud-push.priority=100"
       - "traefik.http.routers.nextcloud-push.entrypoints=websecure"
       - "traefik.http.routers.nextcloud-push.tls=true"

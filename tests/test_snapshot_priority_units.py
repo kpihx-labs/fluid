@@ -74,7 +74,7 @@ def test_watch_unit_is_persistent_daemon_with_generic_identity() -> None:
 
 
 def test_copy_service_injects_low_priority_idempotently() -> None:
-    cfg = setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc")
+    cfg = setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc.example")
     with tempfile.TemporaryDirectory() as td:
         src_dir = Path(td) / "src"
         dst_dir = Path(td) / "dst"
@@ -110,9 +110,9 @@ def test_copy_service_injects_low_priority_idempotently() -> None:
 
 
 def test_apply_plan_installs_watch_daemon_and_retires_legacy_timer() -> None:
-    cfg = setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc")
-    stacks = setup.load_jsonc(setup.ROOT / "assets" / "stacks.jsonc")
-    infra = setup.load_jsonc(setup.ROOT / "assets" / "infras.json")
+    cfg = setup.load_jsonc(setup.ROOT / "assets" / "fluid.jsonc.example")
+    stacks = setup.load_jsonc(setup.ROOT / "assets" / "stacks.jsonc.example")
+    infra = setup.load_jsonc(setup.ROOT / "assets" / "infras.json.example")
     plan = setup.build_plan(cfg, stacks, infra)
     sysctl = mock.Mock(return_value=_res(""))
     with tempfile.TemporaryDirectory() as td:

@@ -1,0 +1,20 @@
+[general]
+status_path = "/data/status/"
+
+[pair nextcloud_google]
+a = "nextcloud_personal"
+b = "google_calendar"
+collections = [["personal_to_google", "personal", "user@example.com"]]
+conflict_resolution = "a wins"
+
+[storage nextcloud_personal]
+type = "caldav"
+url = "http://nextcloud/remote.php/dav/calendars/"
+username.fetch = ["command", "printenv", "NEXTCLOUD_USER"]
+password.fetch = ["command", "printenv", "NEXTCLOUD_CALDAV_PASSWORD"]
+
+[storage google_calendar]
+type = "google_calendar"
+token_file = "/data/google_token.json"
+client_id.fetch = ["command", "printenv", "GOOGLE_CALENDAR_CLIENT_ID"]
+client_secret.fetch = ["command", "printenv", "GOOGLE_CALENDAR_CLIENT_SECRET"]
