@@ -501,7 +501,8 @@ function studioThemeToggle() {
   return el('button', {
     class: 'k-icon-btn', type: 'button', 'aria-label': label, title: label,
     onclick: () => {
-      try { localStorage.setItem(STUDIO_THEME_KEY, next); } catch (_) {}
+      const manualNext = studioTheme() === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem(STUDIO_THEME_KEY, manualNext); } catch (_) {}
       applyStudioTheme();
     },
   }, icon);

@@ -48,6 +48,8 @@ function applyTheme() {
   if (typeof syncLoginThemeBtn === 'function') {
     syncLoginThemeBtn(document.getElementById('theme-toggle'));
   }
+  const top = document.querySelector('.topbar .topbar-right .k-icon-btn');
+  if (top && typeof themeToggle === 'function') top.replaceWith(themeToggle());
 }
 function themeToggle(after) {
   const next = currentTheme() === 'dark' ? 'light' : 'dark';
@@ -57,7 +59,8 @@ function themeToggle(after) {
     class: 'k-icon-btn', type: 'button',
     'aria-label': label, title: label,
     onclick: () => {
-      try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+      const manualNext = currentTheme() === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem(THEME_KEY, manualNext); } catch (_) {}
       applyTheme();
       if (after) after(); else renderShell();
     },
