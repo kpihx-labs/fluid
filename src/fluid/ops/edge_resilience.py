@@ -178,9 +178,8 @@ def write_traefik_mesh_fallback(
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() and target.read_text(encoding="utf-8") == content:
         return target
-    tmp = target.with_suffix(".yml.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(target)
+    # Write in-place so single-file Docker bind mounts keep the same inode
+    target.write_text(content, encoding="utf-8")
     return target
 
 
