@@ -1,5 +1,5 @@
 [project]
-name = "fluid"
+name = "k-fluid"
 version = "0.1.0"
 description = "P2P meta-placement orchestrator for Docker Compose stacks across Tailscale nodes"
 authors = [
@@ -14,6 +14,9 @@ fluid = "fluid.cli:main"
 [build-system]
 requires = ["uv_build>=0.10.3,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "fluid"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
