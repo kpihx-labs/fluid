@@ -20,7 +20,8 @@ const LOGO_SVG = '<svg viewBox="0 0 64 64" fill="none" aria-hidden="true">' +
   '</svg>';
 const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
 const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.6 6.6 0 0 0 10.7 10.7Z"/></svg>';
-const THEME_KEY = 'ai_gw_theme';
+const THEME_KEY = 'pi-ui-theme';
+const COLOR_MQ = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 
 function svgNode(markup) {
   if (typeof document.createRange === 'function') {
@@ -31,15 +32,21 @@ function svgNode(markup) {
 function logoNode() {
   return svgNode(LOGO_SVG);
 }
-function currentTheme() {
-  let saved = null;
-  try { saved = localStorage.getItem(THEME_KEY); } catch (_) {}
-  return saved === 'light' ? 'light' : 'dark';
+function readSavedTheme() {
+  try {
+    const s = localStorage.getItem(THEME_KEY);
+    return s === 'light' || s === 'dark' ? s : null;
+  } catch (_) { return null; }
 }
+function osTheme() { return COLOR_MQ && !COLOR_MQ.matches ? 'light' : 'dark'; }
+function currentTheme() { return readSavedTheme() || osTheme(); }
 function applyTheme() {
   if (typeof document !== 'undefined' && document.documentElement &&
       typeof document.documentElement.setAttribute === 'function') {
     document.documentElement.setAttribute('data-theme', currentTheme());
+  }
+  if (typeof syncLoginThemeBtn === 'function') {
+    syncLoginThemeBtn(document.getElementById('theme-toggle'));
   }
 }
 function themeToggle(after) {
@@ -64,6 +71,11 @@ function syncLoginThemeBtn(btn) {
   btn.innerHTML = currentTheme() === 'dark' ? LOGIN_SUN : LOGIN_MOON;
 }
 applyTheme();
+if (COLOR_MQ) {
+  const onOsChange = () => { if (!readSavedTheme()) applyTheme(); };
+  if (COLOR_MQ.addEventListener) COLOR_MQ.addEventListener('change', onOsChange);
+  else if (COLOR_MQ.addListener) COLOR_MQ.addListener(onOsChange);
+}
 // Keep fixed drawers and backdrops below the visible top bar(s) so toggles stay usable.
 function syncDrawerTop() {
   let bottom = 0;

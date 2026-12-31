@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/static/style.css" />
   <link rel="stylesheet" href="/static/studio.css" />
   <link rel="stylesheet" href="/static/login.css" />
+  <script>(function(){var r=document.documentElement,k='pi-ui-theme',m=window.matchMedia?window.matchMedia('(prefers-color-scheme: dark)'):null;function saved(){try{var s=localStorage.getItem(k);return s==='dark'||s==='light'?s:null;}catch(e){return null;}}function os(){return m&&!m.matches?'light':'dark';}r.setAttribute('data-theme',saved()||os());if(m){var on=function(){if(!saved())r.setAttribute('data-theme',os());};if(m.addEventListener)m.addEventListener('change',on);else if(m.addListener)m.addListener(on);}})();</script>
 </head>
 <body>
   <canvas id="pi-canvas" class="k-pi-canvas" aria-hidden="true"></canvas>
