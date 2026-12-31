@@ -624,15 +624,23 @@ def test_lockout_enabled_via_config_yaml(tmp_path, monkeypatch, upstream):
         assert int(r.headers["Retry-After"]) >= 41
 
 
-def test_ui_logo_favicon_and_honeypot_wiring(gw):
+def test_ui_logo_favicon_and_canonical_login_wiring(gw):
     idx = (ROOT / "www" / "index.html").read_text(encoding="utf-8")
     assert 'rel="icon"' in idx and 'href="/static/logo.png"' in idx
+    assert 'href="/static/login.css"' in idx
     js = (ROOT / "www" / "app.js").read_text(encoding="utf-8")
     assert "value: 'admin'" in js
     assert "body: { username: user.value, password: pass.value }" in js
-    assert js.count("src: '/static/logo.png'") >= 2
+    assert js.count("src: '/static/logo.png'") >= 1
+    assert "class: 'k-login-theme-btn'" in js
+    assert "class: 'k-login-footer', text: 'KπX'" in js
+    assert "text: 'Username'" in js and "text: 'Password'" in js
+    assert "Admin username" not in js and "Admin password" not in js
+    login_css = (ROOT / "www" / "login.css").read_text(encoding="utf-8")
+    assert ".k-login-theme-btn" in login_css and "top: 18px" in login_css and "right: 18px" in login_css
+    assert ".k-login-footer" in login_css and "text-align: center" in login_css
     css = (ROOT / "www" / "style.css").read_text(encoding="utf-8")
-    assert ".login-mark" in css and ".brand-mark" in css and "object-fit: contain" in css
+    assert ".brand-mark" in css and "object-fit: contain" in css
 
 
 # ------------------------------------------------ user/token lifecycle

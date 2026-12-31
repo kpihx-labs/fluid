@@ -159,7 +159,7 @@ html, body {
 .k-icon-btn:hover { background: var(--k-bg-hover); border-color: var(--k-border-strong); }
 .k-icon-btn:focus-visible { outline: 2px solid var(--k-accent); outline-offset: 2px; }
 .k-icon-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-#app.root, #root, .shell, .main, .login-wrap { position: relative; z-index: 1; }
+#app.root, #root, .shell, .main { position: relative; z-index: 1; }
 
 .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .muted { color: var(--ink-muted); }
@@ -167,62 +167,7 @@ html, body {
 .nowrap { white-space: nowrap; }
 .truncate { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Login */
-.login-wrap {
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-
-.login-panel {
-  width: 100%;
-  max-width: 390px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-top: 2px solid var(--accent);
-  padding: 28px 28px 24px;
-}
-
-.login-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 20px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--border);
-}
-
-.login-mark {
-  width: 40px;
-  height: 40px;
-  flex: 0 0 40px;
-  object-fit: contain;
-  border: 1px solid var(--k-border-subtle);
-  background: var(--k-bg-surface);
-  border-radius: var(--k-radius-sm);
-  padding: 4px;
-}
-
-.login-title {
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.login-sub { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); }
-.login-foot {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 18px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-muted);
-}
+/* Login styling lives in login.css (canonical pi-ui fork). */
 
 /* App shell */
 .shell {

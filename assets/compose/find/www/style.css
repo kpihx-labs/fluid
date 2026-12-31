@@ -140,16 +140,9 @@ h3 { font-size: 1rem; }
 .k-icon-btn:hover { background: var(--k-bg-hover); border-color: var(--k-border-strong); }
 .k-icon-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 
-.login {
-  min-height: 100dvh; display: grid; place-items: center; padding: 18px;
-  background: transparent;
-}
-.login-panel { width: min(390px, 100%); padding: 30px; display: grid; gap: 12px; }
-.login-head { display: flex; align-items: center; gap: 12px; }
-.login-panel h1 { font-size: 2.25rem; }
-.login-panel label, .form-grid label { display: grid; gap: 6px; color: var(--muted); }
-.login-panel input, .form-grid input, .form-grid select, .form-grid textarea { width: 100%; color: var(--text); }
-.login-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
+/* Login styling lives in login.css (canonical pi-ui fork). */
+.form-grid label { display: grid; gap: 6px; color: var(--muted); }
+.form-grid input, .form-grid select, .form-grid textarea { width: 100%; color: var(--text); }
 
 .topbar {
   position: fixed; inset: 0 0 auto; height: var(--header); z-index: 600;

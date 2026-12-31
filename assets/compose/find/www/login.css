@@ -1,0 +1,177 @@
+/* Forked from ~/.agents/skills/k-ui/assets/pi-ui/templates/login.html (canonical pi-ui login). */
+:root,
+[data-theme="dark"] {
+  --k-bg-root: #040405;
+  --k-bg-surface: rgba(14, 14, 16, 0.78);
+  --k-bg-raised: rgba(22, 22, 26, 0.92);
+  --k-border-subtle: rgba(255, 255, 255, 0.12);
+  --k-border-strong: rgba(255, 255, 255, 0.28);
+  --k-text-primary: #ffffff;
+  --k-text-secondary: #dcdce4;
+  --k-text-muted: #a6a6b0;
+  --k-accent: #d4a15e;
+  --k-btn-bg: #ffffff;
+  --k-btn-fg: #040405;
+  --k-error-bg: rgba(220, 68, 55, 0.14);
+  --k-error-fg: #ff8a80;
+  --k-radius-sm: 4px;
+  --k-radius-md: 8px;
+  --k-font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --k-font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+[data-theme="light"] {
+  --k-bg-root: #d7e7f2;
+  --k-bg-surface: rgba(248, 252, 255, 0.72);
+  --k-bg-raised: rgba(255, 255, 255, 0.90);
+  --k-border-subtle: rgba(15, 38, 56, 0.16);
+  --k-border-strong: rgba(15, 38, 56, 0.34);
+  --k-text-primary: #050c12;
+  --k-text-secondary: #152a3a;
+  --k-text-muted: #355064;
+  --k-accent: #1d6f96;
+  --k-btn-bg: #050c12;
+  --k-btn-fg: #ffffff;
+  --k-error-bg: rgba(185, 28, 28, 0.10);
+  --k-error-fg: #991b1b;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  height: 100%;
+  color: var(--k-text-primary);
+  font-family: var(--k-font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+html:has(> body.k-login-active),
+body.k-login-active {
+  background: var(--k-bg-root);
+}
+body.k-login-active {
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  place-items: center;
+  padding: 24px 16px 20px;
+  position: relative;
+  overflow-x: hidden;
+}
+/* Let SPA root containers participate directly in the canonical body grid on login. */
+body.k-login-active #app,
+body.k-login-active #root {
+  display: contents;
+}
+body.k-login-active #modal-root,
+body.k-login-active #toast-root {
+  display: none;
+}
+.k-login-theme-btn {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  z-index: 20;
+  width: 36px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--k-radius-sm);
+  border: 1px solid var(--k-border-subtle);
+  background: var(--k-bg-surface);
+  color: var(--k-text-primary);
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.k-login-theme-btn:hover { border-color: var(--k-accent); }
+.k-login-card {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  max-width: 380px;
+  background: var(--k-bg-surface);
+  border: 1px solid var(--k-border-subtle);
+  border-radius: var(--k-radius-md);
+  padding: 28px 24px 24px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.k-login-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.k-login-title {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.k-login-sub {
+  font-size: 13px;
+  color: var(--k-text-muted);
+  margin-bottom: 22px;
+}
+.k-login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.k-login-field label {
+  font-family: var(--k-font-mono);
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--k-text-muted);
+}
+.k-login-field input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--k-radius-sm);
+  border: 1px solid var(--k-border-subtle);
+  background: var(--k-bg-raised);
+  color: var(--k-text-primary);
+  font-family: var(--k-font-sans);
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+.k-login-field input:focus { border-color: var(--k-accent); }
+.k-login-error {
+  display: none;
+  margin-bottom: 14px;
+  padding: 9px 11px;
+  border-radius: var(--k-radius-sm);
+  background: var(--k-error-bg);
+  color: var(--k-error-fg);
+  font-size: 12.5px;
+}
+.k-login-error.show { display: block; }
+.k-login-submit {
+  width: 100%;
+  min-height: 40px;
+  margin-top: 6px;
+  border: 1px solid var(--k-btn-bg);
+  border-radius: var(--k-radius-sm);
+  background: var(--k-btn-bg);
+  color: var(--k-btn-fg);
+  font-family: var(--k-font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+.k-login-submit:hover { opacity: 0.9; }
+.k-login-footer {
+  position: relative;
+  z-index: 2;
+  text-align: center;
+  font-family: var(--k-font-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--k-text-muted);
+  padding-top: 16px;
+}
+  

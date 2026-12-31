@@ -2,6 +2,8 @@ const $ = (id) => document.getElementById(id);
 const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
 const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.6 6.6 0 0 0 10.7 10.7Z"/></svg>';
 const THEME_KEY = 'find-theme';
+const LOGIN_SUN = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
+const LOGIN_MOON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>';
 function currentTheme() {
   let saved = null;
   try { saved = localStorage.getItem(THEME_KEY); } catch (_) {}
@@ -17,13 +19,21 @@ function applyTheme() {
     btn.title = label;
     btn.innerHTML = next === 'light' ? ICON_SUN : ICON_MOON;
   });
+  const loginThemeBtn = document.getElementById('k-login-theme-toggle');
+  if (loginThemeBtn) loginThemeBtn.innerHTML = theme === 'dark' ? LOGIN_SUN : LOGIN_MOON;
 }
 function toggleTheme() {
   try { localStorage.setItem(THEME_KEY, currentTheme() === 'dark' ? 'light' : 'dark'); } catch (_) {}
   applyTheme();
 }
 document.querySelectorAll('.theme-toggle').forEach((btn) => btn.addEventListener('click', toggleTheme));
+document.getElementById('k-login-theme-toggle')?.addEventListener('click', toggleTheme);
 applyTheme();
+function setLoginChrome(visible) {
+  document.body.classList.toggle('k-login-active', visible);
+  $('k-login-theme-toggle').hidden = !visible;
+  $('k-login-footer').hidden = !visible;
+}
 const categories = {
   phone: ['Phone', '▯'], laptop: ['Laptop', '▱'], tablet: ['Tablet', '▭'],
   desktop: ['Desktop', '▣'], workstation: ['Workstation', '▣'],
@@ -143,6 +153,7 @@ function signedOut() {
   $('offline').replaceChildren();
   $('workspace').hidden = true;
   $('login').hidden = false;
+  setLoginChrome(true);
   $('login-form').elements.password.value = '';
   $('login-form').elements.username.focus();
 }
@@ -151,6 +162,7 @@ async function signedIn(session) {
   csrf = session.csrf;
   sessionVersion++;
   $('login').hidden = true;
+  setLoginChrome(false);
   $('workspace').hidden = false;
   $('login-form').reset();
   applyLayer();
@@ -1281,9 +1293,11 @@ $('login-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const submit = event.submitter;
   submit.disabled = true;
-  $('login-error').textContent = '';
+  const err = $('login-error');
+  err.className = 'k-login-error';
+  err.textContent = '';
   try { await signedIn(await api('login', 'POST', Object.fromEntries(new FormData(event.currentTarget)))); }
-  catch (error) { $('login-error').textContent = error.message; }
+  catch (error) { err.className = 'k-login-error show'; err.textContent = error.message; }
   finally { submit.disabled = false; }
 });
 $('logout').addEventListener('click', async () => {
@@ -1318,7 +1332,7 @@ const leafletCss = $('leaflet-css');
 leafletCss.media = 'all';
 window.addEventListener('resize', () => { if (explorer.open) renderHistoryMap(false); });
 initExplorerControls();
-api('session').then(signedIn).catch(() => { $('login').hidden = false; });
+api('session').then(signedIn).catch(() => { $('login').hidden = false; setLoginChrome(true); });
 
 /**
 /**

@@ -680,3 +680,17 @@ esac
         assert [path for path, _ in requests[:2]] == ["/api/v1/commands/next", "/api/v1/checkin"]
         assert requests[2][0].endswith("/ack")
         assert len(scans.read_text().splitlines()) == 5
+
+
+def test_canonical_pi_ui_login_contract():
+    html = (ROOT / "www" / "index.html").read_text(encoding="utf-8")
+    assert 'href="/static/login.css"' in html
+    assert 'class="k-login-theme-btn"' in html
+    assert 'class="k-login-footer"' in html and ">KπX</footer>" in html
+    assert "<label for=\"username\">Username</label>" in html
+    assert "<label for=\"password\">Password</label>" in html
+    assert 'name="username" type="text" value="admin"' in html
+    assert "Admin username" not in html and "Admin password" not in html
+    css = (ROOT / "www" / "login.css").read_text(encoding="utf-8")
+    assert ".k-login-theme-btn" in css and "top: 18px" in css and "right: 18px" in css
+    assert ".k-login-footer" in css and "text-align: center" in css

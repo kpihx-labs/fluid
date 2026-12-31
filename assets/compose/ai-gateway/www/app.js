@@ -56,6 +56,13 @@ function themeToggle(after) {
     },
   }, icon);
 }
+// Canonical pi-ui login theme toggle (sun in Obsidienne, moon in Brume).
+const LOGIN_SUN = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
+const LOGIN_MOON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>';
+function syncLoginThemeBtn(btn) {
+  if (!btn) return;
+  btn.innerHTML = currentTheme() === 'dark' ? LOGIN_SUN : LOGIN_MOON;
+}
 applyTheme();
 // Keep fixed drawers and backdrops below the visible top bar(s) so toggles stay usable.
 function syncDrawerTop() {
@@ -267,14 +274,18 @@ async function loadCatalog(refresh = false) {
 
 function renderLogin(message = '') {
   state.authenticated = false;
-  const user = input({ type: 'text', name: 'username', autocomplete: 'username', placeholder: 'admin', value: 'admin', required: true, autofocus: true });
-  const pass = input({ type: 'password', name: 'password', autocomplete: 'current-password', placeholder: '••••••••••••', required: true });
-  const errBox = el('div', { class: message ? 'alert alert-err' : '', text: message || '' });
-  const submit = el('button', { class: 'btn btn-primary', type: 'submit', text: 'Sign in →' });
+  document.body.classList.add('k-login-active');
+  const user = input({ id: 'username', type: 'text', name: 'username', value: 'admin', autocomplete: 'username', required: true });
+  const pass = input({ id: 'password', type: 'password', name: 'password', autocomplete: 'current-password', autofocus: true, required: true });
+  const errBox = el('div', { class: message ? 'k-login-error show' : 'k-login-error', role: 'alert', text: message || '' });
+  const submit = el('button', { class: 'k-login-submit', type: 'submit', text: 'Sign in' });
   const form = el('form', {
+    id: 'login-form',
+    method: 'post',
+    action: '/api/admin/login',
     onsubmit: submitForm(async () => {
       submit.disabled = true;
-      errBox.className = '';
+      errBox.className = 'k-login-error';
       errBox.textContent = '';
       try {
         const res = await api('/api/admin/login', { method: 'POST', body: { username: user.value, password: pass.value } });
@@ -283,39 +294,48 @@ function renderLogin(message = '') {
         pass.value = '';
         await renderShell();
       } catch (err) {
-        errBox.className = 'alert alert-err';
+        errBox.className = 'k-login-error show';
         errBox.textContent = err.message;
       } finally {
         submit.disabled = false;
       }
     }),
   },
-    field('Admin username', user),
-    field('Admin password', pass),
+    el('div', { class: 'k-login-field' },
+      el('label', { for: 'username', text: 'Username' }),
+      user
+    ),
+    el('div', { class: 'k-login-field' },
+      el('label', { for: 'password', text: 'Password' }),
+      pass
+    ),
     errBox,
-    el('div', { class: 'btn-row' }, submit)
+    submit
   );
+  const themeBtn = el('button', {
+    type: 'button', class: 'k-login-theme-btn', id: 'theme-toggle',
+    'aria-label': 'Switch theme', title: 'Obsidienne / Brume',
+    onclick: () => {
+      const next = currentTheme() === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+      applyTheme();
+      syncLoginThemeBtn(themeBtn);
+    },
+  });
+  syncLoginThemeBtn(themeBtn);
   clear(root());
   root().append(
-    el('div', { class: 'login-wrap' },
-      el('div', { class: 'login-panel' },
-        el('div', { class: 'login-head' },
-          el('span', { class: 'login-mark' }, logoNode(),
-            el('img', { src: '/static/logo.png', alt: '', hidden: true })
-          ),
-          el('div', {},
-            el('div', { class: 'login-title', text: 'AI Gateway' })
-          )
-        ),
-        form,
-        el('div', { class: 'login-foot' },
-          el('span', { class: 'muted', text: 'π' }),
-          themeToggle(() => renderLogin(message))
-        )
-      )
-    )
+    themeBtn,
+    el('main', { class: 'k-login-card' },
+      el('div', { class: 'k-login-head' },
+        el('h1', { class: 'k-login-title', text: 'AI Gateway' })
+      ),
+      el('p', { class: 'k-login-sub', text: 'Control Plane & Studio' }),
+      form
+    ),
+    el('footer', { class: 'k-login-footer', text: 'KπX' })
   );
-  setTimeout(() => user.focus(), 30);
+  setTimeout(() => pass.focus(), 30);
 }
 
 // ------------------------------------------------------------------- shell
@@ -356,6 +376,7 @@ function closeSidebarDrawer() {
 }
 
 function renderShell() {
+  document.body.classList.remove('k-login-active');
   clear(root());
   const nav = el('div', {}, el('div', { class: 'nav-section', text: 'Navigation' }));
   for (const tab of TABS) {

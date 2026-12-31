@@ -9,40 +9,33 @@
   <link id="leaflet-css" media="print" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
     integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/login.css">
   <script async src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"
     integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
   <canvas id="pi-canvas" class="k-pi-canvas" aria-hidden="true"></canvas>
-  <main id="login" class="login" hidden>
-    <form id="login-form" class="panel login-panel">
-      <div class="login-head">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 64 64" fill="none">
-            <g stroke="var(--logo-ink, currentColor)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M32 54s15-13.5 15-26A15 15 0 1 0 17 28c0 12.5 15 26 15 26Z"/>
-              <path d="M22 57h20"/>
-            </g>
-            <circle cx="32" cy="28" r="5" stroke="var(--logo-accent, #d4a15e)" stroke-width="2.2"/>
-            <circle cx="32" cy="28" r="1.8" fill="var(--logo-accent, #d4a15e)"/>
-            <path d="M49 16a18 18 0 0 1 5 12" stroke="var(--logo-accent, #d4a15e)" stroke-width="2.2" stroke-linecap="round"/>
-          </svg>
-        </span>
-        <h1>Find</h1>
+  <button type="button" class="k-login-theme-btn" id="k-login-theme-toggle" aria-label="Switch theme" title="Obsidienne / Brume" hidden></button>
+  <main id="login" class="k-login-card" hidden>
+    <div class="k-login-head">
+      <h1 class="k-login-title">Find</h1>
+    </div>
+    <p class="k-login-sub">Device recovery</p>
+    <p id="login-error" class="k-login-error" role="alert"></p>
+    <form id="login-form" method="post" action="/api/admin/login">
+      <div class="k-login-field">
+        <label for="username">Username</label>
+        <input id="username" name="username" type="text" value="admin" autocomplete="username" required maxlength="128" />
       </div>
-      <label>Username<input name="username" value="admin" placeholder="admin" autocomplete="username" required maxlength="128"></label>
-      <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
-      <button class="primary" type="submit">Sign in</button>
-      <p id="login-error" class="error" role="alert"></p>
-      <div class="login-foot">
-        <span class="muted">π</span>
-        <button type="button" class="k-icon-btn theme-toggle" aria-label="Switch to light theme" title="Switch to light theme">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
-        </button>
+      <div class="k-login-field">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" autofocus required maxlength="1024" />
       </div>
+      <button type="submit" class="k-login-submit">Sign in</button>
     </form>
   </main>
+  <footer id="k-login-footer" class="k-login-footer" hidden>KπX</footer>
 
   <main id="workspace" hidden>
     <header class="topbar">
