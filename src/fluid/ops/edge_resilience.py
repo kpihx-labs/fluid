@@ -149,11 +149,11 @@ def write_traefik_mesh_fallback(
     root: Path | None = None,
     identity: str | None = None,
     nextcloud_local: bool | None = None,
-    domain: str = DEFAULT_PUBLIC_DOMAIN,
+    domain: str | None = None,
 ) -> Path:
     """Idempotently write assets/traefik-dynamic/mesh-fallback.yml for this carrier."""
     from fluid.core.compose import compose_is_up, current_infra
-    from fluid.core.paths import ROOT, load_all_stacks, load_infras
+    from fluid.core.paths import ROOT, load_all_stacks, load_fluid_config, load_infras
 
     base = root or ROOT
     ident = identity or current_infra()
@@ -161,11 +161,17 @@ def write_traefik_mesh_fallback(
     stacks = load_all_stacks().get("stacks") or {}
     peers = traefik_mesh_peers(identity=ident, infras=infras, stacks=stacks)
     nc_local = compose_is_up("nextcloud") if nextcloud_local is None else bool(nextcloud_local)
+    resolved_domain = (
+        domain
+        or os.environ.get("FLUID_DOMAIN")
+        or str(load_fluid_config().get("domain") or "").strip()
+        or DEFAULT_PUBLIC_DOMAIN
+    )
 
     content = render_traefik_mesh_fallback(
         identity=ident,
         peer_ips=[p["ip"] for p in peers],
-        domain=domain,
+        domain=resolved_domain,
         nextcloud_local=nc_local,
     )
     target = base / MESH_FALLBACK_REL
