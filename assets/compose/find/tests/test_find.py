@@ -694,3 +694,5 @@ def test_canonical_pi_ui_login_contract():
     css = (ROOT / "www" / "login.css").read_text(encoding="utf-8")
     assert ".k-login-theme-btn" in css and "top: 18px" in css and "right: 18px" in css
     assert ".k-login-footer" in css and "text-align: center" in css
+    main_py = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+    assert '("/static/login.css", "login.css", "text/css")' in main_py

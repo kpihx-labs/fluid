@@ -285,6 +285,7 @@ def create_app(settings=None, *, transport=None, ip_lookup=None):
         ("/", "index.html", "text/html"),
         ("/static/app.js", "app.js", "text/javascript"),
         ("/static/style.css", "style.css", "text/css"),
+        ("/static/login.css", "login.css", "text/css"),
     ):
         app.add_api_route(path, serve_asset(filename, media_type), methods=["GET", "HEAD"])
 
