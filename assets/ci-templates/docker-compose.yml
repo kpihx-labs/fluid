@@ -64,6 +64,8 @@ build:
       test -d "${COMPOSE_DIR}"
       cd "${COMPOSE_DIR}"
       if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
+        export DOCKER_CONFIG="$(mktemp -d)"
+        trap 'rm -rf "${DOCKER_CONFIG}"' EXIT
         echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
       fi
       docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" build
@@ -112,6 +114,8 @@ deploy:
       test -n "${COMPOSE_PROJECT}"
       cd "${COMPOSE_DIR}"
       if [ -n "${CI_REGISTRY:-}" ] && [ -n "${CI_REGISTRY_USER:-}" ] && [ -n "${CI_REGISTRY_PASSWORD:-}" ]; then
+        export DOCKER_CONFIG="$(mktemp -d)"
+        trap 'rm -rf "${DOCKER_CONFIG}"' EXIT
         echo "${CI_REGISTRY_PASSWORD}" | docker login -u "${CI_REGISTRY_USER}" --password-stdin "${CI_REGISTRY}"
       fi
 
