@@ -42,6 +42,11 @@ Full set currently published on the legacy infrastructure tunnel (all service `h
 
 ## Post-migration DNS cleanup (not yet applied — 2026-12-12)
 
+> **Superseded 2026-12-31:** `upstream_dns` no longer uses bare `100.100.100.100` —
+> see `docs/insights.md` § « AdGuard split-DNS overhaul (2026-12-31) » for the
+> `'[/ts.net/]100.100.100.100'` + DoH + injected-fallback fix, persisted via
+> `assets/compose/adguard/sync-adguard-config.py`.
+
 > Values below are illustrative examples, not authoritative config; inject real values at deploy time.
 
 These are follow-ups from the AdGuard role investigation. Do NOT execute before the stated preconditions.

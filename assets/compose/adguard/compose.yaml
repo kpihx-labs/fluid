@@ -2,6 +2,9 @@
 # Each carrier runs its own instance: DNS must never depend on another infra's resolver.
 # TAILNET_IP is injected at deploy time (this node's Tailscale IP). MagicDNS 100.100.100.100
 # stays in AdGuardHome.yaml (conf/), never here. Public admin host dns.kpihx-labs.com is fine.
+# Split-DNS rewrites + upstream_dns are converged by ./sync-adguard-config.py from
+# ./AdGuardHome.yaml.template (15 explicit Fluid services + *.homelab; no *.kpihx-labs.com
+# wildcard, domain-routed '[/ts.net/]100.100.100.100' + DoH to avoid the MagicDNS loop).
 services:
   adguard:
     image: adguard/adguardhome:latest

@@ -29,3 +29,56 @@
 - **Remotes:** GitHub `kpihx-labs/fluid` + GitLab `kpihx-labs/skills/fluid`; archaeology on branch `old`.
 - **Stack names:** `kpihx-labs` (compose dir `portal/`).
 - **n8n host:** `n8n.kpihx-labs.com` ; webhooks `ops-hooks.kpihx-labs.com`.
+
+## AdGuard split-DNS overhaul (2026-12-31)
+
+Both carriers (`node-a` + `node-b`) ran a blunt
+`*.kpihx-labs.com → <local-node-tailnet-ip>` rewrite plus
+`upstream_dns: [100.100.100.100]`. After the Cloudflare Pages migration
+(apex + `ui`, `science`, `tech`, `homelab.kpihx-labs.com`, `stock-ai`, `sapient-ai`),
+that wildcard hijacked the Pages hostnames to the local Traefik (HTTP 404), and
+removing it exposed a DNS loop: `100.100.100.100` (Tailscale MagicDNS) forwarded
+non-tailnet queries back into the local AdGuard / split-DNS path (timeouts on
+`dig @100.64.0.2`, `@100.64.0.1`, `@1.1.1.1`, `@8.8.8.8`, `@9.9.9.9` while
+egress DNS was firewalled; DoH `https://1.1.1.1/dns-query` resolved
+`tech.kpihx-labs.com → 188.114.97.2`).
+
+**Fix applied live on both carriers:**
+
+1. **Removed** `*.kpihx-labs.com` wildcard rewrite; **installed 15 explicit**
+   self-hosted Fluid service rewrites → `100.64.0.1` (live active carrier
+   `node-a`; inject via `ADGUARD_REWRITE_TARGET` / `assets/infras.json`
+   on redeploy, never hardcode a hosting-network resolver):
+   `adminer`, `ai`, `cloud`, `cursor-go`, `dns`, `find`, `fluid`, `mongo`,
+   `n8n`, `n8n-hooks`, `portainer`, `sapient-api`, `stock-api`, `traefik`,
+   `vault` (each `<svc>.kpihx-labs.com`) **+ `*.homelab` → `100.64.0.1`**.
+2. **Broke the upstream loop** with domain-routed MagicDNS + DoH + fallback
+   (`bootstrap_dns: [100.100.100.100]` unchanged):
+
+   ```yaml
+   upstream_dns:
+     - '[/ts.net/]100.100.100.100'
+     - https://1.1.1.1/dns-query
+     - https://dns.quad9.net/dns-query
+     - https://dns.google/dns-query
+     - e.g. <campus-fallback-dns>   # deploy-time hosting-network resolver
+   ```
+
+   `'[/ts.net/]100.100.100.100'` sends only tailnet names to MagicDNS; every other
+   name goes to DoH (or the injected fallback), so deleting the wildcard can never
+   loop back into Tailscale DNS. Live order on 2026-12-31 had
+   `https://dns.google/dns-query` before `https://dns.quad9.net/dns-query`;
+   the versioned template puts the verified `https://1.1.1.1/dns-query` first
+   and retains `dns.google` as the third DoH upstream.
+
+**Validation (live HTTP 200):** Cloudflare Pages domains resolved to Edge
+`188.114.96.2` / `188.114.97.2` — `kpihx-labs.com`, `ui`, `science`, `tech`,
+`homelab.kpihx-labs.com`, `stock-ai`, `sapient-ai` — while self-hosted
+`cloud` (`302`), `ai`, `fluid` resolved to `100.64.0.1`.
+
+**Persisted for redeployments:** `assets/compose/adguard/AdGuardHome.yaml.template`
++ `assets/compose/adguard/sync-adguard-config.py` converge only `upstream_dns`,
+`bootstrap_dns`, `rewrites` in the root:0600 live `AdGuardHome.yaml` (preserving
+bcrypt `users:`, filters, querylog, TLS), back up `.bak-sync`, and fail closed on
+wildcard / bare-MagicDNS drift. Guarded by `tests/test_adguard_config.py` and
+`src/fluid/validate/assets.py`.

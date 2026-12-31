@@ -208,12 +208,40 @@ def main() -> int:
     assert "redirections.entryPoint.to=websecure" in traefik_compose, "HTTPS redirect must remain"
     assert (ROOT / "src" / "fluid" / "ops" / "edge_resilience.py").is_file()
 
+    # AdGuard split-DNS (2026-12-31): explicit self-hosted rewrites + loop fix.
+    adguard_dir = ROOT / "assets" / "compose" / "adguard"
+    adguard_tmpl = adguard_dir / "AdGuardHome.yaml.template"
+    adguard_sync = adguard_dir / "sync-adguard-config.py"
+    assert adguard_tmpl.is_file() and adguard_sync.is_file(), (
+        "AdGuard template + sync script required to survive redeployments"
+    )
+    tmpl_body = adguard_tmpl.read_text(encoding="utf-8")
+    assert "- domain: '*.kpihx-labs.com'" not in tmpl_body, (
+        "blunt *.kpihx-labs.com wildcard rewrite must stay removed"
+    )
+    for svc in (
+        "adminer", "ai", "cloud", "cursor-go", "dns", "find", "fluid", "mongo",
+        "n8n", "n8n-hooks", "portainer", "sapient-api", "stock-api", "traefik", "vault",
+    ):
+        assert f"- domain: {svc}.kpihx-labs.com" in tmpl_body, f"AdGuard template missing {svc}"
+    assert "- domain: '*.homelab'" in tmpl_body, "AdGuard template missing *.homelab"
+    assert "'[/ts.net/]100.100.100.100'" in tmpl_body, "AdGuard template missing domain-routed MagicDNS"
+    assert "https://1.1.1.1/dns-query" in tmpl_body, "AdGuard template missing Cloudflare DoH"
+    assert "https://dns.quad9.net/dns-query" in tmpl_body, "AdGuard template missing Quad9 DoH"
+    assert "    - 100.100.100.100\n" not in tmpl_body, "bare MagicDNS upstream loops back to AdGuard"
+
     # Forbidden legacy names (migration): no shared CI pool / old host labels in skill tree
     # Tokens built at runtime so this file does not contain the banned spellings as literals.
     banned = (
         "home" + "lab",
         "docker" + "host",
         "docker" + "-host",
+    )
+    # Allowed exact AdGuard split-DNS tokens (the rewrite domain `*.homelab` and
+    # the Cloudflare Pages hostname `homelab.kpihx-labs.com` are NOT legacy host labels).
+    allowed = (
+        "*." + "home" + "lab",
+        "home" + "lab" + ".kpihx-labs.com",
     )
     skip_parts = {".git", "__pycache__", "node_modules", ".venv"}
     skip_files = {"validate-assets.py"}  # self; tokens only appear as concatenations above
@@ -231,6 +259,8 @@ def main() -> int:
         except (UnicodeDecodeError, OSError):
             continue
         low = text.lower()
+        for ok in allowed:
+            low = low.replace(ok, "")
         for bad in banned:
             assert bad not in low, f"forbidden token {bad!r} in {path.relative_to(ROOT)}"
 

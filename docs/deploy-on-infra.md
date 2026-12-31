@@ -107,7 +107,7 @@ done
 |---|---|
 | `traefik` | `CLOUDFLARE_DNS_API_TOKEN` (Zone Read + DNS Edit), `TRAEFIK_BASICAUTH_USERS` (`htpasswd -nB`, `$` doubled as `$$`), `ACME_EMAIL` |
 | `cloudflared` | `CF_TUNNEL_TOKEN` (shared Zero Trust tunnel `fluid` connector token) |
-| `adguard` | Configure `conf/AdGuardHome.yaml` (`upstream_dns: [100.100.100.100]`, rewrites `*.kpihx-labs.com` → local `TAILNET_IP`) |
+| `adguard` | Converge `conf/AdGuardHome.yaml` via `assets/compose/adguard/sync-adguard-config.py` (`AdGuardHome.yaml.template`: `'[/ts.net/]100.100.100.100'` + DoH + fallback; **15 explicit** self-hosted Fluid rewrites + `*.homelab`, **no** `*.kpihx-labs.com` wildcard) |
 | `vaultwarden` | No `.env` required (`DOMAIN`/`SIGNUPS_ALLOWED` in `compose.yaml`) |
 | `postgres` | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=fluid` (TLS enabled; apps use their own DBs: `kpihx_labs`, `stockline`, `n8n`, `nextcloud`) |
 | `mongo` | `MONGO_INITDB_ROOT_USERNAME`, `MONGO_INITDB_ROOT_PASSWORD` (TLS + CA) |
@@ -136,6 +136,26 @@ fluid place traefik      # :80, :443, :8080, TCP :2223 (SFTP) on $TAILNET_IP
 fluid place cloudflared  # multi-connector tunnel 'fluid' -> https://traefik:443
 fluid place adguard      # local DNS :53 on $TAILNET_IP + admin :3000
 ```
+
+#### AdGuard split-DNS convergence (2026-12-31, mandatory after `fluid place adguard`)
+
+`conf/AdGuardHome.yaml` is root:0600 and holds bcrypt admin `users:` / filters — never
+replace it with a bare template. Converge only `upstream_dns`, `bootstrap_dns` and
+`rewrites` from the versioned `AdGuardHome.yaml.template`:
+
+```bash
+cd ~/Labs/KpihX-Labs/fluid/assets/compose/adguard
+python3 sync-adguard-config.py --container adguard --restart   # live carrier (backup .bak-sync)
+python3 sync-adguard-config.py --container adguard --check      # read-only drift gate
+# Host-file mode when running as root:
+python3 sync-adguard-config.py --file conf/AdGuardHome.yaml --target 100.64.0.1
+```
+
+`--target` defaults to the primary carrier IP from `assets/infras.json` (override with
+`ADGUARD_REWRITE_TARGET` / `TAILNET_IP`); `--fallback-dns` defaults to the deploy-time
+hosting-network upstream already present in the live config (`ADGUARD_FALLBACK_DNS`
+overrides). The script fails closed if a `*.kpihx-labs.com` wildcard rewrite or a bare
+`100.100.100.100` upstream reappears. See `docs/insights.md` for the full split-DNS map.
 
 Then place **single-writer / stateful stacks** (only on the intended active holder; `--soft` skips if another peer already holds the lease):
 

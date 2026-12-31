@@ -23,6 +23,7 @@ test:
 	python3 tests/test_external_stacks_sync.py
 	python3 tests/test_current_infra.py
 	python3 tests/test_validate_assets.py
+	python3 tests/test_adguard_config.py
 	python3 tests/test_place_prereq.py
 	python3 tests/test_backup_retention.py
 	python3 tests/test_continuous_health.py

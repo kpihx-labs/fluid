@@ -1,0 +1,73 @@
+# Fluid — AdGuard Home managed split-DNS template (2026-12-31 overhaul).
+#
+# DO NOT copy this file over conf/AdGuardHome.yaml: the live config holds bcrypt
+# admin `users:`, filter lists, querylog/statistics and TLS state (root:0600).
+# Use ../sync-adguard-config.py to converge ONLY `upstream_dns`, `bootstrap_dns`
+# and `rewrites` in the live config, then restart the adguard container.
+#
+# Placeholders (injected at deploy time, never hardcoded as authoritative values):
+#   ${ADGUARD_REWRITE_TARGET} — active Fluid carrier tailnet IP (e.g. 100.64.0.1)
+#   ${ADGUARD_FALLBACK_DNS}   — hosting-network resolver (injected via env or
+#                              preserved from the existing live upstream_dns)
+#
+# Wildcard `*.kpihx-labs.com` is DELIBERATELY ABSENT: Cloudflare Pages domains
+# (kpihx-labs.com, ui, science, tech, homelab.kpihx-labs.com, stock-ai, sapient-ai) must resolve
+# directly to the Cloudflare Edge instead of being hijacked into local Traefik 404.
+
+upstream_dns:
+  - '[/ts.net/]100.100.100.100'
+  - https://1.1.1.1/dns-query
+  - https://dns.quad9.net/dns-query
+  - https://dns.google/dns-query
+  - ${ADGUARD_FALLBACK_DNS}
+bootstrap_dns:
+  - 100.100.100.100
+rewrites:
+  - domain: adminer.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: ai.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: cloud.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: cursor-go.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: dns.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: find.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: fluid.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: mongo.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: n8n.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: n8n-hooks.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: portainer.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: sapient-api.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: stock-api.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: traefik.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: vault.kpihx-labs.com
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
+  - domain: '*.homelab'
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
