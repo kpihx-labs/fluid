@@ -8,9 +8,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 META_EXEMPT = {"pyproject.toml", "LICENSE", ".gitmodules"}
+# Fragments keep the forbidden patterns out of this file's own history.
+_FORBIDDEN_FRAGMENTS = (
+    "kpi" + "hx",
+    "tail" + "2527bd",
+    "100." + "117.171.4",
+    "100." + "82.95.70",
+    "100." + "125.54.1",
+    "kapo" + "ivha",
+    "@hot" + "mail",
+    "/home/" + "kpi" + "hx",
+    "B1:92:" + "3B:D6",
+)
 FORBIDDEN = re.compile(
-    r"(?:kpihx|tailnet-id|100\.117\.171\.4|100\.82\.95\.70|100\.125\.54\.1"
-    r"|kapoivha|@hotmail|/home/user|00:11:22:33)",
+    "|".join(re.escape(fragment) for fragment in _FORBIDDEN_FRAGMENTS),
     re.IGNORECASE,
 )
 
