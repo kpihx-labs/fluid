@@ -242,6 +242,14 @@ deploy:
       printf 'FLUID_TARGET_CARRIER=%s\nFLUID_TARGET_URL=%s\nFLUID_TARGET_LOCAL=%s\nFLUID_EFFECTIVE_REP_MODE=%s\nFLUID_INFERRED_HOST=%s\n' \
         "${TARGET_CARRIER}" "${TARGET_URL}" "${TARGET_LOCAL}" "${REP_MODE}" "${INFERRED_HOST}" > .fluid-target.env
 
+      # Persist CI_REGISTRY_IMAGE into the deployed .env so autonomous failovers / restarts outside CI
+      # always resolve the real registry image instead of falling back to an unpullable local name.
+      if [ -n "${CI_REGISTRY_IMAGE:-}" ]; then
+        if [ ! -f .env ] || ! grep -q '^CI_REGISTRY_IMAGE=' .env; then
+          (umask 077; printf 'CI_REGISTRY_IMAGE=%s\n' "${CI_REGISTRY_IMAGE}" >> .env)
+        fi
+      fi
+
       if [ "${USE_FLUID_EXEC}" = "0" ] && [ "${TARGET_LOCAL}" = "1" ] && { command -v fluid >/dev/null 2>&1 || [ -x "${FLUID_CLI:-$HOME/.local/bin/fluid}" ]; }; then
         APP_DIR="${FLUID_APPS_ROOT:-$HOME/.config/fluid/apps}/${FLUID_STACK}"
         mkdir -p "${APP_DIR}"

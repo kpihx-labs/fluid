@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
+import time
 from typing import Any
 
 from fluid.core import logging as fluidlog
@@ -693,6 +694,78 @@ def cmd_where(args: argparse.Namespace) -> int:
     return 0
 
 
+def _unreachable_state_path() -> Path:
+    env = os.environ.get("FLUID_UNREACHABLE_STATE_FILE", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".local" / "share" / "fluid" / "run" / "unreachable_since.json"
+
+
+def _load_unreachable_state(path: Path) -> dict[str, float]:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): float(v) for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_unreachable_state(path: Path, state: dict[str, float]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def clear_http_unreachable_grace(service: str, holder: str, path: Path | None = None) -> None:
+    """Reset the local HTTP unreachability timer when the holder is seen alive again."""
+    p = path or _unreachable_state_path()
+    key = f"{service}:{holder}"
+    state = _load_unreachable_state(p)
+    if key in state:
+        state.pop(key, None)
+        _save_unreachable_state(p, state)
+
+
+def check_http_unreachable_grace(
+    service: str,
+    holder: str,
+    grace_sec: float,
+    *,
+    now: float | None = None,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """Enforce failover_grace_sec locally even while Tailscale still caches Online=True."""
+    if grace_sec <= 0:
+        return {"allow": True, "reason": "grace_disabled", "elapsed_sec": 0.0}
+    p = path or _unreachable_state_path()
+    key = f"{service}:{holder}"
+    now_ts = time.time() if now is None else float(now)
+    state = _load_unreachable_state(p)
+    first_ts = state.get(key)
+    if first_ts is None:
+        state[key] = now_ts
+        _save_unreachable_state(p, state)
+        return {"allow": False, "reason": "within_http_grace", "elapsed_sec": 0.0}
+    elapsed = max(0.0, now_ts - first_ts)
+    if elapsed < float(grace_sec):
+        return {
+            "allow": False,
+            "reason": "within_http_grace",
+            "elapsed_sec": round(elapsed, 3),
+        }
+    return {
+        "allow": True,
+        "reason": "http_unreachable_past_grace",
+        "elapsed_sec": round(elapsed, 3),
+    }
+
+
 def cmd_watch_successor(args: argparse.Namespace) -> int:
     """K-window: if holder silent and no closer living successor → take|wait."""
     cfg, stacks, infra = load_cfg(), load_stacks(), load_infra()
@@ -779,6 +852,9 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
     ):
         holder_alive = True
 
+    if holder_alive:
+        clear_http_unreachable_grace(args.service, holder)
+
     alive_between: dict[str, bool] = {}
     for peer in closer_successors(carriers, holder, args.identity):
         rem, _pb = try_get_peer(
@@ -821,6 +897,24 @@ def cmd_watch_successor(args: argparse.Namespace) -> int:
             )
         )
         return 0
+
+    # Tailscale control plane can cache Online=True for 1-3 min after an abrupt link drop;
+    # enforce failover_grace_sec locally on HTTP unreachability so short network drops never flap.
+    if witness.get("reason") == "peer_online_http_check":
+        http_grace = check_http_unreachable_grace(args.service, holder, grace_sec)
+        if not http_grace["allow"]:
+            print(
+                json.dumps(
+                    {
+                        "action": "wait",
+                        "holder": holder,
+                        "reason": http_grace["reason"],
+                        "witness": {**witness, **http_grace},
+                        "k": k,
+                    }
+                )
+            )
+            return 0
 
     # Confirm orphan across peers before take
     args.holder = holder

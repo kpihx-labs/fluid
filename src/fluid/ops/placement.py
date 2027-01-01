@@ -1132,6 +1132,10 @@ def _reconcile_failback(
                 )
                 continue
 
+        if name == "nextcloud" and "postgres" in held and not target_stack:
+            # Wait for postgres to finish failback to primary first so primary never loops on missing postgres prereq.
+            continue
+
         elapsed = now_ts - seen[key]
         if not manual and elapsed < stable_sec:
             continue

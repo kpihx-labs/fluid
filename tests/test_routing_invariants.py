@@ -87,10 +87,49 @@ class TestRoutingInvariants(unittest.TestCase):
         import yaml
 
         tpl = ROOT / "assets" / "ci-templates" / "docker-compose.yml"
-        data = yaml.safe_load(tpl.read_text(encoding="utf-8"))
+        raw = tpl.read_text(encoding="utf-8")
+        data = yaml.safe_load(raw)
         self.assertIsInstance(data, dict)
         self.assertIn("verify", data.get("stages", []))
         self.assertIn("verify", data)
+        self.assertIn(
+            "CI_REGISTRY_IMAGE=",
+            raw,
+            "CI template deploy must persist CI_REGISTRY_IMAGE into .env for autonomous failover",
+        )
+
+    def test_cloudflared_forces_http2_over_tcp443(self) -> None:
+        cf = (ROOT / "assets" / "compose" / "cloudflared" / "compose.yaml").read_text(encoding="utf-8")
+        self.assertIn(
+            "TUNNEL_TRANSPORT_PROTOCOL=http2",
+            cf,
+            "cloudflared must force http2 (TCP/443) to avoid QUIC UDP/7844 timeouts on filtered networks",
+        )
+
+    def test_http_unreachable_grace_enforces_grace_sec_even_when_tailscale_online(self) -> None:
+        import sys
+        import tempfile
+
+        sys.path.insert(0, str(ROOT / "src"))
+        from fluid.ops.p2p import check_http_unreachable_grace, clear_http_unreachable_grace
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "unreachable.json"
+            r1 = check_http_unreachable_grace("fluid-board", "node-a", 300, now=1000.0, path=state)
+            self.assertFalse(r1["allow"])
+            self.assertEqual(r1["reason"], "within_http_grace")
+
+            r2 = check_http_unreachable_grace("fluid-board", "node-a", 300, now=1240.0, path=state)
+            self.assertFalse(r2["allow"])
+            self.assertEqual(r2["reason"], "within_http_grace")
+
+            r3 = check_http_unreachable_grace("fluid-board", "node-a", 300, now=1305.0, path=state)
+            self.assertTrue(r3["allow"])
+            self.assertEqual(r3["reason"], "http_unreachable_past_grace")
+
+            clear_http_unreachable_grace("fluid-board", "node-a", path=state)
+            r4 = check_http_unreachable_grace("fluid-board", "node-a", 300, now=1310.0, path=state)
+            self.assertFalse(r4["allow"])
 
 
 if __name__ == "__main__":
