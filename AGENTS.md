@@ -301,4 +301,87 @@ All unit tests live in **`tests/`** at the skill root (`tests/test_*.py`). Run v
   - Core infra services (`pages`, `public-tunnel`, `tailscale-only`) are declared in `~/.config/fluid/routing-matrix.jsonc`.
   - CI-deployed apps auto-register via `POST /api/v1/external-stacks/register` (storing `exposure` and `verify_path` in `~/.config/fluid/external-stacks.jsonc`), and `tests/test_network_matrix.py --live` merges both dynamically — zero manual matrix edits when deploying a new app.
   - `make check` (wired to pre-commit) blocks hardcoded campus/LAN IPs, wildcard AdGuard rewrites, Pages hijacks, and `FLUID_DOMAIN` blanking in `compose.yaml`.
-  - `assets/ci-templates/docker-compose.yml` enforces a blocking post-deploy `verify` stage (`FLUID_VERIFY_URL`).
+  - `assets/ci-templates/docker-compose.yml` enforces a blocking post-deploy `verify` stage: endpoint auto-inferred from the Traefik `Host(...)` label (optional `FLUID_VERIFY_URL` / `FLUID_VERIFY_PATH` override) plus the fleet-wide `tests/test_network_matrix.py --live` 6-scenario check inside the `fluid` container.
+
+## Fluid CI/CD pipeline & 6-scenario routing doctrine (STRICT, ZERO BYPASS, GRAVÉ 2027-01-01)
+
+Single centralized pipeline for every Fluid-managed application. This section is
+normative: no app repo, runner, or agent may reimplement, shorten, or skip it.
+
+### Mandatory 5-stage centralized CI/CD anatomy
+
+The only source of truth is `assets/ci-templates/docker-compose.yml`. Every
+CI-managed app includes that file; the pipeline always executes these five
+stages in order (`build -> test -> deploy -> place -> verify`):
+
+| # | Stage | Branch | Contract (central template) |
+|---|-------|--------|-----------------------------|
+| 1 | `build` | default branch + MR | `docker compose -p "${COMPOSE_PROJECT}" -f "${COMPOSE_FILE}" build`; pushes images to the CI registry on the default branch; tags `$FLUID_RUNNER_TAG` (template default `fluid`). |
+| 2 | `test` | default branch + MR | `needs: [build]`; runs `make test` when the app Makefile declares `test:`, otherwise `docker compose config` validation. |
+| 3 | `deploy` | default branch only | `needs: [test]`; probes `FLUID_CARRIERS` in priority order (`/health` on `:7676`) and selects the first online carrier; auto-infers `replication.mode` from compose (`none` for 0 named volumes, `snapshot` for named volumes, `native` for `placement: replicated`); auto-infers the primary Traefik `Host(...)` from the compose labels; uploads the app bundle via `/api/v1/app-bundle/upload` and registers `host`, `exposure`, `verify_path` via `POST /api/v1/external-stacks/register` (persisted in `~/.config/fluid/external-stacks.jsonc`); exports `.fluid-target.env` as dotenv artifacts. |
+| 4 | `place` | default branch only | `needs: [deploy]` artifacts; `fluid config reload` then `fluid place --force --yes "${FLUID_STACK}"` on the local carrier, or `POST /api/v1/ops/place` with `FLUID_DEPLOY_TOKEN` on the remote carrier. ACID + HITL + post-place checks stay in force. |
+| 5 | `verify` | default branch only, ALWAYS | `needs: [deploy, fluid]`; blocking endpoint probe of `https://${FLUID_INFERRED_HOST}${FLUID_VERIFY_PATH:-/}` (or `FLUID_VERIFY_URL` if set), 4 attempts, accepting HTTP `200|301|302|308|401`; then fleet-wide 6-scenario `tests/test_network_matrix.py --live` via `docker exec fluid` with `FLUID_CARRIER_IPS` from `/config/infras.json`. Red verify = red pipeline. |
+
+The 6-scenario live matrix simulates all 6 combinations of (on Tailscale /
+off Tailscale) x (default DNS / public DoH / carrier DNS) across the three
+exposure tiers declared in `~/.config/fluid/routing-matrix.jsonc` and merged
+with auto-registered external stacks:
+
+| Tier | Off-Tailscale DNS | On-Tailscale path |
+|------|-------------------|-------------------|
+| `pages` | NOERROR, Cloudflare Edge, HTTP 200 | NOERROR, no AdGuard rewrite, HTTP 200 |
+| `public-tunnel` | NOERROR, proxied CNAME to Cloudflare Tunnel, HTTP 200/302 | AdGuard explicit rewrite to local Traefik, symmetric `mesh-fallback`, HTTP 200/302 |
+| `tailscale-only` | NXDOMAIN (status 3), no public CNAME | AdGuard explicit rewrite to local Traefik, HTTP 200/302/401 |
+
+### Strict centralization vs optional per-app override
+
+- **Centralization is mandatory.** An app `.gitlab-ci.yml` carries only the
+  `include:` of `kpihx-labs/fluid` `/assets/ci-templates/docker-compose.yml`
+  plus the irreducible variables: `FLUID_STACK`, `FLUID_CARRIERS`,
+  `COMPOSE_PROJECT`, `FLUID_HEALTH_CONTAINER` (and `FLUID_DOMAIN` when the
+  compose `Host(...)` label uses it). Apps MUST NOT duplicate CI stages, MUST
+  NOT declare a mandatory `FLUID_VERIFY_URL`, MUST NOT add custom `verify`
+  jobs, and MUST NOT set `CI_RUNNER_TAG`, `FLUID_PLACEMENT`, or
+  `FLUID_REPLICATION_MODE` when they match template defaults.
+- **Auto-inference, zero manual routing edits.** `deploy` infers the primary
+  Traefik `Host(...)` directly from `docker-compose.yml` and registers
+  `host`, `exposure`, `verify_path` through
+  `POST /api/v1/external-stacks/register`. `tests/test_network_matrix.py --live`
+  merges `routing-matrix.jsonc` and `external-stacks.jsonc` dynamically, so a
+  new app never requires a manual matrix or AdGuard edit.
+- **Only two permitted overrides, strictly when needed:**
+  - `FLUID_VERIFY_PATH` (for example `/health` for API-only apps whose root
+    path does not answer with an allowed status).
+  - `FLUID_EXPOSURE: "tailscale-only"` for internal apps with no public
+    Cloudflare Tunnel hostname (default is `public-tunnel`).
+  Anything else that changes stage order, skips `verify`, or hardcodes URLs
+  is a doctrine violation.
+
+### CI error interpretation runbook
+
+| Observed error | Root cause | Required action |
+|----------------|------------|-----------------|
+| `HTTP 400 unknown stack` on `/api/v1/ops/place` | `deploy` stage did not register the stack on the target carrier | Trigger the full centralized pipeline; NEVER run manual `docker compose up`. |
+| `RemoteDisconnected` / `ConnectionRefused` on `:7676` | `fluid` container restarting or missing `FLUID_IDENTITY` / `FLUID_DEPLOY_TOKEN` | Check `fluid` container health and `FLUID_IDENTITY` / `FLUID_DEPLOY_TOKEN` provisioning; NEVER put blanking `${VAR:-}` overrides in `compose.yaml` `environment:` over `env_file`. |
+| `HTTP 404` via peer Traefik | `/etc/traefik/dynamic/mesh-fallback.yml` stale or missing `FLUID_DOMAIN` propagation | Check `mesh-fallback.yml` for `FLUID_DOMAIN` propagation and single-file bind mount inode refresh on Traefik restart. |
+| `HTTP 530` / `NXDOMAIN` off-Tailscale | Missing Cloudflare Tunnel proxied CNAME or missing Tunnel Ingress hostname rule | Reconcile DNS CNAME (`proxied: true`) and Tunnel Ingress hostname rule; re-run the live 6-scenario matrix. |
+| `HTTP 302` off-Tailscale on Zero Trust apps | Expected Cloudflare Access login redirect | Expected behavior; `[200, 302]` is the accepted verify status, no change required. |
+| `git fetch gitlab.com:443 timeout` | Transient runner network flake | Retry the job cleanly; do not alter pipeline definitions to work around it. |
+
+### Absolute prohibitions (NEVER)
+
+- NEVER run manual `docker compose up` for a CI-managed app.
+- NEVER bypass CI/CD or pre-commit `make check` (`--no-verify`, skipped stages,
+  ad-hoc host edits).
+- NEVER hardcode campus/LAN IPs or personal domains in `~k/fluid`.
+- NEVER put blanking `${VAR:-}` in `compose.yaml` `environment:` over `env_file`.
+- NEVER leave a failing pipeline uninvestigated.
+
+### Mandatory tests (even if redundant)
+
+- `make check` (offline invariants + YAML validation of
+  `assets/ci-templates/docker-compose.yml` + unit tests) before **every**
+  commit in `~k/fluid`.
+- `tests/test_network_matrix.py --live` (full 6-scenario matrix) after **every**
+  infra or routing change, and automatically in the centralized CI `verify`
+  stage on the default branch.
