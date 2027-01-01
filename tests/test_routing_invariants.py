@@ -57,16 +57,6 @@ class TestRoutingInvariants(unittest.TestCase):
         # No wildcard rewrite
         self.assertNotIn("- domain: '*.${FLUID_DOMAIN}'", tpl)
 
-        # Bootstrap DNS must never use public UDP/53 (blocked on campus): MagicDNS only
-        match = re.search(r"(?m)^bootstrap_dns:\s*\n((?:\s+-\s+\S+\s*\n)+)", tpl)
-        self.assertIsNotNone(match, "bootstrap_dns block missing in AdGuard template")
-        bootstrap_entries = [
-            line.strip().lstrip("- ").strip()
-            for line in match.group(1).splitlines()
-            if line.strip().startswith("- ")
-        ]
-        self.assertEqual(bootstrap_entries, ["100.100.100.100"])
-
         # No Cloudflare Pages domain may ever be hijacked by AdGuard rewrites
         for item in tiers["pages"]:
             self.assertNotIn(

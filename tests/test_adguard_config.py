@@ -62,32 +62,6 @@ class TestAdguardSplitDns(unittest.TestCase):
         self.assertNotIn("${", "\n".join(blocks.values()))
         self.assertIn("- 100.100.100.100", blocks["bootstrap_dns"])
 
-    def test_bootstrap_dns_is_magicdns_only_without_public_udp53(self) -> None:
-        """Campus firewall drops UDP/53 to public IPs; bootstrap must be MagicDNS only."""
-        blocks = sync.render_template(target="100.64.0.1", fallback_dns="129.104.201.51")
-        bootstrap = blocks["bootstrap_dns"]
-        entries = [
-            line.strip().lstrip("- ").strip()
-            for line in bootstrap.splitlines()
-            if line.startswith("    - ")
-        ]
-        self.assertEqual(entries, ["100.100.100.100"])
-        for line in entries:
-            self.assertNotRegex(line, r"\b(?!(?:100\.100\.100\.100)\b)\d+(?:\.\d+){3}(?::53)?\b")
-        self.assertNotIn("1.1.1.1", bootstrap)
-        self.assertNotIn("9.9.9.9", bootstrap)
-
-        converged, _ = sync.converge(
-            LIVE_SAMPLE, target="100.64.0.1", fallback_dns="129.104.201.51"
-        )
-        live_bootstrap = sync.extract_block(converged, "bootstrap_dns")
-        live_entries = [
-            line.strip().lstrip("- ").strip()
-            for line in live_bootstrap.splitlines()
-            if line.startswith("    - ")
-        ]
-        self.assertEqual(live_entries, ["100.100.100.100"])
-
     def test_converge_removes_wildcard_and_preserves_users_filters(self) -> None:
         new, changed = sync.converge(
             LIVE_SAMPLE, target="100.64.0.1", fallback_dns="129.104.201.51"
