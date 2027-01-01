@@ -47,8 +47,8 @@ def load_matrix(domain: str, matrix_path: Path | None = None) -> dict:
             for name, meta in ext_stacks.items():
                 if not isinstance(meta, dict) or meta.get("deleted"):
                     continue
-                host = meta.get("host") or f"{name}.{domain}"
-                if host in known:
+                host = meta.get("host")
+                if not host or host in known:
                     continue
                 tier_key = meta.get("exposure") or "public-tunnel"
                 if tier_key not in data["tiers"]:
