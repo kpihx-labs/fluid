@@ -80,6 +80,10 @@ class TestAdguardSplitDns(unittest.TestCase):
             self.assertIn(doh, upstream)
         self.assertIn("- 129.104.201.51", upstream)
         self.assertNotIn("\n    - 100.100.100.100\n", upstream)
+        self.assertIn("  ratelimit: 0\n", new)
+        self.assertIn("  upstream_mode: parallel\n", new)
+        self.assertIn("  cache_optimistic: true\n", new)
+        self.assertIn("  cache_size: 8388608\n", new)
 
     def test_converge_is_idempotent(self) -> None:
         first, _ = sync.converge(

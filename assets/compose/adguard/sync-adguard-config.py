@@ -37,6 +37,12 @@ ROOT = HERE.parents[2]  # ~/fluid
 TEMPLATE = HERE / "AdGuardHome.yaml.template"
 CONF_PATH = "/opt/adguardhome/conf/AdGuardHome.yaml"
 MANAGED_KEYS = ("upstream_dns", "bootstrap_dns", "rewrites")
+MANAGED_SCALARS = (
+    ("ratelimit", "0"),
+    ("upstream_mode", "parallel"),
+    ("cache_optimistic", "true"),
+    ("cache_size", "8388608"),
+)
 PRIMARY_CARRIER = os.environ.get("FLUID_PRIMARY_CARRIER", "")
 FLUID_DOMAIN = os.environ.get("FLUID_DOMAIN", "example.com")
 
@@ -153,6 +159,22 @@ def replace_block(text: str, key: str, new_block: str) -> str:
     return "\n".join(lines[:start] + replacement + lines[end:]) + "\n"
 
 
+def replace_scalar(text: str, key: str, value: str) -> str:
+    """Set or insert a 2-space-indented scalar key inside the `dns:` section."""
+    lines = text.splitlines()
+    target_line = f"  {key}: {value}"
+    for i, line in enumerate(lines):
+        if line.startswith(f"  {key}:"):
+            lines[i] = target_line
+            return "\n".join(lines) + "\n"
+    dns_idx = next((i for i, line in enumerate(lines) if line == "dns:"), None)
+    if dns_idx is not None:
+        lines.insert(dns_idx + 1, target_line)
+    else:
+        lines.append(target_line)
+    return "\n".join(lines) + "\n"
+
+
 def assert_converged(text: str, expected: dict[str, str], domain: str = FLUID_DOMAIN) -> None:
     """Fail closed on wildcard rewrites, upstream loops or template drift."""
     for key in MANAGED_KEYS:
@@ -186,6 +208,8 @@ def converge(
     out = raw
     for key in MANAGED_KEYS:
         out = replace_block(out, key, expected[key])
+    for key, value in MANAGED_SCALARS:
+        out = replace_scalar(out, key, value)
     assert_converged(out, expected)
     domain = FLUID_DOMAIN
     assert f"*.{domain}" not in extract_block(out, "rewrites"), (
