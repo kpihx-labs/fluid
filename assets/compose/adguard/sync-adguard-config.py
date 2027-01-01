@@ -30,6 +30,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+try:
+    import yaml
+except ImportError:
+    yaml = None
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -151,6 +155,9 @@ def replace_block(text: str, key: str, new_block: str) -> str:
     start = next((i for i, line in enumerate(lines) if line == f"  {key}:"), None)
     replacement = new_block.rstrip("\n").split("\n")
     if start is None:
+        dns_idx = next((i for i, line in enumerate(lines) if line == "dns:"), None)
+        if dns_idx is not None:
+            return "\n".join(lines[: dns_idx + 1] + replacement + lines[dns_idx + 1 :]) + "\n"
         if lines and lines[-1].strip():
             lines.append("")
         lines.extend(replacement)
@@ -212,6 +219,8 @@ def converge(
         out = replace_block(out, key, expected[key])
     for key, value in MANAGED_SCALARS:
         out = replace_scalar(out, key, value)
+    if yaml is not None:
+        yaml.safe_load(out)
     assert_converged(out, expected)
     domain = FLUID_DOMAIN
     assert f"*.{domain}" not in extract_block(out, "rewrites"), (
