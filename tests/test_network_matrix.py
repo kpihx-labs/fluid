@@ -79,14 +79,22 @@ def load_matrix(domain: str, matrix_path: Path | None = None) -> dict:
 
 
 def doh_query(host: str) -> tuple[int, list[str]]:
-    req = urllib.request.Request(
+    endpoints = (
+        f"https://1.1.1.1/dns-query?name={host}&type=A",
+        f"https://dns.google/resolve?name={host}&type=A",
         f"https://cloudflare-dns.com/dns-query?name={host}&type=A",
-        headers={"Accept": "application/dns-json"},
     )
-    with urllib.request.urlopen(req, timeout=6) as r:
-        data = json.loads(r.read())
-        ips = [a["data"] for a in data.get("Answer", []) if a.get("type") == 1]
-        return int(data.get("Status", -1)), ips
+    last_err: Exception | None = None
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                data = json.loads(r.read())
+                ips = [a["data"] for a in data.get("Answer", []) if a.get("type") == 1]
+                return int(data.get("Status", -1)), ips
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"all DoH endpoints failed for {host}: {last_err}")
 
 
 def http_probe(host: str, path: str, resolve_ip: str | None = None) -> int:
