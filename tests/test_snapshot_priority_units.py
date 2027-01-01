@@ -133,6 +133,8 @@ def test_apply_plan_installs_watch_daemon_and_retires_legacy_timer() -> None:
         watch = (unit_dir / "fluid-watch.service").read_text(encoding="utf-8")
         assert "Type=simple" in watch
         assert "ExecStart=%h/.local/bin/fluid watch --daemon" in watch
+        assert f"Environment=FLUID_ROOT={setup.ROOT}" in watch, watch
+        assert "Environment=FLUID_ROOT=%h/fluid" not in watch, watch
         assert "Restart=always" in watch
         assert "WantedBy=default.target" in watch
         for directive in LOW_PRIORITY["fluid-watch.service"]:

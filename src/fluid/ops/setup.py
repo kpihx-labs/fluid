@@ -249,17 +249,26 @@ def copy_service(
     *,
     cfg: dict | None = None,
     trigger_interval_sec: int | None = None,
+    root_env: bool = False,
 ) -> Path:
     src = SYSTEMD_SRC / name
     if not src.is_file():
         raise SystemExit(f"FAIL: missing unit template {src}")
+    body = src.read_text(encoding="utf-8")
+    if root_env:
+        # Static templates keep portable defaults; the sole installer resolves
+        # FLUID_ROOT from the actual checkout so daemons never use a stale path.
+        body = "\n".join(
+            f"Environment=FLUID_ROOT={ROOT}" if ln.startswith("Environment=FLUID_ROOT=") else ln
+            for ln in body.splitlines()
+        ) + "\n"
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     dst = UNIT_DIR / name
     dst.write_text(
         with_low_priority_settings(
             name,
             with_restart_policy(
-                src.read_text(encoding="utf-8"),
+                body,
                 cfg=cfg,
                 trigger_interval_sec=trigger_interval_sec,
             ),
@@ -648,7 +657,12 @@ def apply_plan(
     # --- watch (persistent low-priority daemon; no 15s oneshot timer) ---
     act("install fluid-watch.service (daemon, low priority)")
     if not dry_run:
-        copy_service("fluid-watch.service", cfg=cfg, trigger_interval_sec=plan["watch_sec"])
+        copy_service(
+            "fluid-watch.service",
+            cfg=cfg,
+            trigger_interval_sec=plan["watch_sec"],
+            root_env=True,
+        )
 
     # --- continuous ---
     act(
