@@ -98,7 +98,13 @@ def extract_block(text: str, key: str) -> str:
     """Return a managed block normalized to live AdGuard indentation (2 spaces)."""
     lines = text.splitlines()
     start = next(
-        (i for i, line in enumerate(lines) if line in (f"  {key}:", f"{key}:")), None
+        (
+            i
+            for i, line in enumerate(lines)
+            if line in (f"  {key}:", f"{key}:")
+            or line.startswith((f"  {key}: ", f"{key}: "))
+        ),
+        None,
     )
     if start is None:
         return ""
@@ -152,7 +158,10 @@ def render_template(
 
 def replace_block(text: str, key: str, new_block: str) -> str:
     lines = text.splitlines()
-    start = next((i for i, line in enumerate(lines) if line == f"  {key}:"), None)
+    start = next(
+        (i for i, line in enumerate(lines) if line == f"  {key}:" or line.startswith(f"  {key}: ")),
+        None,
+    )
     replacement = new_block.rstrip("\n").split("\n")
     if start is None:
         dns_idx = next((i for i, line in enumerate(lines) if line == "dns:"), None)
