@@ -1348,6 +1348,8 @@ def handle_post(
             },
             "replication": rep_block,
             "backup": bool(body.get("backup", False)),
+            "exposure": str(body.get("exposure") or "public-tunnel").strip(),
+            "verify_path": str(body.get("verify_path") or "/").strip(),
             "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         data.setdefault("stacks", {})[stack_name] = entry

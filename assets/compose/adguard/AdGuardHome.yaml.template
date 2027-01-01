@@ -56,6 +56,9 @@ rewrites:
   - domain: n8n-hooks.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true
+  - domain: play.${FLUID_DOMAIN}
+    answer: ${ADGUARD_REWRITE_TARGET}
+    enabled: true
   - domain: portainer.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
     enabled: true

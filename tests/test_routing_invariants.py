@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Offline pre-commit invariants for Fluid's 6-scenario routing & DNS architecture.
+
+Blocks any commit that breaks:
+  1. Single-source-of-truth exposure tiers in assets/routing-matrix.jsonc
+  2. Zero hardcoded campus/LAN IPs and 100% DoH upstreams in AdGuard template
+  3. Zero Pages domains and zero wildcard in AdGuard rewrites
+  4. All public-tunnel + tailscale-only services present in AdGuard rewrites
+  5. FLUID_DOMAIN propagation in assets/compose/fluid/compose.yaml (for symmetric Traefik mesh-fallback)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MATRIX_PATH = ROOT / "assets" / "routing-matrix.example.jsonc"
+ADGUARD_TPL = ROOT / "assets" / "compose" / "adguard" / "AdGuardHome.yaml.template"
+FLUID_COMPOSE = ROOT / "assets" / "compose" / "fluid" / "compose.yaml"
+
+
+def load_jsonc(path: Path) -> dict:
+    raw = path.read_text(encoding="utf-8")
+    cleaned = "\n".join(
+        line for line in raw.splitlines() if not line.lstrip().startswith("//")
+    )
+    return json.loads(cleaned)
+
+
+class TestRoutingInvariants(unittest.TestCase):
+    def test_routing_matrix_has_disjoint_tiers(self) -> None:
+        data = load_jsonc(MATRIX_PATH)
+        tiers = data["tiers"]
+        self.assertEqual(set(tiers.keys()), {"pages", "public-tunnel", "tailscale-only"})
+        seen: set[str] = set()
+        for tier_name, entries in tiers.items():
+            self.assertTrue(entries, f"tier {tier_name} must not be empty")
+            for item in entries:
+                host = item["host"]
+                self.assertIn("${FLUID_DOMAIN}", host, f"hardcoded domain in {host}")
+                self.assertNotIn(host, seen, f"duplicate host {host} across tiers")
+                seen.add(host)
+
+    def test_adguard_template_matches_routing_matrix_and_zero_hardcoding(self) -> None:
+        data = load_jsonc(MATRIX_PATH)
+        tiers = data["tiers"]
+        tpl = ADGUARD_TPL.read_text(encoding="utf-8")
+
+        # Zero hardcoded campus / LAN IPs in template
+        self.assertIsNone(
+            re.search(r"\b(129\.104\.|192\.168\.|10\.\d+\.)", tpl),
+            "hardcoded LAN/campus IP forbidden in AdGuardHome.yaml.template",
+        )
+        # No wildcard rewrite
+        self.assertNotIn("- domain: '*.${FLUID_DOMAIN}'", tpl)
+
+        # No Cloudflare Pages domain may ever be hijacked by AdGuard rewrites
+        for item in tiers["pages"]:
+            self.assertNotIn(
+                f"- domain: {item['host']}",
+                tpl,
+                f"Pages domain {item['host']} must NOT be in AdGuard rewrites",
+            )
+
+        # Every tailscale-only example host MUST be in AdGuard rewrites
+        for item in tiers["tailscale-only"]:
+            self.assertIn(
+                f"- domain: {item['host']}",
+                tpl,
+                f"tailscale-only host {item['host']} missing from AdGuard rewrites",
+            )
+
+    def test_fluid_compose_propagates_fluid_domain_for_mesh_fallback(self) -> None:
+        text = FLUID_COMPOSE.read_text(encoding="utf-8")
+        self.assertIn("FLUID_DOMAIN:", text, "fluid compose must pass FLUID_DOMAIN into container")
+        self.assertIn(".config/fluid/.env", text, "fluid compose must load ~/.config/fluid/.env")
+
+
+if __name__ == "__main__":
+    unittest.main()

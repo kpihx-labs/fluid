@@ -1,0 +1,20 @@
+// Fluid agnostic routing & exposure matrix template.
+// Copy to ~/.config/fluid/routing-matrix.jsonc and customize for your deployment.
+// Self-hosted Fluid stacks (stacks.jsonc + external-stacks.jsonc) are merged dynamically.
+{
+  "version": 1,
+  "tiers": {
+    "pages": [
+      { "host": "${FLUID_DOMAIN}", "path": "/", "expect": [200] },
+      { "host": "www.${FLUID_DOMAIN}", "path": "/", "expect": [200, 301, 308] },
+      { "host": "docs.${FLUID_DOMAIN}", "path": "/", "expect": [200] }
+    ],
+    "public-tunnel": [
+      { "service": "app", "host": "app.${FLUID_DOMAIN}", "path": "/", "expect": [200, 302] }
+    ],
+    "tailscale-only": [
+      { "service": "dns", "host": "dns.${FLUID_DOMAIN}", "path": "/", "expect": [200, 302, 401] },
+      { "service": "traefik", "host": "traefik.${FLUID_DOMAIN}", "path": "/", "expect": [200, 302, 401] }
+    ]
+  }
+}

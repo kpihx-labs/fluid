@@ -62,6 +62,7 @@ FLUID_SERVICES = (
     "mongo",
     "n8n",
     "n8n-hooks",
+    "play",
     "portainer",
     "sapient-api",
     "stock-api",
@@ -117,6 +118,8 @@ def extract_block(text: str, key: str) -> str:
         else:
             break
     pad = "    "
+    if not children:
+        return f"  {header.strip()}\n"
     return "\n".join([f"  {key}:"] + [pad + c[child_indent:] for c in children]) + "\n"
 
 
@@ -151,7 +154,7 @@ def render_template(
     for key in MANAGED_KEYS:
         if not blocks[key] and key != "fallback_dns":
             raise ValueError(f"missing `{key}:` block in {TEMPLATE}")
-    if not blocks["fallback_dns"]:
+    if not blocks["fallback_dns"] or blocks["fallback_dns"].strip() == "fallback_dns:":
         blocks["fallback_dns"] = "  fallback_dns: []\n"
     return blocks
 
@@ -219,9 +222,8 @@ def converge(
     template_text: str | None = None,
 ) -> tuple[str, bool]:
     """Return (converged_text, changed) while preserving all non-managed sections."""
-    # Fallback is derived from `raw` (the live config), not from the template.
-    live_fallback = _live_fallback(raw)
-    expected = render_template(template_text, target, fallback_dns or live_fallback)
+    # Never auto-inherit stale campus/LAN fallback IPs; only include fallback_dns if explicitly passed.
+    expected = render_template(template_text, target, fallback_dns)
     assert_converged("\n".join(expected[k].rstrip("\n") for k in MANAGED_KEYS) + "\n", expected)
     out = raw
     for key in MANAGED_KEYS:

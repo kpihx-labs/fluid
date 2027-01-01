@@ -45,7 +45,7 @@ class TestAdguardSplitDns(unittest.TestCase):
     def test_template_declares_explicit_rewrites_and_loop_fix(self) -> None:
         text = TEMPLATE.read_text(encoding="utf-8")
         self.assertNotIn("- domain: '*.example.com'", text)
-        self.assertEqual(len(sync.FLUID_SERVICES), 15)
+        self.assertEqual(len(sync.FLUID_SERVICES), 16)
         for svc in sync.FLUID_SERVICES:
             self.assertIn(f"- domain: {svc}.${{FLUID_DOMAIN}}", text)
         self.assertIn("- domain: '*.homelab'", text)
@@ -97,13 +97,14 @@ class TestAdguardSplitDns(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(first, second)
 
-    def test_preserves_live_fallback_without_cli_override(self) -> None:
+    def test_purges_stale_campus_fallback_without_cli_override(self) -> None:
         with_fallback = LIVE_SAMPLE.replace(
             "    - 100.100.100.100\n  rewrites:",
             "    - 100.100.100.100\n    - 129.104.201.51\n  rewrites:",
         )
         new, _ = sync.converge(with_fallback, target="100.64.0.1")
-        self.assertIn("- 129.104.201.51", sync.extract_block(new, "fallback_dns"))
+        self.assertNotIn("129.104.201.51", new)
+        self.assertIn("  fallback_dns: []\n", new)
 
     def test_cli_check_and_write_on_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

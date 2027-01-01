@@ -40,6 +40,7 @@ stages:
   - test
   - deploy
   - place
+  - verify
 
 workflow:
   rules:
@@ -353,4 +354,24 @@ fluid:
           python3 -c 'import sys, textwrap; code = textwrap.dedent(sys.argv.pop(1)); exec(compile(code, "<ci>", "exec"), {"__name__": "__main__"})' "${PY_CODE}" "${FLUID_TARGET_URL}" "${FLUID_STACK}"
         fi
       fi
+  interruptible: false
+
+verify:
+  stage: verify
+  tags:
+    - $FLUID_RUNNER_TAG
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $FLUID_VERIFY_URL
+  needs:
+    - job: fluid
+  script:
+    - |
+      set -euo pipefail
+      echo "Verifying live endpoint: ${FLUID_VERIFY_URL}"
+      code="$(curl -4 -s -o /dev/null -w '%{http_code}' --max-time 10 "${FLUID_VERIFY_URL}")"
+      echo "HTTP ${code} from ${FLUID_VERIFY_URL}"
+      case "${code}" in
+        200|301|302|308|401) echo "OK: ${FLUID_VERIFY_URL} healthy (${code})" ;;
+        *) echo "FAIL: ${FLUID_VERIFY_URL} returned unexpected HTTP ${code}" >&2; exit 1 ;;
+      esac
   interruptible: false
