@@ -57,9 +57,10 @@ class TestAdguardSplitDns(unittest.TestCase):
     def test_render_template_uses_deploy_time_values(self) -> None:
         blocks = sync.render_template(target="100.64.0.1", fallback_dns="129.104.201.51")
         self.assertIn("answer: 100.64.0.1", blocks["rewrites"])
-        self.assertIn("- 129.104.201.51", blocks["upstream_dns"])
+        self.assertIn("- 129.104.201.51", blocks["fallback_dns"])
+        self.assertNotIn("- 129.104.201.51", blocks["upstream_dns"])
         self.assertNotIn("${", "\n".join(blocks.values()))
-        self.assertEqual(blocks["bootstrap_dns"], "  bootstrap_dns:\n    - 100.100.100.100\n")
+        self.assertIn("- 100.100.100.100", blocks["bootstrap_dns"])
 
     def test_converge_removes_wildcard_and_preserves_users_filters(self) -> None:
         new, changed = sync.converge(
@@ -78,7 +79,8 @@ class TestAdguardSplitDns(unittest.TestCase):
         self.assertIn(sync.MAGICDNS_ROUTED, upstream)
         for doh in sync.DOH_UPSTREAMS:
             self.assertIn(doh, upstream)
-        self.assertIn("- 129.104.201.51", upstream)
+        self.assertNotIn("- 129.104.201.51", upstream)
+        self.assertIn("- 129.104.201.51", sync.extract_block(new, "fallback_dns"))
         self.assertNotIn("\n    - 100.100.100.100\n", upstream)
         self.assertIn("  ratelimit: 0\n", new)
         self.assertIn("  upstream_mode: parallel\n", new)
@@ -101,7 +103,7 @@ class TestAdguardSplitDns(unittest.TestCase):
             "    - 100.100.100.100\n    - 129.104.201.51\n  rewrites:",
         )
         new, _ = sync.converge(with_fallback, target="100.64.0.1")
-        self.assertIn("- 129.104.201.51", sync.extract_block(new, "upstream_dns"))
+        self.assertIn("- 129.104.201.51", sync.extract_block(new, "fallback_dns"))
 
     def test_cli_check_and_write_on_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

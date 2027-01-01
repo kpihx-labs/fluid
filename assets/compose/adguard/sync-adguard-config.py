@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]  # ~/fluid
 TEMPLATE = HERE / "AdGuardHome.yaml.template"
 CONF_PATH = "/opt/adguardhome/conf/AdGuardHome.yaml"
-MANAGED_KEYS = ("upstream_dns", "bootstrap_dns", "rewrites")
+MANAGED_KEYS = ("upstream_dns", "fallback_dns", "bootstrap_dns", "rewrites")
 MANAGED_SCALARS = (
     ("ratelimit", "0"),
     ("upstream_mode", "parallel"),
@@ -139,8 +139,10 @@ def render_template(
         raise ValueError("unresolved placeholder in AdGuard template")
     blocks = {key: extract_block(rendered, key) for key in MANAGED_KEYS}
     for key in MANAGED_KEYS:
-        if not blocks[key]:
+        if not blocks[key] and key != "fallback_dns":
             raise ValueError(f"missing `{key}:` block in {TEMPLATE}")
+    if not blocks["fallback_dns"]:
+        blocks["fallback_dns"] = "  fallback_dns: []\n"
     return blocks
 
 

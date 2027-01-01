@@ -19,9 +19,12 @@ upstream_dns:
   - https://1.1.1.1/dns-query
   - https://dns.quad9.net/dns-query
   - https://dns.google/dns-query
+fallback_dns:
   - ${ADGUARD_FALLBACK_DNS}
 bootstrap_dns:
   - 100.100.100.100
+  - 1.1.1.1
+  - 9.9.9.9
 rewrites:
   - domain: adminer.${FLUID_DOMAIN}
     answer: ${ADGUARD_REWRITE_TARGET}
