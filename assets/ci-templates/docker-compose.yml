@@ -432,7 +432,7 @@ except Exception: print(0)" "${TARGET_URL}" 2>/dev/null || echo 000)"
         if docker exec fluid test -f /fluid/tests/test_network_matrix.py; then
           echo "Running fleet-wide 6-scenario network matrix anti-regression check..."
           docker exec fluid sh -c '
-            CARRIERS="$(python3 -c "import json; d=json.load(open(\"/config/infras.json\")); print(\",\".join(v[\"tailscale_ips\"][0] for v in d.values() if isinstance(v,dict) and v.get(\"os\",\"linux\").lower()==\"linux\" and v.get(\"tailscale_ips\")))")"
+            CARRIERS="$(python3 -c "import json; d=json.load(open(\"/config/infras.json\")); m=d.get(\"infras\",d); print(\",\".join(v[\"tailscale_ips\"][0] for v in m.values() if isinstance(v,dict) and v.get(\"os\",\"linux\").lower()==\"linux\" and v.get(\"tailscale_ips\")))")"
             FLUID_CARRIER_IPS="${CARRIERS}" python3 /fluid/tests/test_network_matrix.py --live
           '
         fi
