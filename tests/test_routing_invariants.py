@@ -98,12 +98,12 @@ class TestRoutingInvariants(unittest.TestCase):
             "CI template deploy must persist CI_REGISTRY_IMAGE into .env for autonomous failover",
         )
 
-    def test_cloudflared_forces_http2_over_tcp443(self) -> None:
+    def test_cloudflared_uses_auto_transport_not_tcp7844_only(self) -> None:
         cf = (ROOT / "assets" / "compose" / "cloudflared" / "compose.yaml").read_text(encoding="utf-8")
         self.assertIn(
-            "TUNNEL_TRANSPORT_PROTOCOL=http2",
+            "TUNNEL_TRANSPORT_PROTOCOL=auto",
             cf,
-            "cloudflared must force http2 (TCP/443) to avoid QUIC UDP/7844 timeouts on filtered networks",
+            "cloudflared must use auto (forced http2 uses TCP/7844 which is RST by campus firewall)",
         )
 
     def test_http_unreachable_grace_enforces_grace_sec_even_when_tailscale_online(self) -> None:

@@ -13,8 +13,8 @@ services:
     command: tunnel run
     environment:
       - TUNNEL_TOKEN=${CF_TUNNEL_TOKEN}
-      # Force HTTP/2 over TCP/443 to avoid UDP/7844 QUIC timeouts on filtered networks.
-      - TUNNEL_TRANSPORT_PROTOCOL=http2
+      # Keep auto (QUIC UDP/7844 works on campus; TCP/7844 for forced http2 is RST by campus firewall).
+      - TUNNEL_TRANSPORT_PROTOCOL=auto
     healthcheck:
       test: ["CMD", "cloudflared", "--version"]
       interval: 30s
