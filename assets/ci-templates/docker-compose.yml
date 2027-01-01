@@ -326,7 +326,7 @@ fluid:
         test -n "${FLUID_TARGET_URL:-}" || { echo "FAIL: missing FLUID_TARGET_URL from deploy stage"; exit 1; }
         test -n "${FLUID_DEPLOY_TOKEN:-}" || { echo "FAIL: FLUID_DEPLOY_TOKEN required for remote HTTP place"; exit 1; }
         PY_CODE='
-          import json, os, sys, urllib.request
+          import json, os, sys, urllib.error, urllib.request
           url = sys.argv[1].rstrip("/") + "/api/v1/ops/place"
           payload = {"stack": sys.argv[2], "force": True, "yes": True, "sync": True}
           req = urllib.request.Request(
@@ -338,8 +338,13 @@ fluid:
               },
               method="POST",
           )
-          with urllib.request.urlopen(req, timeout=120) as resp:
-              print(resp.read().decode("utf-8"))
+          try:
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  print(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              body = exc.read().decode("utf-8", "replace")
+              print(f"HTTP {exc.code} from {url}: {body}", file=sys.stderr)
+              raise SystemExit(1)
         '
         if docker ps --format '{{.Names}}' | grep -qx 'fluid'; then
           docker exec -i -e FLUID_DEPLOY_TOKEN="${FLUID_DEPLOY_TOKEN}" fluid python3 -c 'import sys, textwrap; code = textwrap.dedent(sys.argv.pop(1)); exec(compile(code, "<ci>", "exec"), {"__name__": "__main__"})' "${PY_CODE}" "${FLUID_TARGET_URL}" "${FLUID_STACK}"

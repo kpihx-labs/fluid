@@ -456,6 +456,22 @@ class FluidState:
                     self.external_stacks_path.read_text(encoding="utf-8")
                 )
                 before_stacks = before.get("stacks") or {}
+            # Preserve locally registered stacks (stamped with updated_at by api_register)
+            # when absent from or newer than the peer manifest (unless explicitly tombstoned).
+            for name, meta in before_stacks.items():
+                if not isinstance(meta, dict):
+                    continue
+                if self.identity not in (list(meta.get("carriers") or [])):
+                    continue
+                local_ts = str(meta.get("updated_at") or "")
+                if not local_ts:
+                    continue
+                peer_meta = desired_stacks.get(name)
+                if isinstance(peer_meta, dict) and peer_meta.get("deleted"):
+                    continue
+                peer_ts = str(peer_meta.get("updated_at") or "") if isinstance(peer_meta, dict) else ""
+                if name not in local_stacks or local_ts > peer_ts:
+                    local_stacks[name] = meta
             removed = sorted(set(before_stacks) - set(local_stacks))
             added = sorted(set(local_stacks) - set(before_stacks))
             changed = bool(added or removed) or any(
