@@ -406,11 +406,7 @@ verify:
           if command -v curl >/dev/null 2>&1; then
             code="$(curl -4 -s -o /dev/null -w '%{http_code}' --max-time 10 "${TARGET_URL}" || echo 000)"
           else
-            code="$(docker exec fluid python3 -c "import sys,urllib.request,urllib.error;
-try:
-  r=urllib.request.urlopen(sys.argv[1],timeout=10); print(r.status)
-except urllib.error.HTTPError as e: print(e.code)
-except Exception: print(0)" "${TARGET_URL}" 2>/dev/null || echo 000)"
+            code="$(docker exec fluid python3 -c "import sys,urllib.request,urllib.error; exec('try:\n print(urllib.request.urlopen(sys.argv[1],timeout=10).status)\nexcept urllib.error.HTTPError as e:\n print(e.code)\nexcept Exception:\n print(0)')" "${TARGET_URL}" 2>/dev/null || echo 000)"
           fi
           echo "Attempt ${attempt}: HTTP ${code} from ${TARGET_URL}"
           case "${code}" in

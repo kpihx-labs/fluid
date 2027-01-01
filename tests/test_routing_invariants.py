@@ -83,6 +83,15 @@ class TestRoutingInvariants(unittest.TestCase):
                 f"{forbidden} in environment: overwrites env_file with empty string!",
             )
 
+    def test_ci_template_is_valid_yaml_with_verify_stage(self) -> None:
+        import yaml
+
+        tpl = ROOT / "assets" / "ci-templates" / "docker-compose.yml"
+        data = yaml.safe_load(tpl.read_text(encoding="utf-8"))
+        self.assertIsInstance(data, dict)
+        self.assertIn("verify", data.get("stages", []))
+        self.assertIn("verify", data)
+
 
 if __name__ == "__main__":
     unittest.main()
