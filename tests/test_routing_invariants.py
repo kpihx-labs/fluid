@@ -131,6 +131,15 @@ class TestRoutingInvariants(unittest.TestCase):
             r4 = check_http_unreachable_grace("fluid-board", "node-a", 300, now=1310.0, path=state)
             self.assertFalse(r4["allow"])
 
+    def test_restore_helper_always_overrides_entrypoint_and_cleans_on_timeout(self) -> None:
+        raw = (ROOT / "src" / "fluid" / "replication" / "restore.py").read_text(encoding="utf-8")
+        self.assertIn('"--entrypoint", ""', raw, "restore helpers MUST pass --entrypoint '' so app images never boot web servers")
+        self.assertIn('"docker", "rm", "-f", cname', raw, "restore helpers MUST force-remove timed-out containers")
+
+    def test_find_frontend_handles_non_json_proxy_errors_cleanly(self) -> None:
+        raw = (ROOT / "assets" / "compose" / "find" / "www" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("JSON.parse(raw)", raw, "Find frontend must safely parse non-JSON error bodies (e.g. Traefik 503)")
+
 
 if __name__ == "__main__":
     unittest.main()

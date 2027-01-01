@@ -1132,8 +1132,9 @@ def _reconcile_failback(
                 )
                 continue
 
-        if name == "nextcloud" and "postgres" in held and not target_stack:
-            # Wait for postgres to finish failback to primary first so primary never loops on missing postgres prereq.
+        reqs = [str(r).strip() for r in (st.get("requires") or []) if str(r).strip()]
+        if reqs and not target_stack and any(r in held for r in reqs):
+            # Generic dependency order: let declared prerequisite stacks failback to primary first.
             continue
 
         elapsed = now_ts - seen[key]

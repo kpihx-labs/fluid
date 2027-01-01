@@ -23,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ _DEFAULT_HELPER_IMAGE = "alpine:latest"
 _HELPER_IMAGE_ENV = "FLUID_TAR_HELPER_IMAGE"
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ARCHIVE_SUFFIXES = (".tar.zst", ".tar.gz")
-_PREFERRED_IMAGE_PARTS = ("alpine", "busybox", "debian", "ubuntu")
+_PREFERRED_IMAGE_PARTS = ("fluid-api", "alpine", "busybox", "debian", "ubuntu")
 _DOCKER_TIMEOUT = 120
 _IMAGE_TIMEOUT = 20
 _ERR_MAX = 400
@@ -100,13 +101,36 @@ def _cached_images(fmt: str = "{{.Repository}}:{{.Tag}}") -> list[str]:
     return images
 
 
+def _run_docker_helper(
+    docker_args: list[str],
+    image: str,
+    cmd_args: list[str],
+    *,
+    timeout: float = _DOCKER_TIMEOUT,
+) -> subprocess.CompletedProcess | None:
+    """Run a one-shot offline helper container with --entrypoint '' and guaranteed cleanup on timeout."""
+    cname = f"fluid-helper-{uuid.uuid4().hex[:12]}"
+    argv = [
+        "docker", "run", "--rm", "--name", cname, "--network=none",
+        "--entrypoint", "", "--label", "fluid.helper=true",
+        *docker_args, image, *cmd_args,
+    ]
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        fluidlog.debug("restore helper failed name=%s image=%s err=%s", cname, image, _safe_err(str(exc)))
+        # Force-remove any timed-out container so it NEVER leaks as a zombie in dockerd
+        try:
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True, check=False, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
+
 def _image_has_cmd(image: str, cmd: str) -> bool:
     """Check a cached image for a CLI tool, fully offline."""
     tool = shlex.quote(cmd)
-    r = _run(
-        ["docker", "run", "--rm", "--network=none", image, "sh", "-c", f"command -v {tool}"],
-        timeout=_IMAGE_TIMEOUT,
-    )
+    r = _run_docker_helper([], image, ["sh", "-c", f"command -v {tool}"], timeout=_IMAGE_TIMEOUT)
     return r is not None and r.returncode == 0
 
 
@@ -124,13 +148,10 @@ def _manifest_via_container(stack_dir: Path, rel_manifest: str) -> dict[str, Any
     # Bound work: the first few preferred POSIX images suffice; a Docker
     # timeout/OSError means the daemon is unavailable, so stop immediately.
     for image in images[:3]:
-        r = _run(
-            [
-                "docker", "run", "--rm", "--network=none", "--read-only",
-                "--label", "fluid.helper=true",
-                "-v", mount, image, "sh", "-c",
-                f"[ -f {target} ] && cat {target}",
-            ],
+        r = _run_docker_helper(
+            ["--read-only", "-v", mount],
+            image,
+            ["sh", "-c", f"[ -f {target} ] && cat {target}"],
             timeout=_IMAGE_TIMEOUT,
         )
         if r is None:
@@ -239,18 +260,13 @@ def _list_archives(snap_dir: Path) -> list[str]:
     images = _cached_images()
     if not images:
         return []
-    r = subprocess.run(
-        [
-            "docker", "run", "--rm", "--network=none", "--label", "fluid.helper=true",
-            "-v", f"{snap_dir.resolve()}:/snap:ro", images[0],
-            "sh", "-c", "ls -1 /snap 2>/dev/null || true",
-        ],
-        capture_output=True,
-        text=True,
+    r = _run_docker_helper(
+        ["-v", f"{snap_dir.resolve()}:/snap:ro"],
+        images[0],
+        ["sh", "-c", "ls -1 /snap 2>/dev/null || true"],
         timeout=_IMAGE_TIMEOUT,
-        check=False,
     )
-    if r.returncode != 0:
+    if r is None or r.returncode != 0:
         return []
     return [
         ln.strip()
@@ -382,13 +398,10 @@ def _container_extract(
             _container_owner_preserve_sh(),
         ) if part
     )
-    r = _run(
-        [
-            "docker", "run", "--rm", "--network=none", "--label", "fluid.helper=true",
-            "-v", f"{snap_dir.resolve()}:/snap:ro",
-            "-v", f"{volume_name}:/dst",
-            image, "sh", "-c", script,
-        ]
+    r = _run_docker_helper(
+        ["-v", f"{snap_dir.resolve()}:/snap:ro", "-v", f"{volume_name}:/dst"],
+        image,
+        ["sh", "-c", script],
     )
     if r is None or r.returncode != 0:
         return False, _safe_err(r.stderr if r is not None else "helper container failed")
@@ -417,7 +430,7 @@ def _cat_container_extract(
     """Fallback: offline container reads the archive, host zstd+tar extract."""
     target = shlex.quote("/snap/" + filename)
     stream = [
-        "docker", "run", "--rm", "--network=none", "--label", "fluid.helper=true",
+        "docker", "run", "--rm", "--network=none", "--entrypoint", "", "--label", "fluid.helper=true",
         "-v", f"{snap_dir.resolve()}:/snap:ro",
         image, "cat", target,
     ]

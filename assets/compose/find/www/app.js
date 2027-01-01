@@ -132,11 +132,20 @@ async function api(path, method = 'GET', body) {
     method, headers, body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store', signal: AbortSignal.timeout(12000),
   });
-  const result = response.status === 204 ? null : await response.json();
+  let result = null;
+  if (response.status !== 204) {
+    const raw = await response.text();
+    try {
+      result = raw ? JSON.parse(raw) : null;
+    } catch {
+      result = null;
+    }
+  }
   if (!response.ok) {
     if (response.status === 401 && path !== 'login') signedOut();
     const retry = response.headers.get('Retry-After');
-    throw new Error(retry ? `${result.detail} (${retry}s)` : result.detail || 'Request failed');
+    const detail = (result && result.detail) || `Service unavailable (HTTP ${response.status})`;
+    throw new Error(retry ? `${detail} (${retry}s)` : detail);
   }
   return result;
 }
