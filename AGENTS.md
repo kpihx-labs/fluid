@@ -292,3 +292,13 @@ All unit tests live in **`tests/`** at the skill root (`tests/test_*.py`). Run v
 - **Allowed hardcoded**: public network-independent values (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, public hostnames such as `*.example.com`), the MagicDNS resolver `100.100.100.100`, `127.0.0.1`, `0.0.0.0`, and tailnet suffixes (`*.tail<id>.ts.net`).
 - **Markdown docs stay generic**: any hosting-network IP or hostname may appear ONLY as a clearly-labeled *example* / historical illustration (`e.g. 129.104.x.x`, `<lan-ip>`), never as the documented truth or copy-pasteable value.
 - **DNS is per-infra**: each infra runs its own AdGuard; it resolves through MagicDNS and never depends on another infra's resolver. Node IP rewrites use the local node's MagicDNS name or a deploy-time variable.
+
+## Agnostic `assets/` vs Deployed `~/.config/fluid/` — GRAVÉ (2027-01-01)
+
+- **Public repo `~k/fluid` stays 100 % agnostic**: `assets/` ships only generic templates and `*.example.jsonc` (`assets/routing-matrix.example.jsonc`, `assets/stacks.example.jsonc`, etc.) with zero personal domains, IPs, or fleet-specific service names.
+- **Deployed configs live in `~/.config/fluid/`** (symlinked from the operator's private config store, e.g. `k-fluid/assets/config/`): `fluid.jsonc`, `stacks.jsonc`, `infras.json`, `routing-matrix.jsonc`, `.env`, and runtime `external-stacks.jsonc`.
+- **Dynamic registration & 6-scenario verification**:
+  - Core infra services (`pages`, `public-tunnel`, `tailscale-only`) are declared in `~/.config/fluid/routing-matrix.jsonc`.
+  - CI-deployed apps auto-register via `POST /api/v1/external-stacks/register` (storing `exposure` and `verify_path` in `~/.config/fluid/external-stacks.jsonc`), and `tests/test_network_matrix.py --live` merges both dynamically — zero manual matrix edits when deploying a new app.
+  - `make check` (wired to pre-commit) blocks hardcoded campus/LAN IPs, wildcard AdGuard rewrites, Pages hijacks, and `FLUID_DOMAIN` blanking in `compose.yaml`.
+  - `assets/ci-templates/docker-compose.yml` enforces a blocking post-deploy `verify` stage (`FLUID_VERIFY_URL`).

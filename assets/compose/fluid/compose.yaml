@@ -15,7 +15,6 @@ services:
       - path: ${HOME}/.config/fluid/.env
         required: false
     environment:
-      FLUID_DOMAIN: ${FLUID_DOMAIN:-}
       FLUID_IDENTITY: ${FLUID_IDENTITY:-}
       FLUID_LISTEN_HOST: 0.0.0.0
       FLUID_LISTEN_PORT: ${FLUID_LISTEN_PORT:-7676}

@@ -75,8 +75,12 @@ class TestRoutingInvariants(unittest.TestCase):
 
     def test_fluid_compose_propagates_fluid_domain_for_mesh_fallback(self) -> None:
         text = FLUID_COMPOSE.read_text(encoding="utf-8")
-        self.assertIn("FLUID_DOMAIN:", text, "fluid compose must pass FLUID_DOMAIN into container")
         self.assertIn(".config/fluid/.env", text, "fluid compose must load ~/.config/fluid/.env")
+        self.assertNotIn(
+            "FLUID_DOMAIN: ${FLUID_DOMAIN:-}",
+            text,
+            "FLUID_DOMAIN: ${FLUID_DOMAIN:-} in environment: overwrites env_file with empty string!",
+        )
 
 
 if __name__ == "__main__":
