@@ -15,16 +15,8 @@ services:
       - path: ${HOME}/.config/fluid/.env
         required: false
     environment:
-      FLUID_IDENTITY: ${FLUID_IDENTITY:-}
       FLUID_LISTEN_HOST: 0.0.0.0
       FLUID_LISTEN_PORT: ${FLUID_LISTEN_PORT:-7676}
-      FLUID_HEARTBEAT_SEC: ${FLUID_HEARTBEAT_SEC:-}
-      FLUID_TTL_SEC: ${FLUID_TTL_SEC:-}
-      FLUID_HTTP_TIMEOUT_SEC: ${FLUID_HTTP_TIMEOUT_SEC:-}
-      FLUID_RELOAD_POLL_SEC: ${FLUID_RELOAD_POLL_SEC:-}
-      FLUID_DEPLOY_TOKEN: ${FLUID_DEPLOY_TOKEN:-}
-      TELEGRAM_FLUID_TOKEN: ${TELEGRAM_FLUID_TOKEN:-}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       FLUID_CONFIG: /config/fluid.jsonc
       FLUID_STACKS: /config/stacks.jsonc
       FLUID_EXTERNAL_STACKS: /config-ext/external-stacks.jsonc

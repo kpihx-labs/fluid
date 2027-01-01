@@ -76,11 +76,12 @@ class TestRoutingInvariants(unittest.TestCase):
     def test_fluid_compose_propagates_fluid_domain_for_mesh_fallback(self) -> None:
         text = FLUID_COMPOSE.read_text(encoding="utf-8")
         self.assertIn(".config/fluid/.env", text, "fluid compose must load ~/.config/fluid/.env")
-        self.assertNotIn(
-            "FLUID_DOMAIN: ${FLUID_DOMAIN:-}",
-            text,
-            "FLUID_DOMAIN: ${FLUID_DOMAIN:-} in environment: overwrites env_file with empty string!",
-        )
+        for forbidden in ("FLUID_DOMAIN: ${FLUID_DOMAIN:-}", "FLUID_IDENTITY: ${FLUID_IDENTITY:-}", "FLUID_DEPLOY_TOKEN: ${FLUID_DEPLOY_TOKEN:-}"):
+            self.assertNotIn(
+                forbidden,
+                text,
+                f"{forbidden} in environment: overwrites env_file with empty string!",
+            )
 
 
 if __name__ == "__main__":
