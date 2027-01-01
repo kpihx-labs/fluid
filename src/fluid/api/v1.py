@@ -1352,6 +1352,9 @@ def handle_post(
             "verify_path": str(body.get("verify_path") or "/").strip(),
             "updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
+        host_val = str(body.get("host") or "").strip()
+        if host_val:
+            entry["host"] = host_val
         data.setdefault("stacks", {})[stack_name] = entry
         write_external_stacks(ext_path, data)
         state.reload_from_disk(reason="api_register")

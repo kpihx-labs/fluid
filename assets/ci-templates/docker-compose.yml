@@ -141,6 +141,9 @@ deploy:
             -e FLUID_API_PORT="${FLUID_API_PORT:-7676}" \
             -e FLUID_API_URL="${FLUID_API_URL:-}" \
             -e FLUID_DEPLOY_TOKEN="${FLUID_DEPLOY_TOKEN:-}" \
+            -e FLUID_INFERRED_HOST="${INFERRED_HOST:-}" \
+            -e FLUID_EXPOSURE="${FLUID_EXPOSURE:-public-tunnel}" \
+            -e FLUID_VERIFY_PATH="${FLUID_VERIFY_PATH:-/}" \
             -e CI_PROJECT_NAME="${CI_PROJECT_NAME:-${FLUID_STACK}}" \
             fluid python3 -c 'import sys, textwrap; code = textwrap.dedent(sys.argv.pop(1)); exec(compile(code, "<ci>", "exec"), {"__name__": "__main__"})' "${code}" "$@"
         else
@@ -216,8 +219,28 @@ deploy:
       TARGET_LOCAL="$(echo "${TARGET_INFO}" | cut -d'|' -f3)"
       echo "Selected Fluid carrier: ${TARGET_CARRIER} (${TARGET_URL}, local=${TARGET_LOCAL}, exec=${USE_FLUID_EXEC})"
 
-      printf 'FLUID_TARGET_CARRIER=%s\nFLUID_TARGET_URL=%s\nFLUID_TARGET_LOCAL=%s\nFLUID_EFFECTIVE_REP_MODE=%s\n' \
-        "${TARGET_CARRIER}" "${TARGET_URL}" "${TARGET_LOCAL}" "${REP_MODE}" > .fluid-target.env
+      # Auto-infer primary Traefik Host(...) from compose file for zero-redundancy verify + external-stacks registration
+      INFERRED_HOST="$(run_py '
+      import os, re, sys
+      explicit = os.environ.get("FLUID_VERIFY_HOST", "").strip()
+      if explicit:
+          print(explicit)
+          raise SystemExit(0)
+      domain = os.environ.get("FLUID_DOMAIN", "").strip()
+      text = sys.stdin.read()
+      m = re.search(r"Host\(`([^`]+)`\)", text)
+      if not m:
+          raise SystemExit(0)
+      host = m.group(1).strip()
+      if domain:
+          host = re.sub(r"\$\{FLUID_DOMAIN(?::-[^}]*)?\}", domain, host)
+      if "${" not in host and host:
+          print(host)
+      ' < "${COMPOSE_FILE}")"
+      echo "Fluid inferred host for ${FLUID_STACK}: ${INFERRED_HOST:-<none>}"
+
+      printf 'FLUID_TARGET_CARRIER=%s\nFLUID_TARGET_URL=%s\nFLUID_TARGET_LOCAL=%s\nFLUID_EFFECTIVE_REP_MODE=%s\nFLUID_INFERRED_HOST=%s\n' \
+        "${TARGET_CARRIER}" "${TARGET_URL}" "${TARGET_LOCAL}" "${REP_MODE}" "${INFERRED_HOST}" > .fluid-target.env
 
       if [ "${USE_FLUID_EXEC}" = "0" ] && [ "${TARGET_LOCAL}" = "1" ] && { command -v fluid >/dev/null 2>&1 || [ -x "${FLUID_CLI:-$HOME/.local/bin/fluid}" ]; }; then
         APP_DIR="${FLUID_APPS_ROOT:-$HOME/.config/fluid/apps}/${FLUID_STACK}"
@@ -287,6 +310,9 @@ deploy:
               "health_container": hcont,
               "description": desc,
               "replication_mode": rep_mode,
+              "host": os.environ.get("FLUID_INFERRED_HOST", "").strip(),
+              "exposure": os.environ.get("FLUID_EXPOSURE", "public-tunnel").strip(),
+              "verify_path": os.environ.get("FLUID_VERIFY_PATH", "/").strip(),
           }
           req2 = urllib.request.Request(
               f"{target}/api/v1/external-stacks/register",
@@ -361,17 +387,54 @@ verify:
   tags:
     - $FLUID_RUNNER_TAG
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $FLUID_VERIFY_URL
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   needs:
+    - job: deploy
+      artifacts: true
     - job: fluid
   script:
     - |
       set -euo pipefail
-      echo "Verifying live endpoint: ${FLUID_VERIFY_URL}"
-      code="$(curl -4 -s -o /dev/null -w '%{http_code}' --max-time 10 "${FLUID_VERIFY_URL}")"
-      echo "HTTP ${code} from ${FLUID_VERIFY_URL}"
-      case "${code}" in
-        200|301|302|308|401) echo "OK: ${FLUID_VERIFY_URL} healthy (${code})" ;;
-        *) echo "FAIL: ${FLUID_VERIFY_URL} returned unexpected HTTP ${code}" >&2; exit 1 ;;
-      esac
+      TARGET_URL="${FLUID_VERIFY_URL:-}"
+      if [ -z "${TARGET_URL}" ] && [ -n "${FLUID_INFERRED_HOST:-}" ]; then
+        TARGET_URL="https://${FLUID_INFERRED_HOST}${FLUID_VERIFY_PATH:-/}"
+      fi
+      if [ -n "${TARGET_URL}" ]; then
+        echo "Verifying deployed endpoint: ${TARGET_URL}"
+        ok=0
+        for attempt in 1 2 3 4; do
+          if command -v curl >/dev/null 2>&1; then
+            code="$(curl -4 -s -o /dev/null -w '%{http_code}' --max-time 10 "${TARGET_URL}" || echo 000)"
+          else
+            code="$(docker exec fluid python3 -c "import sys,urllib.request,urllib.error;
+try:
+  r=urllib.request.urlopen(sys.argv[1],timeout=10); print(r.status)
+except urllib.error.HTTPError as e: print(e.code)
+except Exception: print(0)" "${TARGET_URL}" 2>/dev/null || echo 000)"
+          fi
+          echo "Attempt ${attempt}: HTTP ${code} from ${TARGET_URL}"
+          case "${code}" in
+            200|301|302|308|401) ok=1; break ;;
+          esac
+          sleep 3
+        done
+        if [ "${ok}" != "1" ]; then
+          echo "FAIL: ${TARGET_URL} returned unexpected HTTP ${code}" >&2
+          exit 1
+        fi
+        echo "OK: ${TARGET_URL} healthy (${code})"
+      else
+        echo "INFO: no Traefik Host(...) or FLUID_VERIFY_URL detected; skipping single-URL probe"
+      fi
+
+      # Fleet-wide 6-scenario anti-regression check via host-networked fluid container
+      if docker ps --format '{{.Names}}' | grep -qx 'fluid'; then
+        if docker exec fluid test -f /fluid/tests/test_network_matrix.py; then
+          echo "Running fleet-wide 6-scenario network matrix anti-regression check..."
+          docker exec fluid sh -c '
+            CARRIERS="$(python3 -c "import json; d=json.load(open(\"/config/infras.json\")); print(\",\".join(v[\"tailscale_ips\"][0] for v in d.values() if isinstance(v,dict) and v.get(\"os\",\"linux\").lower()==\"linux\" and v.get(\"tailscale_ips\")))")"
+            FLUID_CARRIER_IPS="${CARRIERS}" python3 /fluid/tests/test_network_matrix.py --live
+          '
+        fi
+      fi
   interruptible: false

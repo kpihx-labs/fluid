@@ -15,20 +15,33 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
-import subprocess
+import socket
+import ssl
 import sys
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MATRIX_PATH = Path.home() / ".config" / "fluid" / "routing-matrix.jsonc"
+CONTAINER_MATRIX_PATH = Path("/config/routing-matrix.jsonc")
 FALLBACK_MATRIX_PATH = ROOT / "assets" / "routing-matrix.example.jsonc"
 
 
 def load_matrix(domain: str, matrix_path: Path | None = None) -> dict:
-    path = matrix_path or (DEFAULT_MATRIX_PATH if DEFAULT_MATRIX_PATH.is_file() else FALLBACK_MATRIX_PATH)
+    env_p = Path(os.environ["FLUID_ROUTING_MATRIX"]) if os.environ.get("FLUID_ROUTING_MATRIX") else None
+    if matrix_path:
+        path = matrix_path
+    elif env_p and env_p.is_file():
+        path = env_p
+    elif CONTAINER_MATRIX_PATH.is_file():
+        path = CONTAINER_MATRIX_PATH
+    elif DEFAULT_MATRIX_PATH.is_file():
+        path = DEFAULT_MATRIX_PATH
+    else:
+        path = FALLBACK_MATRIX_PATH
     raw = path.read_text(encoding="utf-8")
     cleaned = "\n".join(
         line for line in raw.splitlines() if not line.lstrip().startswith("//")
@@ -77,14 +90,19 @@ def doh_query(host: str) -> tuple[int, list[str]]:
 
 
 def http_probe(host: str, path: str, resolve_ip: str | None = None) -> int:
-    cmd = ["curl", "-4", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "6"]
-    if resolve_ip:
-        cmd += ["--resolve", f"{host}:443:{resolve_ip}"]
-    cmd.append(f"https://{host}{path}")
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    target = resolve_ip or host
     try:
-        return int(r.stdout.strip())
-    except ValueError:
+        ctx = ssl.create_default_context()
+        raw_sock = socket.create_connection((target, 443), timeout=6)
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        conn = http.client.HTTPSConnection(host, 443, timeout=6, context=ctx)
+        conn.sock = tls_sock
+        conn.request("GET", path, headers={"Host": host, "User-Agent": "fluid-matrix-verify/1.0"})
+        resp = conn.getresponse()
+        code = int(resp.status)
+        conn.close()
+        return code
+    except Exception:
         return 0
 
 
